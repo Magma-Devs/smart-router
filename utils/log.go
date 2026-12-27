@@ -308,6 +308,12 @@ func LogAttr(key string, value interface{}) Attribute {
 	return Attribute{Key: key, Value: value}
 }
 
+// JSONBool is an attribute value the Format* functions write as a JSON boolean (true or false)
+// rather than as the string every other value becomes, for a declared event whose contract types the
+// field a bool (access_refused's probe, MAG-6269). A plain bool value keeps being written as a
+// string: the lines that pass one already are read that way.
+type JSONBool bool
+
 func init() {
 	zerolog.TimeFieldFormat = zerolog.TimeFormatUnixNano
 	globalLogLevel.Store(int32(zerolog.DebugLevel))
@@ -610,6 +616,13 @@ func formatLog(description string, err error, attributes []Attribute, severity u
 		for idx, attr := range attributes {
 			key := attr.Key
 			val := attr.Value
+			if flag, ok := val.(JSONBool); ok {
+				for i := range events {
+					events[i] = events[i].Bool(key, bool(flag))
+				}
+				attrStrings = append(attrStrings, fmt.Sprintf("%s:%t", key, bool(flag)))
+				continue
+			}
 			st_val := RedactSecrets(StrValueForLog(val, key, idx, attributes))
 			for i := range events {
 				events[i] = events[i].Str(key, st_val)

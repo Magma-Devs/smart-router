@@ -15,10 +15,11 @@ import (
 // one registered on prometheus.DefaultRegisterer instead registers on the given registry without
 // a complaint, and fails here, as does one the constructor never builds. The setters' nil guards
 // would leave that one's series missing without a word. TestMetricsManager_RegistryOption checks
-// one collector end to end.
+// one collector end to end. The manager is built with --additional-cache-metrics, which builds
+// every collector it can hold.
 func TestMetricsManager_EveryCollectorIsOnTheGivenRegistry(t *testing.T) {
 	registry := prometheus.NewRegistry()
-	m := NewSmartRouterMetricsManager(SmartRouterMetricsManagerOptions{Registry: registry})
+	m := NewSmartRouterMetricsManager(SmartRouterMetricsManagerOptions{Registry: registry, AdditionalCacheMetrics: true})
 	require.NotNil(t, m)
 
 	// The registry's families by name: a field behind label aliases (label_alias.go) is registered

@@ -31,7 +31,7 @@ func TestWriteSafetyEvidenceIsWhatTheRoutersRowsSay(t *testing.T) {
 			require.Same(t, RouterErrorChainTxAlreadyKnown, ClassifyInOrderIn(nil, scope, record, ReplyContext{IsWrite: true}).Classified(), entry.Name)
 		case WriteEvidenceSlotAlreadyUsed:
 			_, code, message := routerRowInputs(record)
-			require.True(t, IsSlotAlreadyUsed(entry.Family, record.Interface, code, message), entry.Name)
+			require.True(t, IsSlotAlreadyUsed(entry.Family, record.Interface, SlotWrite{}, code, message), entry.Name)
 			require.Equal(t, []string{spectypes.ErrorWriteMayHaveRun}, entry.Allowed, entry.Name)
 		case WriteEvidenceRateLimitInSuccess:
 			require.True(t, IsSuccessStatus(record.Status), entry.Name)

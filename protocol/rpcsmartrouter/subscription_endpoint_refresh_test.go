@@ -41,13 +41,13 @@ func newTestWSManager(primary, backup []*common.NodeUrl) *DirectWSSubscriptionMa
 func TestWSSetEndpoints_DarkBootRecoversWithoutRestart(t *testing.T) {
 	manager := newTestWSManager(nil, nil)
 
-	_, err := manager.selectEndpoint(context.Background(), "client-1")
+	_, err := manager.selectEndpoint(context.Background(), "client-1", "")
 	require.Error(t, err, "dark boot: nothing to select")
 
 	recovered := []*common.NodeUrl{{Url: "wss://primary-1.example.com"}}
 	require.True(t, manager.SetEndpoints(recovered, nil))
 
-	ep, err := manager.selectEndpoint(context.Background(), "client-1")
+	ep, err := manager.selectEndpoint(context.Background(), "client-1", "")
 	require.NoError(t, err, "recovered provider must be selectable — this is the whole fix")
 	require.Equal(t, "wss://primary-1.example.com", ep.Url)
 }
@@ -58,14 +58,14 @@ func TestWSSetEndpoints_RecoveredPrimaryTakesOverFromBackup(t *testing.T) {
 	backup := []*common.NodeUrl{{Url: "wss://backup-1.example.com"}}
 	manager := newTestWSManager(nil, backup)
 
-	ep, err := manager.selectEndpoint(context.Background(), "client-1")
+	ep, err := manager.selectEndpoint(context.Background(), "client-1", "")
 	require.NoError(t, err)
 	require.Equal(t, "wss://backup-1.example.com", ep.Url, "empty primary tier is what fires the cascade")
 
 	primary := []*common.NodeUrl{{Url: "wss://primary-1.example.com"}}
 	require.True(t, manager.SetEndpoints(primary, backup))
 
-	ep, err = manager.selectEndpoint(context.Background(), "client-2")
+	ep, err = manager.selectEndpoint(context.Background(), "client-2", "")
 	require.NoError(t, err)
 	require.Equal(t, "wss://primary-1.example.com", ep.Url, "primary tier is served first again")
 }
@@ -77,7 +77,7 @@ func TestWSSetEndpoints_DemotionEmptiesTier(t *testing.T) {
 	manager := newTestWSManager(primary, nil)
 
 	require.True(t, manager.SetEndpoints(nil, nil))
-	_, err := manager.selectEndpoint(context.Background(), "client-1")
+	_, err := manager.selectEndpoint(context.Background(), "client-1", "")
 	require.Error(t, err)
 }
 
@@ -119,7 +119,7 @@ func TestWSSetEndpoints_RebuildsURLIndexForOptimizer(t *testing.T) {
 	fresh := []*common.NodeUrl{{Url: "wss://new-1.example.com"}, {Url: "wss://new-2.example.com"}}
 	require.True(t, manager.SetEndpoints(fresh, nil))
 
-	ep, err := manager.selectEndpoint(context.Background(), "client-1")
+	ep, err := manager.selectEndpoint(context.Background(), "client-1", "")
 	require.NoError(t, err, "optimizer-selected URL must resolve against the rebuilt index")
 	require.Contains(t, []string{"wss://new-1.example.com", "wss://new-2.example.com"}, ep.Url)
 
@@ -130,12 +130,12 @@ func TestGRPCSetEndpoints_DarkBootRecoversWithoutRestart(t *testing.T) {
 	manager := NewDirectGRPCSubscriptionManager(
 		getTestMetricsManager(), "BSC", "grpc", nil, nil, nil, nil)
 
-	_, err := manager.selectEndpoint(context.Background(), "client-1")
+	_, err := manager.selectEndpoint(context.Background(), "client-1", "")
 	require.Error(t, err)
 
 	require.True(t, manager.SetEndpoints([]*common.NodeUrl{{Url: "grpc-1.example.com:9090"}}, nil))
 
-	ep, err := manager.selectEndpoint(context.Background(), "client-1")
+	ep, err := manager.selectEndpoint(context.Background(), "client-1", "")
 	require.NoError(t, err, "also unblocks gRPC reflection, which selects through the same cascade")
 	require.Equal(t, "grpc-1.example.com:9090", ep.Url)
 
@@ -149,7 +149,7 @@ func TestActiveProviders_FiltersToPairingAndKeepsConfiguredOrder(t *testing.T) {
 		wsProvider("A", "wss://a"), wsProvider("B", "wss://b"), wsProvider("C", "wss://c"),
 	}
 	// Session map keys are arbitrary — configured order is what must survive.
-	sessions := map[uint64]*routersession.ConsumerSessionsWithProvider{
+	sessions := map[uint64]*routersession.ProviderSessions{
 		7: createTestProviderSession("C", 1),
 		1: createTestProviderSession("A", 1),
 	}
@@ -192,10 +192,10 @@ func TestRepublishSubscriptionEndpoints_FillsTiersFromLivePairing(t *testing.T) 
 	require.Empty(t, manager.endpointsSnapshot().primary, "dark boot")
 
 	// The pairing recovers, as retryFailedProviders would leave it.
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: createTestProviderSession("primary1", 1),
 	}
-	rpsr.backupProviderSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.backupProviderSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: createTestProviderSession("backup1", 1),
 	}
 
@@ -224,7 +224,7 @@ func TestRepublishSubscriptionEndpoints_ExcludesProvidersOutsideThePairing(t *te
 		nil,
 	)
 
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: createTestProviderSession("primary1", 1),
 	}
 
@@ -244,7 +244,7 @@ func TestRepublishSubscriptionEndpoints_DemotionClearsTier(t *testing.T) {
 	rpsr, manager := newRefreshTestRouter(t, chainKey,
 		[]*routersession.RPCStaticProviderEndpoint{wsProvider("primary1", "wss://primary1")}, nil)
 
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: createTestProviderSession("primary1", 1),
 	}
 	rpsr.mu.Lock()
@@ -271,7 +271,7 @@ func TestRepublishSubscriptionEndpoints_ToleratesNoOpAndMissingWiring(t *testing
 	rpsr.rpcServers[chainKey] = &RPCSmartRouterServer{
 		wsSubscriptionManager: NewNoOpWSSubscriptionManager("BSC", "jsonrpc"),
 	}
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: createTestProviderSession("primary1", 1),
 	}
 
@@ -294,8 +294,8 @@ func TestUpdateEpoch_RepublishesSubscriptionEndpoints(t *testing.T) {
 
 	sm, _ := createTestSessionManager("BSC", "jsonrpc")
 	rpsr.sessionManagers[chainKey] = sm
-	rpsr.reverifyInputs[chainKey].convertProvidersToSessions = func(providers []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider {
-		out := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(providers))
+	rpsr.reverifyInputs[chainKey].convertProvidersToSessions = func(providers []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions {
+		out := make(map[uint64]*routersession.ProviderSessions, len(providers))
 		for i, p := range providers {
 			out[uint64(i)] = createTestProviderSession(p.Name, 0)
 		}
@@ -307,7 +307,7 @@ func TestUpdateEpoch_RepublishesSubscriptionEndpoints(t *testing.T) {
 
 	require.Empty(t, manager.endpointsSnapshot().primary, "booted dark")
 
-	rpsr.updateEpoch(context.Background(), 2)
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), 2)
 
 	require.Len(t, rpsr.providerSessions[chainKey], 1, "promoted by the epoch re-verifier")
 	require.Len(t, manager.endpointsSnapshot().primary, 1, "and its ws:// URL joined the tier")

@@ -24,7 +24,11 @@ type fakeSnapshotter struct {
 	hang      bool
 	refreshes atomic.Int32
 	awaits    atomic.Int32
+	// failing is what ReflectionSnapshotFailing says: the last attempt to take a snapshot failed.
+	failing bool
 }
+
+func (f *fakeSnapshotter) ReflectionSnapshotFailing() bool { return f.failing }
 
 func (f *fakeSnapshotter) PeekReflectionSnapshot() *routersession.GRPCReflectionSnapshot {
 	f.mu.Lock()
@@ -247,4 +251,19 @@ func TestOrderSnapshotters_AHeldURLGivesNoSnapshotWhileAURLIsAdmitted(t *testing
 		"a url with an admitted entry is admitted")
 	require.Equal(t, []string{"a-held"}, answeredFrom(endpoint("a", "held", true), endpoint("b", "held-too", true)),
 		"with no url admitted, as before")
+}
+
+// The listener's parser reads a block it has no snapshot for as upstream_lookup_failed, not
+// no_snapshot, while an endpoint's last attempt to take one failed (MAG-4563): none of the
+// endpoints holds one, and one of them says its last attempt failed.
+func TestSnapshotsFailing_NoneHeldAndOneWhoseLastAttemptFailed(t *testing.T) {
+	failed := &fakeSnapshotter{failing: true}
+	taking := &fakeSnapshotter{}
+	holding := &fakeSnapshotter{held: snapshotNamed("held", true, 0)}
+
+	require.True(t, snapshotsFailing(snapshotters(failed)))
+	require.True(t, snapshotsFailing(snapshotters(taking, failed)), "one endpoint failed, another is still taking its first")
+	require.False(t, snapshotsFailing(snapshotters(taking)), "none taken yet, none failed")
+	require.False(t, snapshotsFailing(snapshotters(failed, holding)), "a snapshot is held")
+	require.False(t, snapshotsFailing(nil))
 }

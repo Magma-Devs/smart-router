@@ -97,6 +97,11 @@ var (
 	scopes        = []string{spectypes.ErrorRowScopeRead, spectypes.ErrorRowScopeWrite, spectypes.ErrorRowScopeBoth}
 	fields        = []string{spectypes.ErrorRowFieldText, spectypes.ErrorRowFieldDetail}
 	rowIDPattern  = regexp.MustCompile(`^[a-z][a-z0-9]*\.[a-z0-9]+(_[a-z0-9]+)*$`)
+	// plainTextMethodPattern is a plain_text entry: a REST method as a row's methods name one
+	// (common.ErrorRowMethod), "VERB name": the verb, one space, then the api's name as the spec
+	// writes it, which may hold spaces (CONCORDIUM's "/v0/accBalance/{account address}") or start
+	// without a slash (ARWEAVE's POST "transaction").
+	plainTextMethodPattern = regexp.MustCompile(`^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) \S.*$`)
 )
 
 // Section checks spec's own `errors` section. served is every interface the spec serves, its
@@ -123,6 +128,14 @@ func Section(spec spectypes.Spec, served map[string]bool) []Finding {
 	}
 	v.unique("", "2.1/write_rows", section.WriteRows)
 	v.unique("", "2.1/plain_text", section.PlainText)
+	// plain_text matches a read's or a write's method exactly, so a malformed entry would leave the
+	// method it meant JSON-only (MAG-5254, MAG-6260); whether it names an api the chain declares is
+	// plainTextAPIs'.
+	for _, method := range section.PlainText {
+		if !plainTextMethodPattern.MatchString(method) {
+			v.add("", "2.1/plain_text", ReasonRuleViolation, "%q is not a REST method: \"VERB name\", the verb, one space and the api's name, as a row's methods name one", method)
+		}
+	}
 	shapeIDs := map[string]bool{}
 	for _, shape := range section.Shapes {
 		if shape == nil {
@@ -146,6 +159,41 @@ func Section(spec spectypes.Spec, served map[string]bool) []Finding {
 		v.row(row)
 	}
 	return v.findings
+}
+
+// plainTextAPIs checks spec index's own plain_text against the REST apis it serves (PRD §2.1,
+// MAG-5254): each method names an api of an enabled REST collection the spec or one of its imports
+// declares, as common.ErrorRowMethod names it ("GET /blocks/{height}"). The list matches a read's
+// method exactly, so an entry that names no api leaves the read it meant JSON-only. The caller runs it
+// only when every import was read. A malformed entry is Section's finding already.
+func plainTextAPIs(specs map[string]spectypes.Spec, index string) []Finding {
+	section := specs[index].Errors
+	if section == nil || len(section.PlainText) == 0 {
+		return nil
+	}
+	declared := map[string]bool{}
+	for _, candidate := range append([]string{index}, imported(specs, index)...) {
+		for _, collection := range specs[candidate].ApiCollections {
+			if collection == nil || !collection.Enabled || collection.CollectionData.ApiInterface != spectypes.APIInterfaceRest {
+				continue
+			}
+			for _, api := range collection.Apis {
+				if api != nil && api.Enabled {
+					declared[common.ErrorRowMethod(spectypes.APIInterfaceRest, collection.CollectionData.Type, api.Name)] = true
+				}
+			}
+		}
+	}
+	var findings []Finding
+	for _, method := range section.PlainText {
+		if plainTextMethodPattern.MatchString(method) && !declared[method] {
+			findings = append(findings, Finding{
+				Spec: index, Rule: "2.1/plain_text", Reason: ReasonRuleViolation,
+				Detail: fmt.Sprintf("%q names no REST api the spec or its imports declare", method),
+			})
+		}
+	}
+	return findings
 }
 
 // ServedInterfaces is every interface the spec index serves: an enabled collection of its own or,
@@ -372,13 +420,6 @@ func (v *validator) matchers(row *spectypes.ErrorRow) {
 	if appliesToAny(row, spectypes.APIInterfaceGrpc) && matches(common.GRPCGatewayStatusText) {
 		v.add(id, "4.3/text", ReasonRuleViolation, "matches grpc-go's %q: a gateway's status, not the node's answer", common.GRPCGatewayStatusText)
 	}
-	if appliesToAny(row, spectypes.APIInterfaceRest, spectypes.APIInterfaceGraphQL) {
-		for _, phrase := range common.RouteRefusalPhrases() {
-			if matches(phrase) {
-				v.add(id, "4.3/text", ReasonRuleViolation, "matches the route-refusal phrase %q the router's REST rows read (until MAG-5840)", phrase)
-			}
-		}
-	}
 }
 
 // status checks a row's status against each interface it applies to (§2.2, §4.3).
@@ -470,7 +511,10 @@ func (v *validator) verdict(row *spectypes.ErrorRow) {
 // for it (§4.1): a chain's own verdict declares its class, and a C3 its reason, where it is
 // registered (common.RouterError.Class), and a row naming it gives exactly those; a verdict the
 // router relies on declares none, and an error row naming it gives none. An answer row's not-found
-// keeps the C3 and not_found answerRow requires, whatever verdict it names.
+// keeps the C3 and not_found answerRow requires, whatever verdict it names. A verdict whose class or
+// reason the router changed before lava-specs main's rows followed (common.RowClassesPendingInLavaSpecs)
+// also takes an error row giving what the entry says those rows give: the registered class acts for
+// it.
 func (v *validator) registeredClass(row *spectypes.ErrorRow, routerError *common.RouterError) {
 	id := row.ID
 	if routerError.Class != "" {
@@ -486,6 +530,10 @@ func (v *validator) registeredClass(row *spectypes.ErrorRow, routerError *common
 		if !row.Answer && (row.Class != "" || row.Reason != "") {
 			v.add(id, "4.1/class", ReasonRuleViolation, "%s declares no class where it is registered (the router relies on it, or its family's table has not moved): a row naming it gives none", row.Error)
 		}
+		return
+	}
+	if pending, ok := common.RowClassesPendingInLavaSpecs[routerError.Name]; ok && !row.Answer && row.Class == pending.Class && row.Reason == pending.Reason {
+		// A row written before the router changed the class: the registered class acts.
 		return
 	}
 	if row.Class != routerError.Class {

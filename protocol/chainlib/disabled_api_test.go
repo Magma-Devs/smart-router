@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/common"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	specutils "github.com/magma-Devs/smart-router/utils/keeper"
 	"github.com/stretchr/testify/require"
@@ -68,6 +69,7 @@ func TestDisabledApi_InheritedOverrideIsRefused(t *testing.T) {
 
 	_, err = parseJSONRPC(t, parser, "eth_sendTransaction")
 	require.ErrorContains(t, err, "api is disabled")
+	require.ErrorIs(t, err, common.APIDisabledError, "the listener refuses it with 400 REQUEST_REFUSED (MAG-5247)")
 
 	// The rest of the inherited spec is untouched, the write ETH1 keeps enabled included.
 	msg, err := parseJSONRPC(t, parser, "eth_sendRawTransaction")
@@ -87,6 +89,7 @@ func TestDisabledApi_InheritedOverrideIsRefused(t *testing.T) {
 	_, err = parser.ParseMsg("", []byte(`[{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_sendTransaction","params":[]}]`),
 		http.MethodPost, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 	require.ErrorContains(t, err, "api is disabled")
+	require.ErrorIs(t, err, common.APIDisabledError)
 }
 
 // A method one collection disables and another serves stays served, whichever loads first.
@@ -508,4 +511,41 @@ func TestDisabledCollection_OnlyItsApisLoad(t *testing.T) {
 	require.Len(t, parser.apiCollections, 1)
 	_, ok := parser.apiCollections[CollectionKey{ConnectionType: http.MethodPost, InternalPath: "/off", Addon: "off"}]
 	require.False(t, ok)
+}
+
+// The parser's refusal of a method the spec switches off names that method on every interface
+// (DisabledMethodError), and is still common.APIDisabledError, which the listeners refuse as before.
+// The router counts the refused request under that name (MAG-5250). On REST the name is the spec's
+// path, not the one the caller wrote, so the label stays one of the spec's names.
+func TestDisabledApi_TheRefusalNamesTheMethod(t *testing.T) {
+	for _, tc := range chainParserCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := spectypes.Spec{Index: "TEST", Enabled: true, ApiCollections: []*spectypes.ApiCollection{{
+				Enabled:        true,
+				CollectionData: spectypes.CollectionData{ApiInterface: tc.name, Type: connectionType_test},
+				Apis:           []*spectypes.Api{{Name: "API1", Enabled: true}, {Name: "API2", Enabled: false}},
+			}}}
+			_, serverApis, _, _, _, _ := getServiceApis(spec, tc.name)
+			_, err := tc.getSupportedApi(serverApis, "API2")
+			require.ErrorIs(t, err, common.APIDisabledError)
+			require.ErrorContains(t, err, "api is disabled")
+			var disabled *DisabledMethodError
+			require.ErrorAs(t, err, &disabled)
+			require.Equal(t, "API2", disabled.Method)
+		})
+	}
+	t.Run("rest, a path the spec writes with a placeholder", func(t *testing.T) {
+		parser, err := NewRestChainParser()
+		require.NoError(t, err)
+		parser.SetSpec(spectypes.Spec{Index: "TEST", Enabled: true, ApiCollections: []*spectypes.ApiCollection{{
+			Enabled:        true,
+			CollectionData: spectypes.CollectionData{ApiInterface: spectypes.APIInterfaceRest, Type: http.MethodGet},
+			Apis:           []*spectypes.Api{{Name: "/tx/{hash}", Enabled: false}},
+		}}})
+		_, err = parser.getSupportedApi("/tx/0xabc", http.MethodGet)
+		require.ErrorIs(t, err, common.APIDisabledError)
+		var disabled *DisabledMethodError
+		require.ErrorAs(t, err, &disabled)
+		require.Equal(t, "/tx/{hash}", disabled.Method)
+	})
 }

@@ -184,3 +184,59 @@ func TestChainAnOptedOutChainFallsBackWithAFailingParent(t *testing.T) {
 	good := Chain(specs, "OPTOUTGOOD")
 	require.False(t, good.Fallback(), "%v", good.Findings)
 }
+
+// A chain's plain_text names REST reads it declares, or an import does (PRD §2.1, MAG-5254): the list
+// matches a read's method exactly, so an entry that names no api would leave the read it meant
+// JSON-only. A child can name its parent's apis, and only add to a parent's list: declaring the list
+// is the chain's opt-in, which every child of an opted-in chain inherits, "inherit": false or not
+// (revision 15), and cannot undo.
+func TestChainChecksPlainTextNamesADeclaredRESTApi(t *testing.T) {
+	restSpec := func(index, imports, errors string) string {
+		raw := `{"index": "` + index + `", "enabled": true, "imports": [` + imports + `],
+			"api_collections": [{"enabled": true, "collection_data": {"api_interface": "rest", "type": "GET"},
+				"apis": [{"name": "/` + strings.ToLower(index) + `/{id}", "enabled": true}]}]`
+		if errors != "" {
+			raw += `, "errors": ` + errors
+		}
+		return raw + `}`
+	}
+	specs := catalog(t,
+		restSpec("GATEWAY", "", `{"schema_version": 1, "plain_text": ["GET /gateway/{id}"]}`),
+		restSpec("CHILD", `"GATEWAY"`, `{"schema_version": 1, "plain_text": ["GET /gateway/{id}", "GET /child/{id}"]}`),
+		restSpec("TYPO", "", `{"schema_version": 1, "plain_text": ["GET /typo/{ID}"]}`),
+		restSpec("OTHERVERB", "", `{"schema_version": 1, "plain_text": ["POST /otherverb/{id}"]}`),
+		restSpec("EMPTY", "", `{"schema_version": 1, "plain_text": []}`),
+		restSpec("ORPHAN", `"NOWHERE"`, `{"schema_version": 1, "plain_text": ["GET /nowhere/{id}"]}`),
+	)
+	require.Empty(t, Chain(specs, "GATEWAY").Findings, "its own api")
+	require.Empty(t, Chain(specs, "CHILD").Findings, "its own api and its parent's")
+	require.Empty(t, Chain(specs, "EMPTY").Findings, "an empty list names nothing to check")
+
+	for _, chain := range []string{"TYPO", "OTHERVERB"} {
+		result := Chain(specs, chain)
+		require.Equal(t, ReasonRuleViolation, result.Reason, chain)
+		require.Equal(t, []string{"2.1/plain_text"}, rules(result.Findings), "%s: %v", chain, result.Findings)
+	}
+	require.NotContains(t, rules(Chain(specs, "ORPHAN").Findings), "2.1/plain_text", "with an import unread, its apis are unknown")
+
+	// An entry names an api as the spec writes it: with spaces (CONCORDIUM) or without a leading
+	// slash (ARWEAVE's POST collection).
+	named := catalog(t,
+		`{"index": "SPACED", "enabled": true, "api_collections": [{"enabled": true, "collection_data": {"api_interface": "rest", "type": "GET"},
+			"apis": [{"name": "/v0/accBalance/{account address}", "enabled": true}]}],
+			"errors": {"schema_version": 1, "plain_text": ["GET /v0/accBalance/{account address}"]}}`,
+		`{"index": "SLASHLESS", "enabled": true, "api_collections": [{"enabled": true, "collection_data": {"api_interface": "rest", "type": "POST"},
+			"apis": [{"name": "transaction", "enabled": true}]}],
+			"errors": {"schema_version": 1, "plain_text": ["POST transaction"]}}`,
+		`{"index": "SLASHLESSTYPO", "enabled": true, "api_collections": [{"enabled": true, "collection_data": {"api_interface": "rest", "type": "POST"},
+			"apis": [{"name": "transaction", "enabled": true}]}],
+			"errors": {"schema_version": 1, "plain_text": ["POST transactions"]}}`,
+	)
+	require.Empty(t, Chain(named, "SPACED").Findings, "a CONCORDIUM-style name with a space")
+	require.Empty(t, Chain(named, "SLASHLESS").Findings, "an ARWEAVE-style name without a slash")
+	require.Equal(t, []string{"2.1/plain_text"}, rules(Chain(named, "SLASHLESSTYPO").Findings), "a slash-less name the chain does not declare")
+
+	resolved := spectypes.ResolveErrors(specs, "CHILD")
+	require.True(t, resolved.DeclaresPlainText())
+	require.Equal(t, []string{"GET /gateway/{id}", "GET /child/{id}"}, resolved.PlainText)
+}

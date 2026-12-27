@@ -67,13 +67,14 @@ func failedFor(reason string, err error) error {
 
 // requestFailure is the reason a check's request failed: unauthorized for an HTTP 401 or 403,
 // read from the error's type, request_failed otherwise. A JSON-RPC 401 arrives classed as
-// NODE_UNAUTHORIZED, a 403 as the client's HTTPError.
+// NODE_UNAUTHORIZED and a 403 as NODE_ACCESS_DENIED (the provider refusing the router, MAG-5248
+// item 1), or as the client's HTTPError.
 func requestFailure(err error) string {
 	var clientStatus rpcclient.HTTPError
 	var directStatus *routersession.HTTPStatusError
 	status := 0
 	switch {
-	case errors.Is(err, common.RouterErrorNodeUnauthorized):
+	case errors.Is(err, common.RouterErrorNodeUnauthorized), errors.Is(err, common.RouterErrorNodeAccessDenied):
 		return ReasonUnauthorized
 	case errors.As(err, &clientStatus):
 		status = clientStatus.StatusCode
@@ -84,6 +85,68 @@ func requestFailure(err error) string {
 		return ReasonUnauthorized
 	}
 	return ReasonRequestFailed
+}
+
+// nodeAnswer is a check's or head read's error that came with the node's own error reply, and the
+// error registry's reading of that reply (MAG-5861). Its text is the error's own.
+type nodeAnswer struct {
+	verdict *common.RouterError
+	err     error
+}
+
+func (e *nodeAnswer) Error() string { return e.err.Error() }
+func (e *nodeAnswer) Unwrap() error { return e.err }
+
+// answeredWith is err carrying the registry's reading of the node's error reply; err as it is
+// when either is nil.
+func answeredWith(verdict *common.RouterError, err error) error {
+	if verdict == nil || err == nil {
+		return err
+	}
+	return &nodeAnswer{verdict: verdict, err: err}
+}
+
+// nodeSaysMethodUnknown reports whether err came with a reply in which the node says it does not
+// know the method it was asked: the error registry's method-unknown rows, NODE_METHOD_NOT_FOUND
+// (JSON-RPC -32601 and the wordings filed with it) and NODE_UNIMPLEMENTED (gRPC Unimplemented, HTTP
+// 501). A node that knows the method but refuses it (NODE_METHOD_NOT_SUPPORTED) does not.
+func nodeSaysMethodUnknown(err error) bool {
+	var answer *nodeAnswer
+	if !errors.As(err, &answer) {
+		return false
+	}
+	return answer.verdict.Code == common.RouterErrorNodeMethodNotFound.Code || answer.verdict.Code == common.RouterErrorNodeUnimplemented.Code
+}
+
+// replyVerdict is the error registry's reading of a reply the node answered with an error, or nil
+// for a reply that is none: a gRPC error by its status, a JSON-RPC error object by its code and
+// message, any other error reply by its status and the interface checker's message.
+func (cf *ChainFetcher) replyVerdict(chainMessage ChainMessageForSend, reply *RelayReplyWrapper) *common.RouterError {
+	if reply == nil || reply.RelayReply == nil {
+		return nil
+	}
+	scope := common.ChainScopeOf(cf.endpoint.ChainID)
+	if nodeErr := grpcNodeErrorReply(reply, chainMessage); nodeErr != nil {
+		return common.ClassifyErrorIn(nil, scope, common.TransportGRPC, reply.StatusCode, nodeErr.Error())
+	}
+	hasError, message := chainMessage.CheckResponseError(reply.RelayReply.Data, reply.StatusCode)
+	code := reply.StatusCode
+	if input, err := FormatResponseForParsing(reply.RelayReply, chainMessage); err == nil {
+		if jsonErr := input.GetError(); jsonErr != nil {
+			hasError, code, message = true, jsonErr.Code, jsonErr.Message
+		}
+	}
+	if !hasError {
+		return nil
+	}
+	return common.ClassifyErrorIn(nil, scope, common.ApiInterfaceToTransport(cf.endpoint.ApiInterface), code, message)
+}
+
+// sendVerdict is the error registry's reading of a request the node url failed: the error reply
+// an HTTP error status carried, a gRPC status, or the status alone.
+func (cf *ChainFetcher) sendVerdict(err error) *common.RouterError {
+	verdict, _, _ := ClassifyNodeErrorWithDetailsIn(err, common.ChainScopeOf(cf.endpoint.ChainID), common.ApiInterfaceToTransport(cf.endpoint.ApiInterface))
+	return verdict
 }
 
 // deadlineFailure is a failure that came with the pass's deadline (deadlineContext).

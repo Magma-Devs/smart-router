@@ -28,10 +28,17 @@ import (
 // url's chain tracker, the other urls and tiers, one client's share of it, and the dials.
 
 // headPollCounter is a chain tracker's fetcher that counts the head polls it answers.
+//
+// It is kept beside chaintracker's fakeFetcher on purpose: that one is a _test.go type, so this
+// package cannot reach it, and these tests need only a head that moves on every poll and the count
+// of polls, not fakeFetcher's failures, delays, forks and pruning window.
 type headPollCounter struct {
 	polls atomic.Int32
 	block atomic.Int64
 }
+
+// The fake fails to build here, not inside a test, when ChainFetcher changes.
+var _ chaintracker.ChainFetcher = (*headPollCounter)(nil)
 
 func (f *headPollCounter) FetchLatestBlockNum(context.Context) (int64, error) {
 	f.polls.Add(1)
@@ -160,14 +167,14 @@ func TestXRPLSubscription_OneClientHoldsAtMostHalfOfAURL(t *testing.T) {
 	require.False(t, manager.subscriptionHoldoffs().HeldOff(node.URL(), node.URL()))
 }
 
-// subscribeXRPLVia subscribes a client the ingress named by address, from consumerIp, the address
+// subscribeXRPLVia subscribes a client the ingress named by address, from clientIp, the address
 // its connection came from: a gateway's, behind one.
-func subscribeXRPLVia(t *testing.T, manager *DirectWSSubscriptionManager, address, consumerIp, wsUID string, params interface{}) (<-chan *pairingtypes.RelayReply, error) {
+func subscribeXRPLVia(t *testing.T, manager *DirectWSSubscriptionManager, address, clientIp, wsUID string, params interface{}) (<-chan *pairingtypes.RelayReply, error) {
 	t.Helper()
 	request := xrplRequest(t, "subscribe", `1`, params)
 	ctx, cancel := context.WithCancel(chainlib.WithSubscriptionClientAddress(context.Background(), address))
 	t.Cleanup(cancel)
-	_, pushes, err := manager.StartSubscription(ctx, request, "dapp", consumerIp, wsUID, nil)
+	_, pushes, err := manager.StartSubscription(ctx, request, "dapp", clientIp, wsUID, nil)
 	if err == nil {
 		drainPushes(pushes)
 	}
@@ -301,11 +308,11 @@ func TestXRPLSubscription_SubscribesThatDifferOnlyInUnreadFieldsShareOne(t *test
 	require.Equal(t, 2, node.socketCount())
 	require.JSONEq(t, `2`, string(node.requestsFor("subscribe")[1]["api_version"]))
 
-	unsubscribe := func(consumerIp, wsUID string, params interface{}) {
+	unsubscribe := func(clientIp, wsUID string, params interface{}) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, err := manager.Unsubscribe(ctx, xrplRequest(t, "unsubscribe", `2`, params), "dapp", consumerIp, wsUID, nil)
+		_, err := manager.Unsubscribe(ctx, xrplRequest(t, "unsubscribe", `2`, params), "dapp", clientIp, wsUID, nil)
 		require.NoError(t, err)
 	}
 	unsubscribe("10.0.0.1", "ws-a", ledgerWith(map[string]interface{}{"n": 1}))
@@ -517,13 +524,13 @@ func TestXRPLSubscription_AURLThatFilledAfterSelectionSendsTheSubscriptionOn(t *
 
 // filledAfterSelection is refusing as selection saw it before a url filled: open for the first
 // looks, then as refusing reads it now.
-func filledAfterSelection(refusing func(string) bool, looks int32) func(string) bool {
+func filledAfterSelection(refusing func(context.Context, string) bool, looks int32) func(context.Context, string) bool {
 	var seen atomic.Int32
-	return func(url string) bool {
+	return func(ctx context.Context, url string) bool {
 		if seen.Add(1) <= looks {
 			return false
 		}
-		return refusing(url)
+		return refusing(ctx, url)
 	}
 }
 
@@ -809,9 +816,15 @@ func TestWebsocketUpstreamConnectionsPerURLSetsThePool(t *testing.T) {
 	node := newStreamingRippled(t, "ok")
 	manager := streamingManager(t, config, node.URL())
 	require.Equal(t, 2, manager.subscriptionsPerHolder())
+	// Account subscriptions on three connections, and a subscription to streams on the last, which
+	// account subscriptions leave free.
 	for i := range 4 {
 		client := fmt.Sprintf("10.0.0.%d", i+1)
-		_, pushes, err := subscribeXRPLFrom(t, manager, client, "ws-"+client, `1`, accountParams(fmt.Sprintf("rA%d", i)))
+		params := accountParams(fmt.Sprintf("rA%d", i))
+		if i == 3 {
+			params = streamsParams("ledger")
+		}
+		_, pushes, err := subscribeXRPLFrom(t, manager, client, "ws-"+client, `1`, params)
 		require.NoError(t, err, "subscribe %d", i)
 		drainPushes(pushes)
 	}

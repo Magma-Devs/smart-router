@@ -13,8 +13,8 @@ import (
 // reply keeps the verdict the router's own rows give until the switch (MAG-5609) says otherwise.
 //
 // The comparison is at the family stage, not only the final verdict: a family row the spec lacks
-// counts as code_only even when the transport rows behind it give the same verdict, so the 7- and
-// 30-day windows (PRD §7 Step 2) can't report zero mismatches over coverage the table deletion would
+// counts as code_only even when the transport rows behind it give the same verdict, so the read and
+// write windows (PRD §7 Step 2) can't report zero mismatches over coverage the table deletion would
 // lose. What runs ahead on both sides is the prefix (§3.2 steps 1 to 3, with no policy: write rows
 // act only at stage all), the router-owned XRP rows that come first (§5.5) and the Cosmos refusal
 // stage; a reply one of them decides is compared nowhere.
@@ -37,8 +37,10 @@ const (
 
 // SpecRowFamilies are the families whose tables Step 1 moved into their root specs (PRD §7 Step 1,
 // MAG-5607): SOLANA, BTC, COSMOSSDK, STRK, NEAR and XRP. Their tables are the family stage the side by
-// side compares, and the ones the switch deletes (PRD §7 Step 2); a family table that arrived after
-// the PRD's baseline (Tron, Stellar, Aptos) stays, so it is not compared.
+// side compares, and the ones the switch deletes (PRD §7 Step 2). A family table that arrived after
+// the PRD's baseline (Tron, Stellar, Aptos) moves into its specs before reads and is deleted with
+// the rest, but it is not compared: its chains' row hits count as spec_only, which the windows
+// leave out (PRD §7 Step 1).
 var SpecRowFamilies = []ChainFamily{
 	ChainFamilySolana, ChainFamilyBitcoin, ChainFamilyNEAR, ChainFamilyStarknet, ChainFamilyXRP, ChainFamilyCosmosSDK,
 }
@@ -79,7 +81,7 @@ func (p *ChainErrorPolicy) CompareAtFamilyStage(scope ChainScope, record ErrorRe
 	if ctx.IsWrite {
 		comparison.Scope = SpecRowsScopeWrite
 	}
-	if row, ok := MatchErrorRow(p.section.Rows, record, ctx.Method, ctx.IsWrite); ok {
+	if row, ok := matchSpecRow(p.section, p.VerdictOf, record, ctx); ok {
 		comparison.Row = row
 		comparison.SpecError = row.Error
 	}

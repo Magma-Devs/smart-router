@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"sync"
 	"testing"
@@ -86,6 +87,21 @@ func TestRelayEndCrossValidation_AServedRelayHasNoReason(t *testing.T) {
 	require.Equal(t, common.CrossValidationReasonNoAgreement, failed.reason)
 }
 
+// contained is the served result's: a round agreed by containment says so, and a failed round
+// never does, whatever its result carries.
+func TestRelayEndCrossValidation_ContainedIsTheServedResults(t *testing.T) {
+	processor := crossValidationRound(t, crossValidationHeaders("2", "2"), nil)
+	answers := []common.RelayResult{answerOf("p1", `{"result":{"a":"0x1"}}`), answerOf("p2", `{"result":{"a":"0x1","b":"0x2"}}`)}
+	consensus := &common.RelayResult{CrossValidation: 2, CrossValidationContained: true}
+
+	served := relayEndCrossValidationOf(processor, consensus, answers, nil, 2, false)
+	require.True(t, served.contained)
+	require.Equal(t, 1, served.mostAgreeing, "most_agreeing counts one response hash")
+
+	require.False(t, relayEndCrossValidationOf(processor, consensus, answers, nil, 2, true).contained)
+	require.False(t, relayEndCrossValidationOf(processor, &common.RelayResult{CrossValidation: 2}, answers, nil, 2, false).contained)
+}
+
 // A relay that ends without its round failing, as when the client leaves while the providers are
 // still out, has no reason: neither its result nor its processor carries one.
 func TestRelayEndCrossValidation_ARoundThatDidNotFailHasNoReason(t *testing.T) {
@@ -153,8 +169,8 @@ func TestRelayEndCrossValidation_AskedIsZeroWhenTheGroupGuardRefuses(t *testing.
 	read := captureRelayEnds(t)
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "ETH1")
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
-	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	providers := map[uint64]*routersession.ProviderSessions{}
 	for i, upstream := range []struct {
 		name, group string
 		tip         int64
@@ -176,7 +192,7 @@ func TestRelayEndCrossValidation_AskedIsZeroWhenTheGroupGuardRefuses(t *testing.
 		},
 	}}})
 	require.NoError(t, err)
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	server := &RPCSmartRouterServer{
 		listenEndpoint:          rpcEndpoint,
@@ -237,6 +253,82 @@ func TestRelayEndCrossValidation_AskedLeavesOutAttemptsNeverSent(t *testing.T) {
 		require.Equal(t, attemptOutcomeNotSent, attempt["outcome"])
 	}
 	require.Equal(t, float64(0), round["asked"], "no provider was sent the request")
+}
+
+// Each answer of a cross-validated round carries the hash the round compared it by, so relay_end
+// alone tells which providers agreed and which differed (MAG-5347). It is the digest the
+// cross-validation record gives the same provider, so the two lines join on it. A node error is no
+// answer and carries none.
+//
+// Three of four have to agree: node-a and node-b do, node-c differs and node-d's node error does not
+// count. The round cannot reach its threshold, and it ends only once every provider is in.
+func TestRelayEndCrossValidation_EachAnswerCarriesTheHashItWasComparedBy(t *testing.T) {
+	rand.InitRandomSeed()
+	read := captureRelayEnds(t)
+	const guid = 5_347_001
+	var recordMu sync.Mutex
+	var record *crossValidationRecord
+	crossValidationRecordObserveForTest = func(rec *crossValidationRecord) {
+		if rec.RequestID == "5347001" {
+			recordMu.Lock()
+			record = rec
+			recordMu.Unlock()
+		}
+	}
+	t.Cleanup(func() { crossValidationRecordObserveForTest = nil })
+	server := newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t),
+		relayEndNode{"node-a", relayEndReply(200, `{"jsonrpc":"2.0","id":1,"result":"0x10"}`, 0)},
+		// The same answer with its keys in another order: the round counts it as node-a's.
+		relayEndNode{"node-b", relayEndReply(200, `{"result":"0x10","id":1,"jsonrpc":"2.0"}`, 0)},
+		relayEndNode{"node-c", relayEndReply(200, `{"jsonrpc":"2.0","id":1,"result":"0x11"}`, 0)},
+		relayEndNode{"node-d", relayEndReply(200, relayEndReverted, 0)},
+	)
+
+	result, err := sendRelayEnd(t, server, guid, relayEndShortWait, "", relayEndRead, relayEndCrossValidate(4, 3)...)
+	require.Error(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, common.CrossValidationReasonNoAgreement, result.CrossValidationFailureReason)
+
+	line := onlyRelayEnd(t, read(), guid)
+	_, round := relayEndRound(t, line)
+	require.Equal(t, float64(2), round["most_agreeing"], "setup: node-a and node-b agree")
+	list, isList := relayEndField(t, line, "attempts").([]any)
+	require.True(t, isList)
+	attempts := map[string]map[string]any{}
+	for _, raw := range list {
+		attempt, isObject := raw.(map[string]any)
+		require.True(t, isObject)
+		attempts[fmt.Sprint(attempt["upstream"])] = attempt
+	}
+	require.Len(t, attempts, 4, "an attempt per provider")
+
+	hashOf := func(upstream string) string {
+		t.Helper()
+		attempt := attempts[upstream]
+		require.Equal(t, attemptOutcomeOK, attempt["outcome"], "setup: %s answered", upstream)
+		hash, isString := attempt["response_hash"].(string)
+		require.True(t, isString, "%s's answer carries its hash: %v", upstream, attempt)
+		require.Regexp(t, `^[0-9a-f]{64}$`, hash, "a SHA-256 in hex")
+		return hash
+	}
+	require.Equal(t, hashOf("node-a"), hashOf("node-b"), "the providers that agreed share a hash")
+	require.NotEqual(t, hashOf("node-a"), hashOf("node-c"), "the provider that differed has its own")
+	require.Equal(t, attemptOutcomeNodeError, attempts["node-d"]["outcome"])
+	require.NotContains(t, attempts["node-d"], "response_hash", "a node error is no answer the round compared")
+
+	require.Eventually(t, func() bool {
+		recordMu.Lock()
+		defer recordMu.Unlock()
+		return record != nil
+	}, 5*time.Second, 10*time.Millisecond, "the round's cross-validation record")
+	recordMu.Lock()
+	defer recordMu.Unlock()
+	for _, endpoint := range record.Endpoints {
+		if endpoint.Outcome == common.CrossValidationStragglerOutcomeNodeError {
+			continue
+		}
+		require.Equal(t, endpoint.Digest, hashOf(endpoint.ProviderAddress), "relay_end and the record give %s one hash", endpoint.ProviderAddress)
+	}
 }
 
 // A client that leaves after an attempt came back does not leave the reason empty: the round's

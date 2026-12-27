@@ -87,6 +87,25 @@ func TestLogEvent_ReachesEveryEnabledSink(t *testing.T) {
 	require.Equal(t, 1, buffered)
 }
 
+// A JSONBool attribute is written as a JSON boolean, on a declared event and on a plain line; a plain
+// bool keeps being written as a string (MAG-6269: access_refused's probe is a bool).
+func TestFormatEvent_JSONBoolIsABoolean(t *testing.T) {
+	declared := DeclaredEvent{Name: "test_bool", Schema: 1}
+	out := captureLog(t, zerolog.InfoLevel, func() {
+		FormatEvent(LOG_INFO, declared, "typed", nil, LogAttr("probe", JSONBool(true)), LogAttr("client", JSONBool(false)), LogAttr("plain", true))
+		FormatInfo("plain line", LogAttr("probe", JSONBool(false)))
+	})
+	lines := jsonLines(t, out)
+	require.Len(t, lines, 2)
+	require.Equal(t, true, lines[0]["probe"])
+	require.Equal(t, false, lines[0]["client"])
+	require.Equal(t, "true", lines[0]["plain"], "a plain bool stays a string")
+	require.Equal(t, false, lines[1]["probe"])
+
+	err := FormatEvent(LOG_INFO, declared, "typed", nil, LogAttr("probe", JSONBool(true)))
+	require.Contains(t, err.Error(), "probe:true", "the returned text names it as the other attributes")
+}
+
 // A declared narrative line keeps its level, message and string fields, adds event and schema, and is
 // written at every configured level; the level still filters the plain lines around it.
 func TestFormatEvent_WrittenWhateverTheLevel(t *testing.T) {

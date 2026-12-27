@@ -92,7 +92,7 @@ func TestStickyClaimCounts_AResetReclaimsRatherThanAdopts(t *testing.T) {
 // (NewCacheStickyStore returned nil). It reads as not shared, like a router that never asked, and only
 // SharedStickyRequested tells the two apart.
 func TestStickyClaimCounts_SharedStickyRequestedTellsRefusedFromNeverAsked(t *testing.T) {
-	neverAsked := CreateConsumerSessionManager()
+	neverAsked := CreateSessionManager()
 	require.False(t, neverAsked.SharedStickyRequested())
 
 	refused := stickyCSM(t, nil)
@@ -126,7 +126,7 @@ func TestStickyClaimCounts_WithoutARegistryTheFeatureReadsOff(t *testing.T) {
 // without a label, or sharing another's, fails here, as does one the route's documentation does not
 // list yet.
 func TestStickyClaimCounts_EveryOutcomeHasASlot(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	for outcome := range numStickyOutcomes {
 		require.NotEmpty(t, stickyOutcomes[outcome], "outcome %d has no label", outcome)
 		for n := stickyOutcome(0); n <= outcome; n++ {

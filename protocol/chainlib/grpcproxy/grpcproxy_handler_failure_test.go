@@ -9,6 +9,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -69,4 +70,42 @@ func TestGRPCProxy_AHandlerPanicAnswersInternalAndKeepsServing(t *testing.T) {
 			require.Equal(t, "echo-unary", resp.Response)
 		})
 	}
+}
+
+// methodlessStream is a server stream whose context carries no method name, which a call through
+// a gRPC server always has. It records the trailer the handler sets.
+type methodlessStream struct {
+	grpc.ServerStream
+	trailer metadata.MD
+}
+
+func (s *methodlessStream) Context() context.Context  { return context.Background() }
+func (s *methodlessStream) SetTrailer(md metadata.MD) { s.trailer = metadata.Join(s.trailer, md) }
+
+// A call the router cannot read the method name of is the router's own failure: INTERNAL,
+// ROUTER_FAULT in Router-Error and in the status's ErrorInfo detail, with the request id in
+// router-guid and in the detail (MAG-5131). Nothing is relayed.
+func TestGRPCProxy_ACallWithoutAMethodNameIsTheRoutersFault(t *testing.T) {
+	relayed := false
+	handler := makeProxyFunc(func(context.Context, string, []byte) ([]byte, metadata.MD, metadata.MD, error) {
+		relayed = true
+		return nil, nil, nil, nil
+	}, nil, nil)
+	stream := &methodlessStream{}
+
+	err := handler(nil, stream)
+
+	st := status.Convert(err)
+	require.Equal(t, codes.Internal, st.Code(), "%v", err)
+	require.Equal(t, NoMethodNameMessage, st.Message())
+	require.Equal(t, []string{routerErrorRouterFault}, stream.trailer.Get(common.ROUTER_ERROR_HEADER_NAME))
+	guid := stream.trailer.Get(common.GUID_HEADER_NAME)
+	require.Len(t, guid, 1, "the reply carries the request id")
+	require.Len(t, st.Details(), 1, "one detail, the router's ErrorInfo")
+	info, ok := st.Details()[0].(*errdetails.ErrorInfo)
+	require.True(t, ok, "an ErrorInfo detail, not %T", st.Details()[0])
+	require.Equal(t, routerErrorRouterFault, info.GetReason())
+	require.Equal(t, RouterErrorDomain, info.GetDomain())
+	require.Equal(t, map[string]string{RouterReplyGUIDKey: guid[0]}, info.GetMetadata())
+	require.False(t, relayed, "nothing is relayed")
 }

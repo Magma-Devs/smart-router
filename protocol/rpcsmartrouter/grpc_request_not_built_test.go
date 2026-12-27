@@ -18,6 +18,7 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
@@ -160,7 +161,9 @@ func TestGRPCListener_ARequestTheRouterCouldNotBuildCountsAgainstNoProvider(t *t
 // A JSON request whose method definition no node asked could look up, for want of an answer rather
 // than for the node's answer that it lacks the method, reaches no node and gets UNAVAILABLE with the
 // router's sentence (MAG-5134): another lookup may succeed. Here every node's reflection is
-// unavailable. A write's reply says it was not sent, and names no node.
+// unavailable. A write's reply says it was not sent, and names no node. No provider could be sent the
+// request, so its router error is NO_PROVIDERS, never NO_PROVIDER_ANSWER, which says the request was
+// sent (MAG-5131).
 func TestGRPCListener_ARequestWhoseLookupFailedWithoutAnAnswerIsUnavailable(t *testing.T) {
 	var addrs []string
 	for range 2 {
@@ -170,6 +173,7 @@ func TestGRPCListener_ARequestWhoseLookupFailedWithoutAnAnswerIsUnavailable(t *t
 	for _, method := range []string{undescribedReadMethod, undescribedWriteMethod} {
 		_, trailer, err := invokeRaw(t, client, method, []byte(`{"id":"7"}`))
 		require.Equal(t, codes.Unavailable, status.Code(err), "%s: %v", method, err)
+		requireGRPCRouterReply(t, err, trailer, codes.Unavailable, chainlib.RouterReplyNoProviders)
 		require.Equal(t, common.GRPCRequestNotSentError.Error(), status.Convert(err).Message(), method)
 		require.Empty(t, trailer.Get(common.PROVIDER_ADDRESS_HEADER_NAME), "%s: no node received it", method)
 		if method == undescribedWriteMethod {

@@ -200,6 +200,11 @@ type RelayCacheSet struct {
 	StatusCode int `json:"status_code"`
 	// KeyPrefix scopes every key this write derives; see RelayCacheGet.KeyPrefix.
 	KeyPrefix string `json:"key_prefix"`
+	// KeepFor, in nanoseconds, is how long the writer asks the store to keep an entry that is not
+	// final, when that is longer than the chain's short lifetime (core.Policy.KeptFor). Zero asks
+	// for nothing. A cache server that does not know the field keeps the entry for the short
+	// lifetime.
+	KeepFor int64 `json:"keep_for,omitempty"`
 }
 
 func (r *RelayCacheSet) GetKeyPrefix() string {
@@ -207,6 +212,13 @@ func (r *RelayCacheSet) GetKeyPrefix() string {
 		return r.KeyPrefix
 	}
 	return ""
+}
+
+func (r *RelayCacheSet) GetKeepFor() int64 {
+	if r != nil {
+		return r.KeepFor
+	}
+	return 0
 }
 
 func (r *RelayCacheSet) GetRequestHash() []byte {
@@ -401,9 +413,10 @@ func (r *EndpointObservationReply) GetAgeMs() int64 {
 // never a node URL: those carry credentials.
 //
 // Epoch is the router epoch the claim was made in. Epochs are derived from wall clock, so every
-// pod computes the same number without coordinating, which lets a reader apply the same
-// staleness rule the pod-local pin table applies. TtlMs is only a backstop so a claim cannot
-// outlive its usefulness if nobody reads it; the epoch is what decides validity.
+// pod computes the same number without coordinating. TtlMs is how long the store holds the claim,
+// and it is the claim's lifetime: the reply reports how much of it is left, and a router trusts
+// its local copy for exactly that long (MAG-4128). A router that gets no remaining time, from a
+// cache server older than the field, falls back to judging the claim by its Epoch.
 type StickySessionSet struct {
 	ChainId      string `json:"chain_id"`
 	ApiInterface string `json:"api_interface"`
@@ -436,10 +449,22 @@ type StickySessionGet struct {
 // call. On a read, Found=false means no live claim exists (never made, or expired). On a write
 // it is never a miss: it is either the claim just accepted or the live claim that beat it, which
 // is what makes a lost race resolvable inside the request that caused it.
+//
+// TtlMs is how long the store will still hold that entry, on the store's clock. Created is true
+// only on the write that stored it. Both are absent from a cache server older than MAG-4128,
+// where they read as zero and false: a router takes TtlMs == 0 as "not reported" and then
+// ignores Created too.
+//
+// Known limit: TtlMs is whole milliseconds, rounded down, so a live claim with less than one
+// millisecond left also reports zero. For that last millisecond a router reads the reply as an
+// older server's and falls back to the claim's epoch. It is left so on purpose: reporting such a
+// claim as one millisecond would let a router trust its copy after the store dropped the claim.
 type StickySessionReply struct {
 	Found    bool   `json:"found"`
 	Provider string `json:"provider"`
 	Epoch    uint64 `json:"epoch"`
+	TtlMs    int64  `json:"ttl_ms"`
+	Created  bool   `json:"created"`
 	// KeyPrefix echoes the keyspace the server scoped the claim by; see
 	// CacheRelayReply.KeyPrefix.
 	KeyPrefix string `json:"key_prefix"`
@@ -471,4 +496,18 @@ func (r *StickySessionReply) GetEpoch() uint64 {
 		return r.Epoch
 	}
 	return 0
+}
+
+func (r *StickySessionReply) GetTtlMs() int64 {
+	if r != nil {
+		return r.TtlMs
+	}
+	return 0
+}
+
+func (r *StickySessionReply) GetCreated() bool {
+	if r != nil {
+		return r.Created
+	}
+	return false
 }

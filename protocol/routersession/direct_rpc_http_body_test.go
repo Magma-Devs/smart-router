@@ -7,11 +7,14 @@ import (
 	"io"
 	"math/rand/v2"
 	"net/http"
+	"runtime"
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 // gzipBytes compresses with the standard library on purpose: the reader under test
@@ -108,6 +111,182 @@ func TestReadHTTPResponseBody(t *testing.T) {
 			require.Contains(t, err.Error(), "inflating gzip reply")
 		})
 	}
+}
+
+// MAG-6466: a failed reply in a lone gzip is inflated within maxDecodedBodyBytes, as a failed answer
+// in any other coding is decoded (decodeContentCodings). Past the bound the inflate stops there. A
+// 429 keeps its bytes and its Content-Encoding, so NewHTTPStatusError reads it as a body the router
+// cannot decode, and the node's 429 goes back without its body (rulebook Part I C4). Any other status
+// is not read, as a stream that does not inflate is not.
+func TestReadHTTPResponseBody_AFailedReplyInflatesWithinTheBound(t *testing.T) {
+	within := bytes.Repeat([]byte("a"), maxDecodedBodyBytes)
+	past := bytes.Repeat([]byte("a"), 16*maxDecodedBodyBytes+1)
+	compressedWithin, compressedPast := gzipBytes(t, within), gzipBytes(t, past)
+	failed := func(status int, body []byte) (*http.Response, http.Header) {
+		header := http.Header{"Content-Encoding": {"gzip"}, "Content-Length": {strconv.Itoa(len(body))}}
+		resp := responseWith(body, header)
+		resp.StatusCode = status
+		return resp, header
+	}
+
+	t.Run("within the bound, a failed reply is inflated", func(t *testing.T) {
+		resp, header := failed(http.StatusServiceUnavailable, compressedWithin)
+		body, err := readHTTPResponseBody(resp)
+		require.NoError(t, err)
+		require.Equal(t, within, body)
+		require.Empty(t, header.Values("Content-Encoding"))
+		require.Empty(t, header.Values("Content-Length"))
+	})
+
+	for _, status := range []int{http.StatusBadRequest, http.StatusServiceUnavailable} {
+		t.Run(fmt.Sprintf("past the bound, a %d is not read, and its inflate stops at the bound", status), func(t *testing.T) {
+			resp, _ := failed(status, compressedPast)
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			_, err := readHTTPResponseBody(resp)
+			runtime.ReadMemStats(&after)
+			require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+			require.Contains(t, err.Error(), "inflating gzip reply")
+			require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(8*maxDecodedBodyBytes), "allocated while reading")
+		})
+	}
+
+	t.Run("past the bound, a 429 keeps its bytes and its coding, and its body is one the router cannot decode", func(t *testing.T) {
+		resp, header := failed(http.StatusTooManyRequests, compressedPast)
+		header.Set("Retry-After", "7")
+		body, err := readHTTPResponseBody(resp)
+		require.NoError(t, err)
+		require.Equal(t, compressedPast, body)
+		require.Equal(t, []string{"gzip"}, header.Values("Content-Encoding"))
+		httpErr := NewHTTPStatusError(http.StatusTooManyRequests, "429 Too Many Requests", header, body)
+		require.True(t, httpErr.BodyUndecodable)
+		require.True(t, httpErr.Forwardable(), "the node's 429 goes back, without its body")
+		require.Equal(t, 7*time.Second, httpErr.RetryAfter)
+	})
+
+	t.Run("a 429 that does not inflate keeps its bytes and its coding too", func(t *testing.T) {
+		truncated := compressedWithin[:len(compressedWithin)/2]
+		resp, header := failed(http.StatusTooManyRequests, truncated)
+		body, err := readHTTPResponseBody(resp)
+		require.NoError(t, err)
+		require.Equal(t, truncated, body)
+		require.True(t, NewHTTPStatusError(http.StatusTooManyRequests, "", header, body).BodyUndecodable)
+	})
+}
+
+// A reply under a status below 400 in a lone gzip is inflated within maxInflatedReplyBytes. Past the
+// bound it is not read, as a stream that does not inflate is not, and the inflate stops there. The
+// test lowers the bound through SwapInflatedReplyBoundForTest, so it inflates kilobytes, not 128 MiB.
+func TestReadHTTPResponseBody_AReplyBelow400InflatesWithinItsBound(t *testing.T) {
+	require.Equal(t, 128<<20, inflatedReplyBound(), "the bound in force without a test's override")
+
+	const bound = 64 << 10
+	t.Cleanup(SwapInflatedReplyBoundForTest(bound))
+	require.Equal(t, bound, inflatedReplyBound())
+
+	reply := func(status int, body []byte) (*http.Response, http.Header) {
+		header := http.Header{"Content-Encoding": {"gzip"}, "Content-Length": {strconv.Itoa(len(body))}, "Content-Type": {"application/json"}}
+		resp := responseWith(body, header)
+		resp.StatusCode = status
+		return resp, header
+	}
+
+	for _, status := range []int{http.StatusOK, http.StatusNoContent, http.StatusNotModified} {
+		for name, size := range map[string]int{"under the bound": bound - 1, "at the bound": bound} {
+			t.Run(fmt.Sprintf("%d, %s, is inflated", status, name), func(t *testing.T) {
+				plain := bytes.Repeat([]byte("a"), size)
+				resp, header := reply(status, gzipBytes(t, plain))
+				body, err := readHTTPResponseBody(resp)
+				require.NoError(t, err)
+				require.Equal(t, plain, body)
+				require.Empty(t, header.Values("Content-Encoding"))
+				require.Empty(t, header.Values("Content-Length"))
+				require.Equal(t, "application/json", header.Get("Content-Type"))
+			})
+		}
+
+		t.Run(fmt.Sprintf("%d, one byte past the bound, is not read", status), func(t *testing.T) {
+			resp, _ := reply(status, gzipBytes(t, bytes.Repeat([]byte("a"), bound+1)))
+			body, err := readHTTPResponseBody(resp)
+			require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+			require.Contains(t, err.Error(), "inflating gzip reply")
+			require.Nil(t, body)
+		})
+	}
+
+	t.Run("far past the bound, the inflate stops at the bound", func(t *testing.T) {
+		farPast := gzipBytes(t, bytes.Repeat([]byte("a"), 256*bound))
+		// The same read once first, so the read buffers and an inflater wait for reuse, as they do
+		// on a router that has read a reply before: the count below is then the read's own, whether
+		// or not another test ran first.
+		warm, _ := reply(http.StatusOK, farPast)
+		_, err := readHTTPResponseBody(warm)
+		require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+		resp, _ := reply(http.StatusOK, farPast)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err = readHTTPResponseBody(resp)
+		runtime.ReadMemStats(&after)
+		require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+		// The read buffers hold the bound once; no body is built from them past it.
+		require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(3*bound), "allocated while reading")
+	})
+
+	t.Run("concatenated members count together against the bound", func(t *testing.T) {
+		half := bytes.Repeat([]byte("b"), bound/2)
+		within := append(gzipBytes(t, half), gzipBytes(t, half)...)
+		resp, _ := reply(http.StatusOK, within)
+		body, err := readHTTPResponseBody(resp)
+		require.NoError(t, err)
+		require.Equal(t, append(append([]byte{}, half...), half...), body, "two members that fill the bound inflate to both")
+
+		past := append(append(gzipBytes(t, half), gzipBytes(t, half)...), gzipBytes(t, []byte("c"))...)
+		resp, _ = reply(http.StatusOK, past)
+		_, err = readHTTPResponseBody(resp)
+		require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge, "a third member one byte past the bound is not read")
+	})
+
+	t.Run("an empty gzip reply is still an empty body", func(t *testing.T) {
+		resp, header := reply(http.StatusOK, nil)
+		body, err := readHTTPResponseBody(resp)
+		require.NoError(t, err)
+		require.Empty(t, body)
+		require.Empty(t, header.Values("Content-Encoding"))
+	})
+
+	t.Run("a reply in no coding is read as it came, past the bound too", func(t *testing.T) {
+		plain := bytes.Repeat([]byte("a"), 2*bound)
+		header := http.Header{"Content-Length": {strconv.Itoa(len(plain))}}
+		body, err := readHTTPResponseBody(responseWith(plain, header))
+		require.NoError(t, err)
+		require.Equal(t, plain, body, "the bound is the gzip inflate's alone")
+	})
+}
+
+func TestSwapInflatedReplyBoundForTest_RestoresTheBound(t *testing.T) {
+	restoreOuter := SwapInflatedReplyBoundForTest(1 << 10)
+	restoreInner := SwapInflatedReplyBoundForTest(2 << 10)
+	require.Equal(t, 2<<10, inflatedReplyBound())
+	restoreInner()
+	require.Equal(t, 1<<10, inflatedReplyBound())
+	restoreOuter()
+	require.Equal(t, maxInflatedReplyBytes, inflatedReplyBound())
+}
+
+// gunzip refuses a limit of 0 or less rather than inflate through a reader of limit+1 bytes, which
+// would cut the stream short without an error, and so does a reply read under such a bound.
+func TestGunzip_RefusesALimitOfZeroOrLess(t *testing.T) {
+	compressed := gzipBytes(t, []byte(`{"jsonrpc":"2.0","id":1,"result":"0x10"}`))
+	for _, limit := range []int{0, -1} {
+		body, err := gunzip(bytes.NewReader(compressed), limit)
+		require.ErrorIs(t, err, errNoInflateLimit, "limit %d", limit)
+		require.Nil(t, body, "limit %d", limit)
+	}
+
+	t.Cleanup(SwapInflatedReplyBoundForTest(-1))
+	body, err := readHTTPResponseBody(responseWith(compressed, http.Header{"Content-Encoding": {"gzip"}}))
+	require.ErrorIs(t, err, errNoInflateLimit)
+	require.Nil(t, body)
 }
 
 func flipByte(in []byte, at int) []byte {

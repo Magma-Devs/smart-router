@@ -53,6 +53,12 @@ const (
 	bitcoindGetBlock            = `{"jsonrpc":"1.0","id":"rf","method":"getblock","params":["000000000000000000000000000000000000000000000000000000000000beef"]}`
 	bitcoindGetBlockHashNegated = `{"jsonrpc":"1.0","id":"rf","method":"getblockhash","params":[-1]}`
 	bitcoindGetRawTransactionV2 = `{"jsonrpc":"2.0","id":"rf","method":"getrawtransaction","params":["4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"]}`
+
+	// A read whose output address carries the words of -5's transaction not-found, and the -5
+	// bitcoind answers it with, which quotes the address after its own words (bitcoind v32.1
+	// src/rpc/rawtransaction_util.cpp:135).
+	bitcoindCreateRawTxToTheWords = `{"jsonrpc":"1.0","id":"rf","method":"createrawtransaction","params":[[],{"No such mempool or blockchain transaction":0.1}]}`
+	bitcoindQuotesTheAddress      = `{"result":null,"error":{"code":-5,"message":"Invalid Bitcoin address: No such mempool or blockchain transaction"},"id":"rf"}`
 )
 
 // threeProviderRouter serves chainID over JSON-RPC from three providers in one tier, and returns the
@@ -61,18 +67,24 @@ const (
 // whichever provider it picks first.
 func threeProviderRouter(t *testing.T, chainID string, optimizer routersession.ProviderOptimizer, answer func(request int64) upstreamReply) (*RPCSmartRouterServer, *atomic.Int64, []*routersession.Endpoint) {
 	t.Helper()
+	return threeProviderRouterOn(t, chainID, spectypes.APIInterfaceJsonRPC, optimizer, answer)
+}
+
+// threeProviderRouterOn is threeProviderRouter for a chain's listener on apiInterface.
+func threeProviderRouterOn(t *testing.T, chainID, apiInterface string, optimizer routersession.ProviderOptimizer, answer func(request int64) upstreamReply) (*RPCSmartRouterServer, *atomic.Int64, []*routersession.Endpoint) {
+	t.Helper()
 	ctx := context.Background()
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, chainID, spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, chainID, apiInterface, noop, nil, "../../", nil)
 	if closeServer != nil {
 		t.Cleanup(closeServer)
 	}
 	require.NoError(t, err)
 
-	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceJsonRPC}
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: apiInterface}
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	hits := &atomic.Int64{}
-	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	providers := map[uint64]*routersession.ProviderSessions{}
 	endpoints := make([]*routersession.Endpoint, 0, 3)
 	for i := range 3 {
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -85,14 +97,14 @@ func threeProviderRouter(t *testing.T, chainID string, optimizer routersession.P
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-		provider := routersession.NewConsumerSessionWithProvider("node-"+string(rune('a'+i)), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions("node-"+string(rune('a'+i)), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		providers[uint64(i)] = provider
 		endpoints = append(endpoints, endpoint)
 	}
 	require.NoError(t, csm.UpdateAllProviders(1, providers, nil))
 
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	return &RPCSmartRouterServer{
 		listenEndpoint:             rpcEndpoint,
@@ -113,14 +125,18 @@ func attemptCounts(t *testing.T, chainID string) (served, failed float64) {
 		gatherCounter(t, "smartrouter_requests_failed_total", map[string]string{"spec": chainID})
 }
 
-// sendThroughRouter sends body as the JSON-RPC listener does, and returns the result, the request's
+// sendThroughRouter sends body as the chain's listener does, and returns the result, the request's
 // analytics (Success is the request-level outcome) and the error.
 func sendThroughRouter(t *testing.T, server *RPCSmartRouterServer, chainID, body string) (*common.RelayResult, *metrics.RelayMetrics, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(utils.WithUniqueIdentifier(context.Background(), 1), 10*time.Second)
 	defer cancel()
-	analytics := metrics.NewRelayAnalytics(relayEndNoCustomerID, chainID, spectypes.APIInterfaceJsonRPC)
-	result, err := server.SendRelay(ctx, "", body, http.MethodPost, relayEndNoCustomerID, "", analytics, nil)
+	analytics := metrics.NewRelayAnalytics(relayEndNoCustomerID, chainID, server.listenEndpoint.ApiInterface)
+	connectionType := http.MethodPost
+	if server.listenEndpoint.ApiInterface == spectypes.APIInterfaceTendermintRPC {
+		connectionType = "" // the Tendermint RPC listener's JSON-RPC requests have none
+	}
+	result, err := server.SendRelay(ctx, "", body, connectionType, relayEndNoCustomerID, "", analytics, nil)
 	return result, analytics, err
 }
 
@@ -297,7 +313,9 @@ func TestBitcoindNotFound_AWriteIsNotAnsweredWithIt(t *testing.T) {
 
 // Every other -5 and -8 reply keeps #748's handling: asked of every provider up to the error limit,
 // nothing held against any, and the relay ends as a failure with the node's reply forwarded. That
-// includes the -8 height past the tip, which is the behind row and not a not-found.
+// includes the -8 height past the tip, which is the behind row and not a not-found, and a -5 that
+// quotes the request's not-found words after its own (MAG-6412). Each attempt counts as served, as
+// the same reply inside a 200 does.
 func TestBitcoindOtherMinus5AndMinus8_StillAskEveryProvider(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range []struct {
@@ -310,6 +328,7 @@ func TestBitcoindOtherMinus5AndMinus8_StillAskEveryProvider(t *testing.T) {
 		{"-8 height past the tip", bitcoindGetBlockHashNegated, bitcoindHeightOutOfRange},
 		{"-8 a parameter", bitcoindGetRawTransaction, bitcoindInvalidParameter},
 		{"-8 block not found (Zebra)", bitcoindGetBlock, zebraMinus8BlockNotFound},
+		{"-5 an output address quoting the not-found words", bitcoindCreateRawTxToTheWords, bitcoindQuotesTheAddress},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			benchAfter(t, 1)
@@ -317,7 +336,7 @@ func TestBitcoindOtherMinus5AndMinus8_StillAskEveryProvider(t *testing.T) {
 			server, hits, endpoints := threeProviderRouter(t, "BTC", spy, func(int64) upstreamReply {
 				return upstreamReply{http.StatusInternalServerError, tc.body}
 			})
-			_, failedBefore := attemptCounts(t, "BTC")
+			servedBefore, failedBefore := attemptCounts(t, "BTC")
 
 			result, analytics, err := sendThroughRouter(t, server, "BTC", tc.request)
 
@@ -327,8 +346,9 @@ func TestBitcoindOtherMinus5AndMinus8_StillAskEveryProvider(t *testing.T) {
 			require.NotNil(t, result.GetClientFacing(), "the client gets the node's reply")
 			require.Equal(t, http.StatusInternalServerError, result.GetClientFacing().UpstreamStatus)
 			require.JSONEq(t, tc.body, string(result.GetClientFacing().UpstreamBody))
-			_, failed := attemptCounts(t, "BTC")
-			require.Equal(t, float64(3), failed-failedBefore, "each attempt still counts as failed")
+			served, failed := attemptCounts(t, "BTC")
+			require.Equal(t, float64(3), served-servedBefore, "each attempt counts as served")
+			require.Zero(t, failed-failedBefore, "no attempt counts as failed")
 			requireNoProviderBlamed(t, spy, endpoints)
 		})
 	}

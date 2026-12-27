@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gogo/status"
@@ -32,8 +33,31 @@ var MaxSessionsAllowedPerProvider = 1000 // Max number of sessions allowed per p
 // retryability — see common.RouterError.EndpointAtFault.
 //
 // A var rather than a const so the flag can set it. Written once at startup, before any relay is
-// served, and read-only thereafter.
+// served, and read-only thereafter. The router reads the threshold through BenchAfter, which a test
+// can override without writing this var.
 var MaxConsecutiveConnectionAttempts uint64 = DefaultBenchAfter
+
+// benchAfterOverride, when not zero, replaces MaxConsecutiveConnectionAttempts for every reader
+// (BenchAfter). Only tests set it, through SwapBenchAfterForTest. A test changes the threshold while
+// relay goroutines an earlier test left running may still read it, so the override is an atomic,
+// as the relay hold-off registry's is (MAG-5383); a plain write to the var is a data race (MAG-5870).
+var benchAfterOverride atomic.Uint64
+
+// BenchAfter returns the consecutive-failure threshold in force: --bench-after
+// (MaxConsecutiveConnectionAttempts), or a test's override.
+func BenchAfter() uint64 {
+	if threshold := benchAfterOverride.Load(); threshold != 0 {
+		return threshold
+	}
+	return MaxConsecutiveConnectionAttempts
+}
+
+// SwapBenchAfterForTest makes threshold the value BenchAfter returns until the returned restore runs.
+// For tests only: a router's threshold is --bench-after. Zero clears the override.
+func SwapBenchAfterForTest(threshold uint64) (restore func()) {
+	previous := benchAfterOverride.Swap(threshold)
+	return func() { benchAfterOverride.Store(previous) }
+}
 
 // SetBenchAfter validates and applies the --bench-after threshold. Must be called before any relay
 // is served.

@@ -53,7 +53,7 @@ func startEpoch(t *testing.T, rpsr *RPCSmartRouter, epoch uint64, gate *probeGat
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		rpsr.updateEpoch(context.Background(), epoch)
+		rpsr.verifyAndUpdateEpochForTest(context.Background(), epoch)
 	}()
 	t.Cleanup(func() {
 		gate.open()
@@ -97,7 +97,7 @@ func TestUpdateEpoch_DebugStateRoutesAnswerWhileAProbeHangs(t *testing.T) {
 	rpsr, chainKey := rig.rpsr, rig.chainKey
 
 	const providerName = "provider@A"
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: makeReverifySession(providerName, 1),
 	}
 	gate := newProbeGate()
@@ -138,7 +138,7 @@ func TestUpdateEpoch_KeepsAProviderTheRetryReadmittedWhileItProbed(t *testing.T)
 
 	const hung, readmitted = "provider@A", "provider@B"
 	readmittedProvider := makeReverifyProvider(readmitted, rig.endpoint.ChainID)
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: makeReverifySession(hung, 1),
 	}
 	rpsr.failedStaticProviders = map[string][]*routersession.RPCStaticProviderEndpoint{chainKey: {readmittedProvider}}
@@ -219,7 +219,7 @@ func startOverlappedEpoch(t *testing.T, prefix string) (rig *overlappedEpoch, do
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		paired.rpsr.updateEpoch(context.Background(), paired.rpsr.epochTimer.GetCurrentEpoch())
+		paired.rpsr.verifyAndUpdateEpochForTest(context.Background(), paired.rpsr.epochTimer.GetCurrentEpoch())
 	}()
 	t.Cleanup(func() { <-finished })
 	require.Eventually(t, func() bool {
@@ -269,7 +269,7 @@ func newGatedRetryRig(t *testing.T, validate func(context.Context, *routersessio
 	chainKey := endpoint.Key()
 	rpsr.sessionManagers[chainKey] = sm
 	providers := bootTestProviders("steady", "flaky")
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: createTestProviderSession("steady", 1),
 		1: createTestProviderSession("flaky", 1),
 	}
@@ -305,7 +305,7 @@ func (r *gatedRetryRig) startPass(t *testing.T, gates ...*probeGate) <-chan stru
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		r.rpsr.updateEpoch(context.Background(), r.rpsr.epochTimer.GetCurrentEpoch())
+		r.rpsr.verifyAndUpdateEpochForTest(context.Background(), r.rpsr.epochTimer.GetCurrentEpoch())
 	}()
 	t.Cleanup(func() {
 		for _, gate := range gates {
@@ -383,7 +383,7 @@ func TestUpdateEpoch_AnOutOfPairingRetryInFlightWhenThePassStartsIsDropped(t *te
 		return retryGate.wait(ctx)
 	})()
 	t.Cleanup(retryGate.open)
-	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: createTestProviderSession("steady", 1)}
+	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ProviderSessions{0: createTestProviderSession("steady", 1)}
 	rig.rpsr.failedStaticProviders[rig.chainKey] = []*routersession.RPCStaticProviderEndpoint{rig.flaky}
 
 	retried := make(chan struct{})
@@ -428,7 +428,7 @@ func TestUpdateEpoch_DoesNotWaitForARetryProbe(t *testing.T) {
 	}()
 	waitFor(t, retryGate.entered, "the retry to probe flaky")
 	returnsWithin(t, 2*time.Second, "an epoch pass while a retry probe hangs", func() {
-		rig.rpsr.updateEpoch(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
+		rig.rpsr.verifyAndUpdateEpochForTest(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
 	})
 	retryGate.open()
 	waitFor(t, retried, "the retry to end")
@@ -448,11 +448,11 @@ func TestRetryPaired_StopsWaitingForThePassWhenItsContextEnds(t *testing.T) {
 		return nil
 	})
 	rig.rpsr.mu.Lock()
-	rig.inputs.beginEpochPass()
+	rig.inputs.beginFullPass()
 	rig.rpsr.mu.Unlock()
 	t.Cleanup(func() {
 		rig.rpsr.mu.Lock()
-		rig.inputs.endEpochPass()
+		rig.inputs.endFullPass()
 		rig.rpsr.mu.Unlock()
 	})
 	ctx, cancel := context.WithCancel(context.Background())

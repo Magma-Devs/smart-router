@@ -153,15 +153,22 @@ func (rpcss *RPCSmartRouterServer) trySecondaryCacheLookup(
 		unusable = true
 	}
 
-	// An entry that answers with nothing (a null or [] result, MAG-5249) is passed over as a miss:
-	// a foreign tier may hold one from a writer that keeps such replies, and this router serves
-	// none. The request proceeds to a node, whose answer is backfilled in the entry's place.
-	if hit && emptyResultReason(apiInterface, copyReply.Data) != "" {
-		utils.FormatDebug("secondary cache hit passed over: the entry answers with nothing",
-			utils.LogAttr("GUID", ctx),
-			utils.LogAttr("why", emptyResultReason(apiInterface, copyReply.Data)),
-		)
-		hit = false
+	// An entry this router never writes (readCachedEntry: a null or [] result, MAG-5249; a batch
+	// reply whose count differs from the request's, or with a failed element beside an answer,
+	// MAG-5061) is passed over as a miss: a foreign tier may hold one from a writer that keeps such
+	// replies, and this router serves none from the cache, nor backfills one into the primary. The
+	// request proceeds to a node, whose answer is backfilled in the entry's place when it may be.
+	// The read is kept for classifyCachedEntry, so a batch entry is not walked again.
+	var entryRead cachedEntryRead
+	if hit {
+		entryRead = readCachedEntry(protocolMessage, apiInterface, copyReply.Data, cacheReply.GetStatusCode())
+		if entryRead.passOver != "" {
+			utils.FormatDebug("secondary cache hit passed over: the router does not serve the entry from the cache",
+				utils.LogAttr("GUID", ctx),
+				utils.LogAttr("why", entryRead.passOver),
+			)
+			hit = false
+		}
 	}
 
 	outcome := metrics.ClassifyCacheLookupOutcome(cacheError, hit)
@@ -214,7 +221,7 @@ func (rpcss *RPCSmartRouterServer) trySecondaryCacheLookup(
 	// Entry kind: the label the other zone attached, or the entry's contents. Shared with
 	// the primary tier (classifyCachedEntry) so both label a replayed node error
 	// identically, and which cache answered makes no difference (MAG-3597).
-	isNodeError, resolvedData := classifyCachedEntry(ctx, protocolMessage, metrics.CacheTierSecondary, cacheReply, copyReply.Data)
+	isNodeError, resolvedData := classifyCachedEntry(ctx, protocolMessage, metrics.CacheTierSecondary, cacheReply, copyReply.Data, entryRead)
 	copyReply.Data = resolvedData
 
 	// The status is the one the ENTRY's writer recorded, carried verbatim — including

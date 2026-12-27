@@ -126,6 +126,9 @@ func serveTestService(t *testing.T, service testgrpc.TestServiceServer, withRefl
 const (
 	callShapeUnary       = "grpc.testing.TestService/UnaryCall"
 	callShapeSwitchedOff = "grpc.testing.TestService/EmptyCall"
+	// callShapeSubscription is the server stream startCallShapeRouterNamingASubscription's spec names
+	// as a subscription.
+	callShapeSubscription = "grpc.testing.TestService/StreamingOutputCall"
 )
 
 // callShapeRouter is a router with a real gRPC listener over one provider per node.
@@ -133,13 +136,32 @@ type callShapeRouter struct {
 	client    *grpc.ClientConn
 	server    *RPCSmartRouterServer
 	endpoints []*routersession.Endpoint
-	providers []*routersession.ConsumerSessionsWithProvider
+	providers []*routersession.ProviderSessions
 }
 
 // startCallShapeRouter starts it. With prewarm, each connection reads its node's definitions
 // first, as endpoint setup does before an endpoint serves.
 func startCallShapeRouter(t *testing.T, prewarm bool, nodeAddrs ...string) *callShapeRouter {
 	t.Helper()
+	return startCallShapeRouterOnSpec(t, false, prewarm, nodeAddrs...)
+}
+
+// startCallShapeRouterNamingASubscription starts one whose spec also names StreamingOutputCall as
+// a subscription. The router holds no subscription manager, so its listener serves none and its
+// gate refuses the call.
+func startCallShapeRouterNamingASubscription(t *testing.T, prewarm bool, nodeAddrs ...string) *callShapeRouter {
+	t.Helper()
+	return startCallShapeRouterOnSpec(t, true, prewarm, nodeAddrs...)
+}
+
+func startCallShapeRouterOnSpec(t *testing.T, namesASubscription bool, prewarm bool, nodeAddrs ...string) *callShapeRouter {
+	t.Helper()
+	subscriptionAPI, parseDirectives := "", "[]"
+	if namesASubscription {
+		subscriptionAPI = `,
+          {"name": "` + callShapeSubscription + `", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 0}}`
+		parseDirectives = `[{"function_tag": "SUBSCRIBE", "api_name": "` + callShapeSubscription + `"}]`
+	}
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
@@ -154,8 +176,9 @@ func startCallShapeRouter(t *testing.T, prewarm bool, nodeAddrs ...string) *call
         "collection_data": {"api_interface": "grpc", "internal_path": "", "type": "", "add_on": ""},
         "apis": [
           {"name": "`+callShapeUnary+`", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 0}},
-          {"name": "`+callShapeSwitchedOff+`", "enabled": false, "compute_units": 10, "category": {"deterministic": false, "stateful": 0}}
-        ]
+          {"name": "`+callShapeSwitchedOff+`", "enabled": false, "compute_units": 10, "category": {"deterministic": false, "stateful": 0}}`+subscriptionAPI+`
+        ],
+        "parse_directives": `+parseDirectives+`
       }]
     }`), &spec))
 	parser, err := chainlib.NewGrpcChainParser()
@@ -164,9 +187,9 @@ func startCallShapeRouter(t *testing.T, prewarm bool, nodeAddrs ...string) *call
 
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "GRPCTEST", ApiInterface: spectypes.APIInterfaceGrpc}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "GRPCTEST")
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	router := &callShapeRouter{}
-	pairing := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	pairing := map[uint64]*routersession.ProviderSessions{}
 	names := []string{}
 	for i, addr := range nodeAddrs {
 		nodeUrl := common.NodeUrl{Url: "grpc://" + addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true, ReflectionTimeout: time.Second}}
@@ -182,16 +205,16 @@ func startCallShapeRouter(t *testing.T, prewarm bool, nodeAddrs ...string) *call
 		}
 		endpoint := &routersession.Endpoint{NetworkAddress: nodeUrl.Url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
 		name := fmt.Sprintf("grpc-node-%d", i)
-		provider := routersession.NewConsumerSessionWithProvider(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		pairing[uint64(i)] = provider
 		names = append(names, name)
 		router.endpoints = append(router.endpoints, endpoint)
 		router.providers = append(router.providers, provider)
 	}
-	require.NoError(t, csm.UpdateAllProviders(1, pairing, map[uint64]*routersession.ConsumerSessionsWithProvider{}))
+	require.NoError(t, csm.UpdateAllProviders(1, pairing, map[uint64]*routersession.ProviderSessions{}))
 	csm.SetConfiguredProviderNames(names)
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	router.server = &RPCSmartRouterServer{
 		listenEndpoint:     rpcEndpoint,
@@ -206,7 +229,7 @@ func startCallShapeRouter(t *testing.T, prewarm bool, nodeAddrs ...string) *call
 	listenerDone := make(chan struct{})
 	go func() {
 		defer close(listenerDone)
-		listener.Serve(ctx, common.ConsumerCmdFlags{})
+		listener.Serve(ctx, common.CmdFlags{})
 	}()
 	t.Cleanup(func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)

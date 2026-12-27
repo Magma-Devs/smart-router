@@ -103,6 +103,10 @@ func DialHTTP(endpoint string) (*Client, error) {
 	optimizedClient := &http.Client{
 		Timeout:   common.DefaultHTTPTimeout, // 5 minute timeout for entire request/response cycle
 		Transport: common.SharedHttpTransport(),
+		// The JSON-RPC and Tendermint RPC proxies send the router's checks through this client. They
+		// follow no redirect, as the url's relays do not (MAG-5248 item 7): the redirect comes back as
+		// the reply, which doRequest returns as an HTTPError on either proxy, whatever its body.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	return DialHTTPWithClient(endpoint, optimizedClient)
 }
@@ -270,7 +274,12 @@ func (hc *httpConn) doRequest(ctx context.Context, msg interface{}, isJsonRPC bo
 		return nil, common.WithRetryAfter(err, resp.Header, time.Now())
 	}
 
-	if isJsonRPC && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+	// A JSON-RPC call ends on any status outside 2xx. A Tendermint RPC call (isJsonRPC false) reads a
+	// 4xx or 5xx body as the node's reply, as before, but ends on a 1xx or a 3xx too: no redirect is
+	// followed (CheckRedirect above), and a redirect is never the answer, whatever its body (rulebook
+	// R-A; MAG-5248 round 3). Without this a Tendermint check took a redirect's JSON body for the
+	// url's answer.
+	if (isJsonRPC && (resp.StatusCode < 200 || resp.StatusCode >= 300)) || redirectOrInformational(resp.StatusCode) {
 		var buf bytes.Buffer
 		var body []byte
 		if _, err := buf.ReadFrom(resp.Body); err == nil {
@@ -284,6 +293,12 @@ func (hc *httpConn) doRequest(ctx context.Context, msg interface{}, isJsonRPC bo
 		}
 	}
 	return resp.Body, nil
+}
+
+// redirectOrInformational reports whether an HTTP status is a 1xx or a 3xx: no answer to a request
+// (routersession.RedirectOrInformational, which this package cannot import).
+func redirectOrInformational(status int) bool {
+	return (status >= 100 && status < 200) || (status >= 300 && status < 400)
 }
 
 func ValidateStatusCodes(statusCode int, strict bool) error {

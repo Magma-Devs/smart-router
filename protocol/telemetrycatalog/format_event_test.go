@@ -12,10 +12,11 @@ import (
 )
 
 // FormatEventFields is the line utils.FormatEvent writes, less the logger's level, time and message:
-// the same fields, in the same order, of the same JSON types.
+// the same fields, in the same order, of the same JSON types. A utils.JSONBool is a boolean in both;
+// a plain bool stays a string.
 func TestFormatEventFields_AsFormatEventWritesThem(t *testing.T) {
 	declared := utils.DeclaredEvent{Name: "catalog_test_event", Schema: 3}
-	attributes := []utils.Attribute{utils.LogAttr("upstream", "node-a"), utils.LogAttr("count", 2), utils.LogAttr("ok", true)}
+	attributes := []utils.Attribute{utils.LogAttr("upstream", "node-a"), utils.LogAttr("count", 2), utils.LogAttr("ok", true), utils.LogAttr("probe", utils.JSONBool(true))}
 
 	utils.EnableDebugLogBuffer(100)
 	t.Cleanup(utils.DisableDebugLogBuffer)
@@ -38,10 +39,16 @@ func TestFormatEventFields_AsFormatEventWritesThem(t *testing.T) {
 		}
 	}
 
-	described := FormatEventFields(declared, FormatEventLine{Severity: utils.LOG_WARN, Err: true, Attributes: Attributes("upstream", "count", "ok")})
+	described := FormatEventFields(declared, FormatEventLine{Severity: utils.LOG_WARN, Err: true, Attributes: append(Attributes("upstream", "count", "ok"), utils.LogAttr("probe", utils.JSONBool(false)))})
 	describedFields, err := ObjectFields(described, described)
 	require.NoError(t, err)
 	require.Equal(t, fieldsOnly, describedFields)
+	types := map[string]string{}
+	for _, field := range describedFields {
+		types[field.Name] = field.Type
+	}
+	require.Equal(t, "string", types["ok"], "a plain bool is written as a string")
+	require.Equal(t, "boolean", types["probe"], "a utils.JSONBool is written as a boolean")
 }
 
 // An event several calls write has the fields of all of them: always present where every call

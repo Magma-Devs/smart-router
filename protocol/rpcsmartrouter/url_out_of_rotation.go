@@ -8,8 +8,8 @@ import (
 // MAG-5244 — why a url is out of rotation, as metrics.
 //
 // A provider is blocked when all its urls are out, so its block reason is always
-// all-endpoints-disabled. The cause is on the url: unreachable, node-error, head-stalled or
-// verification-inconclusive. Until now that was only in log lines and /debug/endpoint-state. Once
+// all-endpoints-disabled. The cause is on the url: unreachable, node-error, access-refused,
+// head-stalled or verification-inconclusive. Until now that was only in log lines and /debug/endpoint-state. Once
 // per probe cycle this step reads every endpoint's own record and hands it to the metrics manager,
 // which publishes rpc_endpoint_url_out_of_rotation (1 while out, per reason that holds) and
 // rpc_endpoint_url_out_of_rotation_exits_total (times the url went from in to out, under the reason
@@ -19,11 +19,12 @@ import (
 
 // exitReasonOrder picks the one reason an exit carries when a url went out for several at once
 // (between two cycles). The cause nearest the node comes first: no answer, then the node's own
-// failure, then a block that stopped moving, then a check verification could not run. A reason not
-// listed here comes after, by name.
+// failure, then the provider refusing the router (MAG-6269), then a block that stopped moving, then
+// a check verification could not run. A reason not listed here comes after, by name.
 var exitReasonOrder = []routersession.EndpointDisableReason{
 	routersession.EndpointDisableUnreachable,
 	routersession.EndpointDisableNodeError,
+	routersession.EndpointDisableAccessRefused,
 	routersession.EndpointDisableHeadStalled,
 	routersession.EndpointDisableVerificationInconclusive,
 	routersession.EndpointDisableUnspecified,
@@ -38,6 +39,7 @@ var exitReasonOrder = []routersession.EndpointDisableReason{
 var exitCounterReasons = []string{
 	string(routersession.EndpointDisableUnreachable),
 	string(routersession.EndpointDisableNodeError),
+	string(routersession.EndpointDisableAccessRefused),
 	string(routersession.EndpointDisableHeadStalled),
 	string(routersession.EndpointDisableVerificationInconclusive),
 }

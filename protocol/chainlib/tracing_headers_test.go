@@ -49,19 +49,19 @@ var callerTracingIds = tracingIds{requestId: "req-42", taskId: "task-7", txId: "
 // httpTracingEntryPoint is one HTTP route that reads the caller's tracing headers.
 type httpTracingEntryPoint struct {
 	name, apiInterface, method, path, body string
-	newListener                            func(context.Context, *routersession.RPCEndpoint, RelaySender, *metrics.RPCConsumerLogs) ChainListener
+	newListener                            func(context.Context, *routersession.RPCEndpoint, RelaySender, *metrics.RPCLogs) ChainListener
 }
 
 // httpTracingEntryPoints lists every HTTP route that reads the tracing headers: JSON-RPC's and
 // REST's from the start, Tendermint RPC's two since MAG-3798.
 func httpTracingEntryPoints() []httpTracingEntryPoint {
-	newJsonRPC := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+	newJsonRPC := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCLogs) ChainListener {
 		return NewJrpcChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger, nil, nil)
 	}
-	newRest := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+	newRest := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCLogs) ChainListener {
 		return NewRestChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger)
 	}
-	newTendermint := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+	newTendermint := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCLogs) ChainListener {
 		return NewTendermintRpcChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger, nil, nil)
 	}
 	return []httpTracingEntryPoint{
@@ -82,7 +82,7 @@ func (ep httpTracingEntryPoint) serve(t *testing.T, ctx context.Context, relay R
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	listener := ep.newListener(ctx, &routersession.RPCEndpoint{
 		NetworkAddress:  "127.0.0.1:0",
@@ -90,7 +90,7 @@ func (ep httpTracingEntryPoint) serve(t *testing.T, ctx context.Context, relay R
 		ApiInterface:    ep.apiInterface,
 		HealthCheckPath: common.DEFAULT_HEALTH_PATH,
 	}, relay, logger)
-	go listener.Serve(ctx, common.ConsumerCmdFlags{})
+	go listener.Serve(ctx, common.CmdFlags{})
 	addr := ""
 	for deadline := time.Now().Add(3 * time.Second); addr == "" && time.Now().Before(deadline); {
 		if addr = listener.GetListeningAddress(); addr == "" {
@@ -181,10 +181,10 @@ func startTestGrpcListener(t *testing.T, sender *recordingRelaySender) string {
 		ChainID:        "SUIT",
 		ApiInterface:   spectypes.APIInterfaceGrpc,
 	}
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	listener := NewGrpcChainListener(context.Background(), endpoint, sender, alwaysHealthyReporter{}, logger, sender.parser)
-	go listener.Serve(context.Background(), common.ConsumerCmdFlags{HeadersFlag: "*", OriginFlag: "*", MethodsFlag: "GET,POST,OPTIONS", CDNCacheDuration: "86400"})
+	go listener.Serve(context.Background(), common.CmdFlags{HeadersFlag: "*", OriginFlag: "*", MethodsFlag: "GET,POST,OPTIONS", CDNCacheDuration: "86400"})
 	t.Cleanup(func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

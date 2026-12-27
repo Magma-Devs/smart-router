@@ -38,9 +38,21 @@ The run's own narrative lines `Validating providers` and `Provider validated suc
 written at debug. `provider validation failed — excluding from provider list` (WARN) and
 `Providers validated for api-interface` (INFO) keep their level: automation's k3d diagnostic step
 greps them. The per-url lines the checks write (`starting validation for url`, `[+] verified
-successfully`, `[-] verify failed …`, `refusing node url`, `failed verification on provider
-startup`) keep their level too: the same calls run on every re-verification, which this event does
-not report.
+successfully`, `[-] verify failed …`, `node url failed its checks`, `node url's checks did not
+finish before the deadline`, `failed verification on provider startup`) keep their level too: the
+same calls run on every re-verification, which this event does not report.
+
+The router writes two more per-url WARN lines, with the url's `endpoint` (MAG-5731):
+
+- `refusing node url`, once, when a url's refusal takes effect: at boot or on a retry of a provider
+  out of the pairing, at once; for a url that was serving, at the failed pass that ends its grace,
+  with `strike` and `of`. A url already refused is not logged again.
+- `node url failed its checks; kept under the grace`, at each failed pass the grace keeps a serving
+  url through, with `strike` and `of`.
+
+A provider refused as a whole writes no `refusing node url` line for its urls. It is reported by
+`provider validation failed — excluding from provider list` and the `node url failed its checks`
+line of each failing url.
 
 ## Fields
 
@@ -72,7 +84,7 @@ not report.
 | `duration_ms` | number | always | Milliseconds the provider's verification took. Providers of a tier are verified side by side (`SpecReVerifyConcurrency` at a time), so these overlap. |
 | `urls` | number | always | The node url entries the verification asked: the configured ones and the per-path urls the router generates for them. A url the config lists twice (a base and an `archive` entry) is two. `0` when the provider was refused before any was asked (`config`). |
 | `urls_refused` | array of strings | always | The fingerprints of the urls the router builds nothing for, each once. A fingerprint is the first 8 hex digits of the url's sha256, the `url` label of the per-url metrics (`metrics.URLFingerprint`). |
-| `urls_held` | array of strings | always | The fingerprints of the urls admitted but held out of rotation, because a check could not run for want of a method definition (`verification-inconclusive`). |
+| `urls_held` | array of strings | always | The fingerprints of the urls admitted but held out of rotation (`verification-inconclusive`): a check could not run for want of a method definition, or a check asked although the url's `methods` list leaves out its method decided nothing (a timeout, an HTTP error status, an error reply that is not method-unknown; MAG-5861). |
 | `services_refused` | array of objects | always | Each add-on or extension refused on some url, once, as `{"service":"archive","check":"pruning"}`: the service and the check that refused it. |
 | `checks` | array of objects | always | Each check the verification ran, once, over every url that ran it, in the order it met them; `[]` for a provider refused before any url was asked. |
 
@@ -86,7 +98,7 @@ not report.
 | `result` | string | always | `pass` when every url that ran it passed, `fail` otherwise. |
 | `reason` | string | `fail` | Why the first url that failed it failed; see [reason](#reason). |
 | `severity` | string | `fail` | What its failure costs, the `severity` label of the verification metrics: `Fail` (the url), `PartialFail` (the service on that url), `Warning` (nothing). |
-| `urls` | array of strings | `fail` | The fingerprints of the urls that failed it, each once. |
+| `urls` | array of strings | `fail` | The fingerprints of the urls that failed it, each once. A url whose `methods` list leaves out the check's method takes the verdict of the url of its provider entry that runs the check (MAG-5861): a failure there is listed under both urls, since it is the restricted url's verdict too. Which url ran it is not in this event; `smart-router health` names it in the row's `checked_on`. |
 
 A check that failed is not always a provider refused: a `PartialFail` costs one service, a
 `Warning` costs nothing, a rate limit or the deadline decides nothing. `verdict`, `urls_refused`,

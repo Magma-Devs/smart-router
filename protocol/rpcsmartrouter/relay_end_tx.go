@@ -57,8 +57,9 @@ var cosmosTxSubmitMethods = map[string]struct{}{
 }
 
 // readTransaction fills the transaction fields from the reply the client got, nil when it got none or
-// one over relayEndTxReplyLimit, and for an EVM submit from the signed transaction it sends. A batch
-// is not read: its reply answers several requests.
+// one over relayEndTxReplyLimit, and for an EVM submit from the signed transaction it sends. A REST
+// submit's hash is the one its reply names, and with none, the one its chain's formula computes from
+// the request (restRequestTxHash). A batch is not read: its reply answers several requests.
 func (e *relayEnd) readTransaction(protocolMessage chainlib.ProtocolMessage, reply []byte) {
 	if e.isBatch || protocolMessage == nil {
 		return
@@ -92,21 +93,28 @@ func (e *relayEnd) readTransaction(protocolMessage chainlib.ProtocolMessage, rep
 			}
 		}
 	case spectypes.APIInterfaceTendermintRPC, spectypes.APIInterfaceRest:
-		// A Cosmos node answers a refused transaction with a normal reply, so the outcome stays ok and
-		// the reply's code says whether the node took it. Read on a write only: REST names the
-		// transaction query by events with the submit's path.
-		if len(reply) == 0 || !e.stateful {
+		// Read on a write only: REST names the transaction query by events with the submit's path.
+		if !e.stateful {
 			return
 		}
-		tx, hash, found := cosmosTxOutcome(reply)
-		if found {
-			e.txCode, e.txCodespace = tx.Code, tx.Codespace
-			if *tx.Code != 0 {
-				e.txLog = relayEndText(cmp.Or(tx.Log, tx.RawLog))
+		if len(reply) > 0 {
+			// A Cosmos node answers a refused transaction with a normal reply, so the outcome stays ok
+			// and the reply's code says whether the node took it.
+			tx, hash, found := cosmosTxOutcome(reply)
+			if found {
+				e.txCode, e.txCodespace = tx.Code, tx.Codespace
+				if *tx.Code != 0 {
+					e.txLog = relayEndText(cmp.Or(tx.Log, tx.RawLog))
+				}
+			}
+			if _, submit := cosmosTxSubmitMethods[strings.TrimPrefix(api.Name, "/")]; submit && isCosmosTxHash(hash) {
+				e.txHash = hash
 			}
 		}
-		if _, submit := cosmosTxSubmitMethods[strings.TrimPrefix(api.Name, "/")]; submit && isCosmosTxHash(hash) {
-			e.txHash = hash
+		// A REST submit's hash is the one its reply names, the node's own word on the transaction it
+		// took, and with none, the one the chain's formula computes from the request (MAG-5257).
+		if e.apiInterface == spectypes.APIInterfaceRest {
+			e.txHash = restSubmitTxHash(e.chain, protocolMessage, reply)
 		}
 	case spectypes.APIInterfaceGrpc:
 		// Each submit has a method of its own, so the name says it is one.
@@ -258,8 +266,10 @@ func suiGRPCRequestDigest(protocolMessage chainlib.ProtocolMessage) string {
 	return rpcInterfaceMessages.SuiTransactionDataDigest(transactionData)
 }
 
-// protoWireBytesField is a message's last top-level length-delimited field num, as protobuf's own
-// decoder keeps the last of a repeated singular field. found is false when the message does not
+// protoWireBytesField is a message's last top-level length-delimited field num, which is what
+// protobuf's own decoder keeps for a singular bytes or string field written more than once. A message
+// field written more than once is merged instead, its occurrences read as one message: a reader that
+// hashes one (tronBroadcastHexTxID) counts them itself. found is false when the message does not
 // decode or has none.
 func protoWireBytesField(message []byte, num protowire.Number) (value []byte, found bool) {
 	if !rpcInterfaceMessages.ProtoWireFields(message, func(fieldNum protowire.Number, typ protowire.Type, _ uint64, fieldValue []byte) {

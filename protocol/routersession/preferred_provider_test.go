@@ -18,33 +18,33 @@ import (
 func TestGetSessions_PreferredProvider(t *testing.T) {
 	ctx := context.Background()
 
-	newCSM := func(t *testing.T) *ConsumerSessionManager {
+	newCSM := func(t *testing.T) *SessionManager {
 		t.Helper()
-		mk := func(address string, addons map[string]struct{}, maxComputeUnits uint64) *ConsumerSessionsWithProvider {
-			return &ConsumerSessionsWithProvider{
+		mk := func(address string, addons map[string]struct{}, maxComputeUnits uint64) *ProviderSessions {
+			return &ProviderSessions{
 				PublicAddress:   address,
 				Endpoints:       []*Endpoint{{NetworkAddress: grpcListener, Enabled: true, Connections: []*EndpointConnection{}, Addons: addons}},
-				Sessions:        map[int64]*SingleConsumerSession{},
+				Sessions:        map[int64]*SingleSession{},
 				MaxComputeUnits: maxComputeUnits,
 				PairingEpoch:    firstEpochHeight,
 			}
 		}
-		primaries := map[uint64]*ConsumerSessionsWithProvider{
+		primaries := map[uint64]*ProviderSessions{
 			0: mk("provider@primary0", nil, 200),
 			1: mk("provider@primary1", nil, 200),
 			2: mk("provider@primary2", map[string]struct{}{"addon": {}}, 200),
 			3: mk("provider@spent", nil, cuForFirstRequest-1), // cannot afford a single relay
 		}
-		backups := map[uint64]*ConsumerSessionsWithProvider{
+		backups := map[uint64]*ProviderSessions{
 			0: mk("provider@backup0", nil, 200),
 		}
-		csm := CreateConsumerSessionManager()
+		csm := CreateSessionManager()
 		require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, primaries, backups))
 		return csm
 	}
 
 	// getOne returns the provider a single-provider GetSessions settled on, releasing its session.
-	getOne := func(t *testing.T, csm *ConsumerSessionManager, addon, selectedProvider, preferred string) string {
+	getOne := func(t *testing.T, csm *SessionManager, addon, selectedProvider, preferred string) string {
 		t.Helper()
 		sessions, err := csm.GetSessions(ctx, 1, cuForFirstRequest, NewUsedProviders(nil), servicedBlockNumber, addon, nil, common.NO_STATE, 0, "", selectedProvider,
 			GetSessionsOptions{PreferredProvider: preferred})

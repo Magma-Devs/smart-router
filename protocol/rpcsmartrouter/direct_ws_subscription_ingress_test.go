@@ -17,7 +17,7 @@ import (
 )
 
 // ingressSubscribeMessage is a subscribe the ingress hands to the subscription manager: the
-// parse directive's tag is what tells ConsumerWebsocketManager it is one.
+// parse directive's tag is what tells ClientWebsocketManager it is one.
 type ingressSubscribeMessage struct {
 	mockWSProtocolMessageWithRawData
 }
@@ -26,8 +26,8 @@ func (m *ingressSubscribeMessage) GetParseDirective() *spectypes.ParseDirective 
 	return &spectypes.ParseDirective{ApiName: m.method, FunctionTag: spectypes.FUNCTION_TAG_SUBSCRIBE}
 }
 
-// parseIngressSubscribe parses every frame a client sends as the subscribe it carries. The tests
-// here send nothing else.
+// parseIngressSubscribe parses every frame a client sends as the subscribe it carries, a write one
+// (stateful) for writeSubscribeMethod. The tests here send nothing else.
 func parseIngressSubscribe(req string) (chainlib.ProtocolMessage, error) {
 	var request struct {
 		Method string        `json:"method"`
@@ -37,7 +37,7 @@ func parseIngressSubscribe(req string) (chainlib.ProtocolMessage, error) {
 		return nil, err
 	}
 	return &ingressSubscribeMessage{mockWSProtocolMessageWithRawData{
-		mockWSProtocolMessage: mockWSProtocolMessage{method: request.Method, params: request.Params},
+		mockWSProtocolMessage: mockWSProtocolMessage{method: request.Method, params: request.Params, stateful: request.Method == writeSubscribeMethod},
 		rawData:               []byte(req),
 	}}, nil
 }
@@ -59,11 +59,11 @@ func dialIngressUnder(ctx context.Context, t *testing.T, manager *DirectWSSubscr
 	if !rand.Initialized() {
 		rand.InitRandomSeed() // ListenToMessages draws message seeds from it
 	}
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	endpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "ETH1", ApiInterface: "jsonrpc", HealthCheckPath: common.DEFAULT_HEALTH_PATH}
 	listener := chainlib.NewJrpcChainListener(ctx, endpoint, &routerRelaySender{parse: parseIngressSubscribe}, nil, logs, nil, manager)
-	go listener.Serve(ctx, common.ConsumerCmdFlags{})
+	go listener.Serve(ctx, common.CmdFlags{})
 	t.Cleanup(func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer shutdownCancel()

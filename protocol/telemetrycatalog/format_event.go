@@ -15,7 +15,7 @@ import (
 
 // FormatEventLine is one call that writes a declared event through utils.FormatEvent: the severity it
 // passes, whether it passes an error, and the attributes it passes, in order. Only the attributes'
-// keys are read.
+// keys are read, and whether a value is a utils.JSONBool.
 type FormatEventLine struct {
 	Severity   uint
 	Err        bool
@@ -23,7 +23,7 @@ type FormatEventLine struct {
 }
 
 // Attributes are attributes with keys and no values, for a FormatEventLine whose call builds its own
-// in place: the catalog reads only the keys.
+// in place: the catalog reads only the keys (each one a string field).
 func Attributes(keys ...string) []utils.Attribute {
 	attributes := make([]utils.Attribute, 0, len(keys))
 	for _, key := range keys {
@@ -50,7 +50,8 @@ func FormatEventLevel(severity uint) (string, bool) {
 
 // DescribeFormatEvent describes an event utils.FormatEvent writes, from each call that writes it. A
 // field is the one every line carries, as FormatEvent writes it: event and schema, error when the
-// call passes one, then each attribute as a string. A field only some calls write is not always
+// call passes one, then each attribute as a string, or as a boolean when its value is a
+// utils.JSONBool. A field only some calls write is not always
 // present. Level names each level the calls write at, lowest first, joined by "|". lines holds one
 // line per call in the code, two calls that pass the same attributes included.
 func DescribeFormatEvent(declared utils.DeclaredEvent, contract string, lines ...FormatEventLine) (Event, error) {
@@ -106,6 +107,10 @@ func FormatEventFields(declared utils.DeclaredEvent, line FormatEventLine) []byt
 		event = event.Err(errors.New("error"))
 	}
 	for _, attribute := range line.Attributes {
+		if _, ok := attribute.Value.(utils.JSONBool); ok {
+			event = event.Bool(attribute.Key, false)
+			continue
+		}
 		event = event.Str(attribute.Key, "")
 	}
 	event.Send()

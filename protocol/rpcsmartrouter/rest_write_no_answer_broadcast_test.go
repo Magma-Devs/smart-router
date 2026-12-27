@@ -86,8 +86,9 @@ func TestRESTWriteBroadcast_EmptyAndPlainText200AreAnswers(t *testing.T) {
 }
 
 // TestRESTWriteBroadcast_EveryProviderAnswersHTML: when every provider answers with an HTML page,
-// the client gets a provider's reply unchanged: its status and its body, marked as a node error.
-// The router makes up no status of its own.
+// no copy shows the chain took the write and each may have passed it on: the client gets the
+// router's OUTCOME_UNKNOWN reply, not a CDN's page under a 200, which reads as an answer (MAG-5256).
+// Each provider received the write once.
 func TestRESTWriteBroadcast_EveryProviderAnswersHTML(t *testing.T) {
 	rand.InitRandomSeed()
 	tc := restWriteCase(t)
@@ -97,11 +98,10 @@ func TestRESTWriteBroadcast_EveryProviderAnswersHTML(t *testing.T) {
 	second := writeUpstream{name: "second-" + t.Name(), status: http.StatusOK, body: page, delay: 50 * time.Millisecond}
 	hits, server := newTwoPrimaryWriteServer(t, tc, chainParser, [2]writeUpstream{first, second})
 
-	result, _ := sendWrite(t, tc, chainParser, server)
+	result, err := sendWrite(t, tc, chainParser, server)
+	require.Error(t, err)
 	require.NotNil(t, result)
-	require.Equal(t, http.StatusOK, result.StatusCode, "the node's own status, not a router-made one")
-	require.Equal(t, page, string(result.Reply.Data), "the node's own body, unchanged")
-	require.True(t, result.IsNodeError)
+	requireUnknownWriteResult(t, result)
 	require.Equal(t, int64(1), atomic.LoadInt64(&hits[0]))
 	require.Equal(t, int64(1), atomic.LoadInt64(&hits[1]))
 }

@@ -526,7 +526,17 @@ func (cache *Cache) GetStickySession(ctx context.Context, chainId, apiInterface,
 	if !reply.GetFound() {
 		return core.StickyPin{}, false, nil
 	}
-	return core.StickyPin{Provider: reply.GetProvider(), Epoch: reply.GetEpoch()}, true, nil
+	return core.StickyPin{Provider: reply.GetProvider(), Epoch: reply.GetEpoch(), TimeLeft: stickyTimeLeft(reply)}, true, nil
+}
+
+// stickyTimeLeft is the remaining life a sticky reply reports, or zero when it reports none: a
+// cache server older than MAG-4128 does not send the field, and a router must then judge the
+// claim by its epoch instead of reading the missing value as "already over".
+func stickyTimeLeft(reply *pairingtypes.StickySessionReply) time.Duration {
+	if ms := reply.GetTtlMs(); ms > 0 {
+		return time.Duration(ms) * time.Millisecond
+	}
+	return 0
 }
 
 // SetStickySessionIfAbsent claims an upstream for one sticky session id, first-writer-wins, and
@@ -552,5 +562,5 @@ func (cache *Cache) SetStickySessionIfAbsent(ctx context.Context, chainId, apiIn
 		return core.StickyPin{}, err
 	}
 	cache.noteKeyspaceEcho(reply.GetKeyPrefix())
-	return core.StickyPin{Provider: reply.GetProvider(), Epoch: reply.GetEpoch()}, nil
+	return core.StickyPin{Provider: reply.GetProvider(), Epoch: reply.GetEpoch(), TimeLeft: stickyTimeLeft(reply), Created: reply.GetCreated()}, nil
 }

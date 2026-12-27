@@ -30,3 +30,32 @@ func TestRedactCredentials(t *testing.T) {
 	clean := []byte("type.googleapis.com/google.rpc.ErrorInfo")
 	require.Same(t, &clean[0], &RedactCredentialsBytes(clean)[0], "bytes with nothing to withhold come back as they are")
 }
+
+// RedactCredentials reads a url's query as RedactSecrets reads it in a text with no value in escaped
+// quotes: such a value ends the url. Read whole, it would pair the raw quotes after it with the next
+// url's own, and the parameter after them would be read as text. Here each one is read in the url it
+// follows.
+func TestRedactCredentials_AValueInEscapedQuotesEndsTheURL(t *testing.T) {
+	withConfiguredSecrets(t)
+	for _, tc := range []struct{ name, in, want string }{
+		{
+			"a credential parameter after a quoted url",
+			`https://a.example.com/p?k=\"v\"&x="https://b.example.com?k="v"&apikey=Zp7wNa4Ks8Dj1Fh6`,
+			`https://a.example.com/p?k=\"v\"&x="https://b.example.com?k="v"&apikey=[redacted]`,
+		},
+		{
+			"a key-like value after a quoted value",
+			`https://a.example.com/p?k=\"v\"&x="https://b.example.com?k="v"/KEY123SECRET`,
+			`https://a.example.com/p?k=\"v\"&x="https://b.example.com?k=[redacted]`,
+		},
+		{
+			"a token after a quoted reference url",
+			`https://a.example.com/p?k=\"v\"&ref="https://b.example.com/cb?q="v"&token=t0kQ8rW2eY6uI4oP`,
+			`https://a.example.com/p?k=\"v\"&ref="https://b.example.com/cb?q="v"&token=[redacted]`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, RedactCredentials(tc.in))
+		})
+	}
+}

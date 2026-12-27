@@ -139,6 +139,23 @@ func CreateMockStellarSpec(index string) spectypes.Spec {
 	return spec
 }
 
+// CreateMockEVMSendSpec returns the part of an EVM spec a transaction send needs: one JSON-RPC
+// collection holding eth_sendRawTransaction, stateful and hanging as in the catalog's ethereum.json,
+// beside one read (eth_getTransactionByHash). The chain imports ETH1, so it is an EVM chain.
+func CreateMockEVMSendSpec(index string) spectypes.Spec {
+	common.RegisterChainFamilies(map[string]spectypes.Spec{
+		"ETH1": {Index: "ETH1"},
+		index:  {Index: index, Imports: []string{"ETH1"}},
+	})
+	submission := spectypes.SpecCategory{Stateful: common.CONSISTENCY_SELECT_ALL_PROVIDERS, HangingApi: true}
+	spec := newMockSpec(index,
+		spectypes.CollectionData{ApiInterface: spectypes.APIInterfaceJsonRPC, Type: http.MethodPost},
+		mockSpecApi("eth_sendRawTransaction", submission), mockSpecApi("eth_getTransactionByHash", spectypes.SpecCategory{}),
+	)
+	spec.AverageBlockTime = 12000
+	return spec
+}
+
 // LoadSpec loads specIndex from the specs/ directory under getToTopMostPath, and the test-only specs
 // in testdata/specs/ (GRPCTEST), resolving its imports across every file there (e.g. COSMOSHUB ->
 // COSMOSSDK50). apiInterface is either an interface

@@ -351,12 +351,12 @@ func TestURLOutOfRotation_ServerPublishesUnderTheURLsOwnLabels(t *testing.T) {
 	rpcss.publishURLsOutOfRotation(eps)
 	require.Empty(t, urlSeriesLabels(t, "rpc_endpoint_url_out_of_rotation", provider), "in rotation: no gauge series")
 	zeros := urlSeriesLabels(t, "rpc_endpoint_url_out_of_rotation_exits_total", provider)
-	require.Len(t, zeros, 4, "in rotation: the counter is there at 0, once per reason it can count")
+	require.Len(t, zeros, 5, "in rotation: the counter is there at 0, once per reason it can count")
 	reasons := make([]string, 0, len(zeros))
 	for _, labels := range zeros {
 		reasons = append(reasons, labels["reason"])
 	}
-	require.ElementsMatch(t, []string{"unreachable", "node-error", "head-stalled", "verification-inconclusive"}, reasons)
+	require.ElementsMatch(t, []string{"unreachable", "node-error", "access-refused", "head-stalled", "verification-inconclusive"}, reasons)
 
 	// The tests share the default registry, so a run before this one (go test -count=N) left its count.
 	exitsBefore := gatheredCounter(t, "rpc_endpoint_url_out_of_rotation_exits_total", want)
@@ -370,5 +370,5 @@ func TestURLOutOfRotation_ServerPublishesUnderTheURLsOwnLabels(t *testing.T) {
 	require.True(t, e.Endpoint.ResetHealth())
 	rpcss.publishURLsOutOfRotation(eps)
 	require.Empty(t, urlSeriesLabels(t, "rpc_endpoint_url_out_of_rotation", provider), "back in rotation: the gauge series goes")
-	require.Len(t, urlSeriesLabels(t, "rpc_endpoint_url_out_of_rotation_exits_total", provider), 4, "the counter stays")
+	require.Len(t, urlSeriesLabels(t, "rpc_endpoint_url_out_of_rotation_exits_total", provider), 5, "the counter stays")
 }

@@ -14,7 +14,10 @@ import (
 // relaycore's own tests cannot import relaycoretest, which imports relaycore: Go refuses that
 // import cycle for a package's internal tests. So the declarations here that relaycoretest's
 // testing_helpers.go also has are copies of it, and
-// TestRelaycoreTestHelpers_TheInPackageCopiesMatchRelaycoretest fails when one drifts.
+// TestRelaycoreTestHelpers_TheInPackageCopiesMatchRelaycoretest fails when one drifts. The copies
+// stay because every test here that uses them also reads relaycore's unexported state or an
+// in-package test helper: most build their processor on mockRelayStateMachine
+// (relay_processor_test.go), which relaycoretest does not have.
 
 // RelayProcessorMetricsMock is a mock implementation of metrics interfaces for testing. It records
 // nothing; GetChainIdAndApiInterface answers ChainID and APIInterface, or "testId" and
@@ -28,6 +31,9 @@ func (romm *RelayProcessorMetricsMock) SetRelayNodeErrorMetric(chainId, apiInter
 }
 
 func (romm *RelayProcessorMetricsMock) SetRelayNodeResultMetric(chainId, apiInterface, providerAddress, method string) {
+}
+
+func (romm *RelayProcessorMetricsMock) SetProviderRefusalMetric(chainId, apiInterface, providerAddress string, status int) {
 }
 
 func (romm *RelayProcessorMetricsMock) RecordHedgeRelaySent(chainId string, apiInterface string, method string) {

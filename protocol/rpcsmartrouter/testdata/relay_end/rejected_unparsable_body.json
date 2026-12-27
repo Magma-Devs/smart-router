@@ -17,6 +17,6 @@
   "selection": "",
   "served_by": "",
   "stateful": false,
-  "status": 0,
+  "status": 400,
   "stop_reason": ""
 }

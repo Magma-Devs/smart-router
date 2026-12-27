@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
@@ -236,9 +237,9 @@ func TestTendermintGETReachesTheNodeAsAGET_MAG5267(t *testing.T) {
 	// without a query, or a request with no body, which a POST without one parses as. CometBFT would
 	// answer it with its HTML list of endpoints, which names the node's host and is no reply the
 	// router can pass on. No provider is asked and no endpoint is charged. The reply is the router's
-	// own method-not-found, the one the POST handler gives an API the spec does not declare.
-	methodNotFound, err := json.Marshal(common.JsonRpcMethodNotFoundError)
-	require.NoError(t, err)
+	// own refusal, HTTP 400 with router_error and the guid in error.data (MAG-5247): a GET names no
+	// method, REQUEST_REFUSED's code under "id": -1 (Part IV J2, Part I R-C); a POST with no body is
+	// not JSON, the parse error under null, JSON-RPC's id for a request whose id cannot be read (J1).
 	for _, tc := range []struct{ name, method, path, body string }{
 		{name: "a GET of the root", method: http.MethodGet, path: "/"},
 		{name: "a GET of the root with a query", method: http.MethodGet, path: "/?height=5"},
@@ -262,8 +263,13 @@ func TestTendermintGETReachesTheNodeAsAGET_MAG5267(t *testing.T) {
 			require.Zero(t, node.hits.Load(), "no provider is asked")
 			// Read without the endpoint's lock: no relay ran, so nothing else wrote it.
 			require.Zero(t, endpoints[0].ConnectionRefusals, "no endpoint is charged")
-			require.Equal(t, http.StatusOK, read.status)
-			require.JSONEq(t, string(methodNotFound), read.body, "the router's own method-not-found")
+			require.Equal(t, http.StatusBadRequest, read.status)
+			id, code, message := "-1", strconv.Itoa(chainlib.RouterReplyRequestRefused.Code), "Every request must name a method."
+			if tc.method == http.MethodPost {
+				id, code, message = "null", "-32700", "Parse error: the request body is not valid JSON."
+			}
+			require.JSONEq(t, `{"jsonrpc":"2.0","id":`+id+`,"error":{"code":`+code+`,"message":"`+message+`","data":{"router_error":"REQUEST_REFUSED","guid":"`+read.guid+`"}}}`,
+				read.body, "the router's own refusal")
 			require.NotContains(t, read.body, strings.TrimPrefix(node.url, "http://"), "nothing of the node's page")
 			require.Empty(t, read.nodeError, "no node answered")
 			require.Empty(t, read.header.Get(common.PROVIDER_ADDRESS_HEADER_NAME), "no provider was asked")
@@ -273,6 +279,7 @@ func TestTendermintGETReachesTheNodeAsAGET_MAG5267(t *testing.T) {
 			var end tendermintRelayEnd
 			require.NoError(t, json.Unmarshal([]byte(lines[0]), &end))
 			require.Equal(t, "rejected_before_dispatch", end.Outcome)
+			require.Equal(t, http.StatusBadRequest, end.Status, "the event records the status the client got")
 			require.Empty(t, end.Attempts)
 		})
 	}
@@ -423,6 +430,17 @@ func TestTendermintURIRequestURL(t *testing.T) {
 			want: "http://node/block?key=K&height=5;x=1",
 		},
 		{name: "every client pair left out", nodeURL: common.NodeUrl{Url: "http://node/?net=a"}, uri: "block?net=b", want: "http://node/block?net=a"},
+		// MAG-5259: a client's encoded slash is sent as the client wrote it (Part I R-A: the path goes as
+		// the caller sent it); the node url's own path goes as net/http sends the node url itself (the
+		// JSON-RPC sender, health, provider checks).
+		{name: "a client's encoded slash is sent as written", nodeURL: common.NodeUrl{Url: "http://node"}, uri: "a%2Fb?height=5", want: "http://node/a%2Fb?height=5"},
+		{name: "the node url's escapes go as configured", nodeURL: common.NodeUrl{Url: "http://node/gateway/K%2FEY"}, uri: "status", want: "http://node/gateway/K%2FEY/status"},
+		{name: "the node url's trailing encoded slash stays", nodeURL: common.NodeUrl{Url: "http://node/gateway/KEY%2F"}, uri: "status", want: "http://node/gateway/KEY%2F/status"},
+		{
+			name:    "a node url path net/http encodes afresh is encoded afresh",
+			nodeURL: common.NodeUrl{Url: "http://node/gw/K%2FEY|v1?key=K"}, uri: "a%2Fb?height=5",
+			want: "http://node/gw/K/EY%7Cv1/a%2Fb?key=K&height=5",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

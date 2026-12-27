@@ -18,6 +18,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
@@ -263,6 +264,9 @@ func TestWriteCopyNotSent(t *testing.T) {
 		{"a reset on an open connection", &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.ECONNRESET)}, false},
 		{"an unreachable network on an open connection", &net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("write", syscall.ENETUNREACH)}, false},
 		{"text that says the connection was refused", errors.New("dial tcp 10.0.0.1:443: connect: connection refused"), false},
+		// A server answered with a redirect, and the redirect's dial was refused: that server had the
+		// write (MAG-5256).
+		{"a refused dial after a redirect", fmt.Errorf("http request failed: %w: %w", routersession.ErrFailedAfterRedirect, clientError), false},
 		{"no error", nil, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {

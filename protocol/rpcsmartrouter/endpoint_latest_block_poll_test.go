@@ -389,9 +389,9 @@ func TestURLAnswerTimeout_CoversTheGatesLongestGapBetweenPolls(t *testing.T) {
 			})
 			defer m.Stop()
 			rpcss := &RPCSmartRouterServer{endpointChainTrackerManager: m}
-			require.Equal(t, tc.want, rpcss.answerTimeout())
+			require.Equal(t, tc.want, rpcss.answerTimeout("http://ep:8545"))
 		})
 	}
-	require.Equal(t, 2*time.Minute, (&RPCSmartRouterServer{}).answerTimeout(), "no trackers: the floor")
+	require.Equal(t, 2*time.Minute, (&RPCSmartRouterServer{}).answerTimeout(""), "no trackers: the floor")
 	require.Equal(t, 2*time.Minute, urlAnswerTimeout(0, 0))
 }

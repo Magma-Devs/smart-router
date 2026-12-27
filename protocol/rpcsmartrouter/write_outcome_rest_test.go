@@ -142,13 +142,13 @@ func TestRESTListener_WriteOutcome(t *testing.T) {
 			if tc.hang {
 				providerEndpoint.ConnectionRefusals = routersession.MaxConsecutiveConnectionAttempts - 1
 			}
-			provider := routersession.NewConsumerSessionWithProvider("rest-upstream", []*routersession.Endpoint{providerEndpoint}, 100000, 1, 1)
+			provider := routersession.NewProviderSessions("rest-upstream", []*routersession.Endpoint{providerEndpoint}, 100000, 1, 1)
 			provider.StaticProvider = true
 			sessionManager, rpcEndpoint := createTestSessionManager("COSMOSHUB", spectypes.APIInterfaceRest)
 			rpcEndpoint.NetworkAddress = "127.0.0.1:0"
 			require.NoError(t, sessionManager.UpdateAllProviders(1,
-				map[uint64]*routersession.ConsumerSessionsWithProvider{0: provider}, nil))
-			logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+				map[uint64]*routersession.ProviderSessions{0: provider}, nil))
+			logs, err := metrics.NewRPCLogs(nil, nil, nil)
 			require.NoError(t, err)
 			server := &RPCSmartRouterServer{
 				chainParser: parser, sessionManager: sessionManager, listenEndpoint: rpcEndpoint,
@@ -162,7 +162,7 @@ func TestRESTListener_WriteOutcome(t *testing.T) {
 			listenerDone := make(chan struct{})
 			go func() {
 				defer close(listenerDone)
-				listener.Serve(ctx, common.ConsumerCmdFlags{})
+				listener.Serve(ctx, common.CmdFlags{})
 			}()
 			t.Cleanup(func() {
 				shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), time.Second)
@@ -186,28 +186,35 @@ func TestRESTListener_WriteOutcome(t *testing.T) {
 			require.Positive(t, requests.Load(), "the request must actually reach the upstream")
 			if tc.wantUnclear {
 				require.Equal(t, http.StatusInternalServerError, response.StatusCode)
-				// REST keeps the GUID envelope as a JSON string inside its error field.
-				var restError struct {
-					Error string `json:"error"`
-				}
-				require.NoError(t, json.Unmarshal(body, &restError))
+				// The router's own REST reply is Part I's envelope, OUTCOME_UNKNOWN (MAG-5255).
 				var envelope struct {
-					ErrorGUID string `json:"Error_GUID"`
-					Error     string `json:"Error"`
+					Error struct {
+						Code    string            `json:"code"`
+						Message string            `json:"message"`
+						Data    map[string]string `json:"data"`
+					} `json:"error"`
 				}
-				require.NoError(t, json.Unmarshal([]byte(restError.Error), &envelope))
-				require.NotEmpty(t, envelope.ErrorGUID)
-				require.Contains(t, envelope.Error, "transaction status unclear")
-				require.Contains(t, envelope.Error, "may already have been submitted")
-				require.Contains(t, envelope.Error, "verify on-chain before resubmitting")
-				require.NotContains(t, envelope.Error, "failed")
+				require.NoError(t, json.Unmarshal(body, &envelope), "body=%s", body)
+				require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Name, envelope.Error.Code, "body=%s", body)
+				require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Name, envelope.Error.Data["router_error"])
+				require.NotEmpty(t, envelope.Error.Data["guid"])
+				require.Equal(t, response.Header.Get(common.GUID_HEADER_NAME), envelope.Error.Data["guid"])
+				// Part I's sentence and the outcome header (MAG-5256): the router's reason is its own
+				// log's (relay_end), not the client's.
+				require.Equal(t, unknownWriteMessage(""), envelope.Error.Message)
+				require.Equal(t, writeOutcomeUnknown, envelope.Error.Data["write_outcome"])
+				require.Equal(t, writeOutcomeUnknown, response.Header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+				require.NotContains(t, envelope.Error.Message, "failed")
 			} else if tc.method == http.MethodGet {
 				// A read has no unclear outcome: the upstream's answer goes back as is (MAG-4481).
 				require.Equal(t, tc.status, response.StatusCode)
 				require.JSONEq(t, tc.body, string(body))
 			} else {
+				// A bare caller status and a write the chain took go back as they came, with no
+				// outcome header while the chain's REST write rows have not shipped (MAG-5256).
 				require.Equal(t, tc.status, response.StatusCode)
 				require.JSONEq(t, tc.body, string(body))
+				require.Empty(t, response.Header.Get(common.WRITE_OUTCOME_HEADER_NAME))
 			}
 			if tc.hang {
 				select {

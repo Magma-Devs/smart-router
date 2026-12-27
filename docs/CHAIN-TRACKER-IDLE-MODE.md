@@ -2,15 +2,38 @@
 
 The router keeps one chain tracker per upstream URL, per chain and API interface. Each tracker asks
 its node for the latest block every `average_block_time / --chain-tracker-poll-divisor` (half the
-block time by default: 6.5 s on Ethereum, 1 s on Base, 0.2 s on Solana), so that when a client
-request arrives the router already knows which node is at the head.
+block time by default: 6.5 s on Ethereum, 1 s on Base), and never more often than every 400 ms, so
+that when a client request arrives the router already knows which node is at the head.
 
-That polling does not depend on traffic. A router that serves nothing still sends the full poll
+A `ws://` or `wss://` URL is asked every 30 s instead when its provider also lists an HTTP URL that
+has a tracker, on a chain whose own interval is shorter than that. No client request goes to a
+WebSocket URL, and the HTTP URL already reads the head, so these polls only say whether the WebSocket
+URL answers, refuses the router or limits it. The provider's score and the majority vote on the
+chain's height leave such a URL out: its last reading can be 30 s old while nothing is wrong with it.
+A WebSocket URL with no such HTTP URL beside it is polled as any other.
+
+This has two effects on the chain's height that the router keeps:
+
+- **The height is a little older**, because fewer polls read it. On local nodes with 250 ms blocks,
+  with two providers of one HTTP and one WebSocket URL each and 20 requests a second, it trailed the
+  chain by 0.55 blocks on average and 2 at most. With every URL polled at the chain's own interval it
+  trailed by 0.32 on average and 1 at most.
+- **Fewer URLs vote on it.** A majority is at least two URLs, and more than half of those that vote,
+  within 5 blocks of each other. A single voting URL has no majority, and two have one only while they
+  are within 5 blocks of each other. Without a majority the height still follows the answers, and an
+  answer more than the outlier limit above a height that is up to date is still refused.
+
+In those runs, with one node behind or frozen, it answered about as many client requests either way.
+A router with one provider or with three, several pods, subscriptions and other chains were not
+measured.
+
+Polling does not depend on traffic. A router that serves nothing still sends the full poll
 volume to every node — on a metered node the customer pays for answers nobody reads. The relay
 traffic gate only helps a busy endpoint (served relays refresh its tip, so its poll is skipped);
 an endpoint with no traffic polls every cycle. Idle mode covers that case.
 
-Idle mode is **off by default**.
+Idle mode is **off by default**. The unused backups of a chain that does have traffic are
+[parked backups](PARKED-BACKUPS.md).
 
 **Before turning it on for a tenant:** an idle chain's `smartrouter_latest_block` stands still on
 purpose, and the `sr-tip-frozen` alert (critical, pages the phone) fires when that gauge has not
@@ -80,9 +103,11 @@ round trip of extra latency). `5m` is a reasonable starting point.
 Fixed values: the wake wait cap is 1 s; the minimum idle window is 10 s.
 
 Related settings: `--relays-health-interval` (default 5m) keeps running while idle and sends one
-request to one endpoint per interval without waking the chain; `--epoch-duration` re-verification
-(one small request per endpoint per epoch) also continues; with `--enable-fork-detection` a wake
-also fetches block hashes, so it costs more per endpoint.
+request to one endpoint per interval without waking the chain. Full provider verification also
+continues on its independent `--verifications-interval` schedule (default 15m plus up to 2m of
+`--verifications-jitter`), including the checks required by each endpoint's capabilities.
+`--epoch-duration` only rotates sessions; it sends no verification requests. With
+`--enable-fork-detection` a wake also fetches block hashes, so it costs more per endpoint.
 
 ## What it costs and saves (measured locally)
 
@@ -107,10 +132,10 @@ also fetches block hashes, so it costs more per endpoint.
   chain awake permanently.
 - The first request after a long pause is routed once the first endpoint is re-polled (or after
   1 s); endpoints whose wake poll has not landed yet are treated as lagging for that request.
-- A **disabled endpoint does not recover while idle.** Re-enabling it needs fresh polls, and idle
-  mode skips them. It recovers at the next epoch boundary (every endpoint is re-enabled each
-  epoch, 15 min by default), when a request it is lent as the last chance succeeds (MAG-4232), or
-  through the normal probe re-enable after the wake.
+- A **disabled endpoint cannot recover through normal tracker polls while they are paused.**
+  Recovery can come from a successful periodic full verification, the existing proactive health
+  path, a successful last-chance relay (MAG-4232), or fresh heartbeat/wake polls followed by the
+  normal probe re-enable. Epoch rotation alone does not clear disabled endpoint health.
 
 ## Observing it
 
@@ -118,7 +143,7 @@ also fetches block hashes, so it costs more per endpoint.
 | --- | --- |
 | `smartrouter_chain_idle{spec,apiInterface}` | 1 idle, 0 active, absent when idle mode is off. Published every 5 s (probe cycle), so it is at most one cycle behind. `sr-tip-frozen` skips a router whose every pod reads 1; the fleet war room's "Chain Idle" panel shows it |
 | `rpc_endpoint_tracker_gate_skips_total{source="idle"}` | one per skipped cycle |
-| `rpc_endpoint_tracker_requests_total` | flat while idle, one per endpoint at each wake |
+| `rpc_endpoint_internal_operations_total{operation=~"latest_block\|block_hash"}` (and the deprecated `rpc_endpoint_tracker_requests_total`) | flat while idle, one per endpoint at each wake |
 | `/debug/endpoint-state` | `IdleMode` (`off` / `active` / `idle`), `LastClientRelay`, `IdleSince`, `WakeInProgress` |
 | `/debug/probe-loop` | `QoSFeedPausedIdle` (QoS feed withheld) and `HeadStallPausedIdle` (head-stall marking paused; releases still run), for the last cycle |
 | Log | `chain tracker idle mode enabled`, `chain idle`, `chain awake`; at debug, `wake burst finished` and `routing before the first poll landed` |

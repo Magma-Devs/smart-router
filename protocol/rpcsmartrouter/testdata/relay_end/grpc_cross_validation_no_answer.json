@@ -1,0 +1,47 @@
+{
+  "GUID": "<minted by the listener>",
+  "api_interface": "grpc",
+  "attempts": [
+    {
+      "batch": 0,
+      "error_code": "NODE_DATA_NOT_HELD",
+      "grpc_status": 5,
+      "latency_ms": "<ms>",
+      "message": "{\"error_message\":\"no such block\",\"error_code\":5}",
+      "outcome": "node_error",
+      "retryable": true,
+      "returned_to_client": false,
+      "sent_ms": "<ms>",
+      "upstream": "grpc-node"
+    }
+  ],
+  "chain": "GRPCTEST",
+  "cross_validation": {
+    "agreement_threshold": 1,
+    "answers": 0,
+    "asked": 1,
+    "max_participants": 1,
+    "min_groups": 1,
+    "most_agreeing": 0,
+    "node_errors": 1,
+    "per_group_quorum": false,
+    "reason": "insufficient-responses"
+  },
+  "error": "cross-validation failed: insufficient successful responses {GUID:<GUID>,successCount:0,agreementThreshold:1,nodeErrorCount:1,maxParticipants:1}",
+  "error_code": "NODE_DATA_NOT_HELD",
+  "event": "relay_end",
+  "has_reply": false,
+  "is_batch": false,
+  "latency_ms": "<ms>",
+  "level": "info",
+  "message": "relay_end",
+  "method": "test.v1.Node/Call",
+  "outcome": "no_answer",
+  "request_bytes": 2,
+  "schema": 2,
+  "selection": "cross_validation",
+  "served_by": "",
+  "stateful": false,
+  "status": 500,
+  "stop_reason": "CrossValidation"
+}

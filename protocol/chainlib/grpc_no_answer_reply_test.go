@@ -46,6 +46,8 @@ func callGRPCListenerFailing(t *testing.T, cf common.ClientFacingError) (*status
 // MAG-5130: when no provider answered, the gRPC client gets the router's own status, UNAVAILABLE,
 // or DEADLINE_EXCEEDED when the relay timed out, with the router's sentence and the request id in
 // router-guid. The transport error the relay failed with, and the address in it, never reach it.
+// Either status names the router error NO_PROVIDER_ANSWER (MAG-5131), which a node's own
+// UNAVAILABLE or DEADLINE_EXCEEDED never carries.
 func TestGrpcChainListener_NoProviderAnswerIsTheRoutersStatus(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -60,10 +62,8 @@ func TestGrpcChainListener_NoProviderAnswerIsTheRoutersStatus(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			st, trailer := callGRPCListenerFailing(t, tc.cf)
 
-			require.Equal(t, tc.code, st.Code())
+			requireGRPCRouterReply(t, st, trailer, tc.code, RouterReplyNoProviderAnswer)
 			require.Equal(t, tc.message, st.Message())
-			require.Empty(t, st.Details())
-			require.NotEmpty(t, trailer.Get(common.GUID_HEADER_NAME), "the reply carries the request id")
 			for _, leak := range []string{"10.0.0.7", "9090", "dial tcp", "connection refused"} {
 				require.NotContains(t, st.Message(), leak, "the reply names no address and no transport error")
 			}

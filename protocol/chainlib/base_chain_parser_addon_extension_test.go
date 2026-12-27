@@ -3,8 +3,10 @@ package chainlib
 import (
 	"context"
 	"testing"
+	"time"
 
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,7 +38,14 @@ func TestSeparateAddonsExtensionsUnknownIsUnsupportedAddon(t *testing.T) {
 		spec:              spectypes.Spec{Index: "ETH1"},
 	}
 
+	utils.EnableDebugLogBuffer(10000)
+	t.Cleanup(utils.DisableDebugLogBuffer)
 	_, _, err := bcp.SeparateAddonsExtensions(context.Background(), []string{"archiv"})
 	require.ErrorContains(t, err, "is neither an addon or an extension")
 	require.Equal(t, CheckUnsupportedAddon, FailedCheck(err))
+	// The error goes back to the caller, and the pass warns about the name. It writes no
+	// ERROR line of its own, which came to one per name on every pass (MAG-5731).
+	for _, line := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 0) {
+		require.NotContains(t, string(line), "neither an addon or an extension")
+	}
 }

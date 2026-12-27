@@ -85,6 +85,9 @@ func TestGRPCSubscriptionStart_TheClientGetsTheRoutersStatus(t *testing.T) {
 	require.Equal(t, "subscription could not be started", status.Convert(err).Message())
 	guids := stream.Trailer().Get(common.GUID_HEADER_NAME)
 	require.Len(t, guids, 1, "the request id, under which the router logged the reason")
+	// The router asked the node, which did not open the stream: NO_PROVIDER_ANSWER, in Router-Error
+	// and in the status's ErrorInfo detail with the same request id (MAG-5131).
+	requireGRPCRouterReply(t, err, stream.Trailer(), codes.Unavailable, chainlib.RouterReplyNoProviderAnswer)
 
 	// The reason is logged under that id, and the log line names no address.
 	mine := `"GUID":"` + guids[0] + `"`
@@ -249,7 +252,7 @@ func TestGRPCSubscriptionStart_ARequestTheMethodCannotReadIsInvalidArgument(t *t
 
 // The parser's reason is kept as text, for the log, and is not wrapped: a message cut short inside
 // the request reads "unexpected EOF" to the parser, and errors.Is finds no io sentinel in the error.
-// relay_end still reads the words and books them as a closed connection.
+// relay_end reads the refusal by its type, never by those words.
 func TestGRPCSubscriptionStart_TheParsersReasonIsKeptAsText(t *testing.T) {
 	upstream := startRestoreUpstream(t)
 	manager := newManagerAgainstUpstream(t, upstream.addr)

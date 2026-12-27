@@ -230,10 +230,10 @@ func newRelayEndServerWithBackups(t *testing.T, chainID, apiInterface string, ch
 func newRelayEndServerScoredBy(t *testing.T, optimizer routersession.ProviderOptimizer, chainID, apiInterface string, chainParser chainlib.ChainParser, primaries, backups []relayEndNode) (*RPCSmartRouterServer, map[string]string) {
 	t.Helper()
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: apiInterface}
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	urls := map[string]string{}
-	tier := func(nodes []relayEndNode) map[uint64]*routersession.ConsumerSessionsWithProvider {
-		providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	tier := func(nodes []relayEndNode) map[uint64]*routersession.ProviderSessions {
+		providers := map[uint64]*routersession.ProviderSessions{}
 		for i, node := range nodes {
 			providers[uint64(i)], urls[node.name] = relayEndProvider(t, node)
 		}
@@ -249,7 +249,7 @@ func newRelayEndServerScoredBy(t *testing.T, optimizer routersession.ProviderOpt
 		configured = append(configured, node.name)
 	}
 	csm.SetConfiguredProviderNames(configured)
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	return &RPCSmartRouterServer{
 		listenEndpoint:     rpcEndpoint,
@@ -262,7 +262,7 @@ func newRelayEndServerScoredBy(t *testing.T, optimizer routersession.ProviderOpt
 
 // relayEndProvider serves node on a local address, or reserves one that refuses connections, and
 // returns the provider with its URL.
-func relayEndProvider(t *testing.T, node relayEndNode) (*routersession.ConsumerSessionsWithProvider, string) {
+func relayEndProvider(t *testing.T, node relayEndNode) (*routersession.ProviderSessions, string) {
 	t.Helper()
 	var url string
 	if node.handler == nil {
@@ -279,7 +279,7 @@ func relayEndProvider(t *testing.T, node relayEndNode) (*routersession.ConsumerS
 	connection, err := routersession.NewDirectRPCConnection(context.Background(), common.NodeUrl{Url: url}, 5, "")
 	require.NoError(t, err)
 	endpoint := &routersession.Endpoint{NetworkAddress: url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-	provider := routersession.NewConsumerSessionWithProvider(node.name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+	provider := routersession.NewProviderSessions(node.name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 	provider.StaticProvider = true
 	return provider, url
 }
@@ -470,7 +470,9 @@ func TestRelayEnd_ExitPaths(t *testing.T) {
 			check: func(t *testing.T, _ *common.RelayResult, err error) { require.Error(t, err) },
 		},
 		{
-			// The only node answers 503: the client gets the node's own status (MAG-4481).
+			// The only node answers 503: the client gets the node's own status (MAG-4481). The node's
+			// JSON-RPC error in the body decides the attempt's class, and the attempt is filed by it,
+			// NODE_INTERNAL_ERROR, as its sender files it (MAG-6556).
 			name: "read_upstream_error_status",
 			nodes: func(*testing.T) []relayEndNode {
 				return []relayEndNode{{"node-a", relayEndReply(503, relayEndNodeDown, 0)}}
@@ -593,14 +595,39 @@ func TestRelayEnd_ExitPaths(t *testing.T) {
 			check:    func(t *testing.T, _ *common.RelayResult, err error) { require.Error(t, err) },
 		},
 		{
-			// More participants than the router has providers: refused before anything is sent.
+			// The caller's headers ask for more participants than the router has providers: refused
+			// before anything is sent, as the caller's to fix (MAG-6223).
 			name: "cross_validation_insufficient_capacity",
 			nodes: func(*testing.T) []relayEndNode {
 				return []relayEndNode{{"node-a", relayEndReply(200, relayEndBalance, 0)}}
 			},
 			body:     relayEndRead,
 			metadata: relayEndCrossValidate(3, 2),
-			check:    func(t *testing.T, _ *common.RelayResult, err error) { require.Error(t, err) },
+			check: func(t *testing.T, _ *common.RelayResult, err error) {
+				require.ErrorIs(t, err, chainlib.ErrCrossValidationHeadersAskTooMuch)
+			},
+		},
+		{
+			// The operator's policy asks for more participants than the router has providers: refused
+			// before anything is sent, and the router's to staff.
+			name: "cross_validation_insufficient_capacity_policy",
+			nodes: func(*testing.T) []relayEndNode {
+				return []relayEndNode{{"node-a", relayEndReply(200, relayEndBalance, 0)}}
+			},
+			body: relayEndRead,
+			seed: func(t *testing.T, server *RPCSmartRouterServer, _ *provideroptimizer.ProviderOptimizer, _ map[string]string) {
+				three, two := 3, 2
+				resolver, err := NewCrossValidationPolicyResolver(CrossValidationConfig{Policies: []CrossValidationPolicyEntry{{
+					ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC, Method: "eth_getBalance",
+					CrossValidationPolicy: CrossValidationPolicy{Enabled: true, MaxParticipants: Bound{Floor: &three}, AgreementThreshold: Bound{Floor: &two}},
+				}}})
+				require.NoError(t, err)
+				server.crossValidationResolver = resolver
+			},
+			check: func(t *testing.T, _ *common.RelayResult, err error) {
+				require.ErrorIs(t, err, routersession.PairingListEmptyError)
+				require.NotErrorIs(t, err, chainlib.ErrCrossValidationHeadersAskTooMuch)
+			},
 		},
 		{
 			// The router takes a session on each of the three, the consistency check passes over the
@@ -885,6 +912,49 @@ func TestRelayEnd_ErrorCodeRules(t *testing.T) {
 			relayEndAttempts{{outcome: attemptOutcomeNotSent, notSentVerdict: common.RouterErrorNodeUnimplemented}, {outcome: attemptOutcomeTimeout, errorCode: "PROTOCOL_CONTEXT_DEADLINE"}},
 			common.RouterErrorContextDeadline.Name,
 		},
+		// A relay that asked no upstream opened no connection, so its error, the router's refusal of the
+		// request, names no connection fault, by its words or by an io sentinel a parser wrapped.
+		// Only the budget or the caller's going away is read from it.
+		{"a refusal's text says unexpected EOF", errors.New("failed to parse request: unexpected EOF"), nil, nil, ""},
+		{"a refusal's text names a reset", errors.New(`bad value "connection reset by peer"`), nil, nil, ""},
+		{"a parser's error wraps io.ErrUnexpectedEOF", fmt.Errorf("could not read the body: %w", io.ErrUnexpectedEOF), nil, nil, ""},
+		{"the caller went away before dispatch", fmt.Errorf("selecting a provider: %w", context.Canceled), nil, nil, common.RouterErrorContextCanceled.Name},
+		{"an attempt went out and the connection closed", fmt.Errorf("failed relay, insufficient results: %w", io.ErrUnexpectedEOF), nil, relayEndAttempts{{outcome: attemptOutcomeTransportError}}, common.RouterErrorConnectionClosed.Name},
+		// The router's refusals of a gRPC body the method cannot read, the caller's mistake.
+		{"a gRPC body that is not a protobuf message", fmt.Errorf("%w: %w", chainlib.GrpcRequestNotProtobufError, io.ErrUnexpectedEOF), nil, nil, common.RouterErrorUserInvalidParams.Name},
+		{"gRPC JSON the method cannot read", fmt.Errorf("%w: unexpected EOF", routersession.ErrGRPCRequestNotValidJSON), nil, nil, common.RouterErrorUserInvalidParams.Name},
+		{
+			"gRPC JSON every attempt refused unsent", fmt.Errorf("%w: unexpected EOF", routersession.ErrGRPCRequestNotValidJSON), nil,
+			relayEndAttempts{{outcome: attemptOutcomeNotSent, notSentVerdict: common.RouterErrorUserInvalidParams, errorCode: common.RouterErrorUserInvalidParams.Name}},
+			common.RouterErrorUserInvalidParams.Name,
+		},
+		// Beside an attempt that went out, a body refusal decides nothing by itself, and its words are the
+		// parser's ("unexpected EOF"), not a connection's: the attempts' own codes name the relay's.
+		{
+			"gRPC JSON one provider refused after another's connection failed", fmt.Errorf("%w: unexpected EOF", routersession.ErrGRPCRequestNotValidJSON), nil,
+			relayEndAttempts{
+				{outcome: attemptOutcomeNotSent, notSentVerdict: common.RouterErrorUserInvalidParams, errorCode: common.RouterErrorUserInvalidParams.Name},
+				{outcome: attemptOutcomeTransportError, errorCode: common.RouterErrorConnectionReset.Name},
+			},
+			common.RouterErrorConnectionReset.Name,
+		},
+		// The budget or the caller's going away is read from such an error by its sentinel only. Its words
+		// can be the caller's: a refusal can repeat what the request said, and a body refusal quotes the
+		// value its parser could not read. So the words alone name neither, nor does a remote gRPC status
+		// that says so.
+		{"the budget's words before dispatch, without its sentinel", fmt.Errorf("selecting a provider: %v", context.DeadlineExceeded), nil, nil, ""},
+		{"the caller's going away in words before dispatch, without its sentinel", fmt.Errorf("selecting a provider: %v", context.Canceled), nil, nil, ""},
+		{"a refusal that repeats the words of a deadline", errors.New(`no collection serves "context deadline exceeded"`), nil, nil, ""},
+		{"a remote gRPC deadline before dispatch", errors.New("rpc error: code = DeadlineExceeded desc = context deadline exceeded"), nil, nil, ""},
+		{
+			"gRPC JSON whose value says canceled, refused beside another provider's reset",
+			fmt.Errorf("%w: %v", routersession.ErrGRPCRequestNotValidJSON, errors.New(`invalid value for int32 type: "context canceled"`)), nil,
+			relayEndAttempts{
+				{outcome: attemptOutcomeNotSent, notSentVerdict: common.RouterErrorUserInvalidParams, errorCode: common.RouterErrorUserInvalidParams.Name},
+				{outcome: attemptOutcomeTransportError, errorCode: common.RouterErrorConnectionReset.Name},
+			},
+			common.RouterErrorConnectionReset.Name,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -950,6 +1020,22 @@ func TestRelayEnd_WriteUnknownCodeComesFromATransportError(t *testing.T) {
 
 	require.Equal(t, common.RouterErrorConnectionReset.Name, relayEndWriteUnknownCode(nil, relayEndAttempts{nodeReply, reset}, false))
 	require.Equal(t, common.RouterErrorContextDeadline.Name, relayEndWriteUnknownCode(nil, relayEndAttempts{nodeReply, reset}, true))
+}
+
+// A REST write's copy that met a redirect the router did not follow may have run (MAG-6236), so
+// NODE_URL_REFUSED names why the write is unknown. It is named by the redirect, not by the code: a
+// GraphQL url's 404 is NODE_URL_REFUSED too, and only a chain's write rows (Sui's) leave a write
+// open on it.
+func TestRelayEnd_WriteUnknownCodeNamesARedirectNotFollowed(t *testing.T) {
+	refused := func(cause error) relayEndAttempt {
+		return relayEndProtocolErrorAttempt(relaycore.RelayError{
+			Err:          common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, cause),
+			RouterError:  common.RouterErrorNodeURLRefused,
+			ProviderInfo: common.ProviderInfo{ProviderAddress: "node-a"},
+		}, false, nil)
+	}
+	require.Equal(t, common.RouterErrorNodeURLRefused.Name, relayEndWriteUnknownCode(nil, relayEndAttempts{refused(routersession.ErrRedirectNotFollowed)}, false))
+	require.Empty(t, relayEndWriteUnknownCode(nil, relayEndAttempts{refused(errors.New("the url answered 404"))}, false))
 }
 
 func TestRelayEnd_AttemptOutcomes(t *testing.T) {

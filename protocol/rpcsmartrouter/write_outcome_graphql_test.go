@@ -278,9 +278,9 @@ func resultHeader(result *common.RelayResult, name string) string {
 
 // MAG-3800: a write pinned to a router-select-provider name the router does not have is refused
 // before any provider is asked. On GraphQL its reply says Router-Write-Outcome: not_sent, as the
-// listener's other refusals of a GraphQL write do (Part I R-Q, Part II Q8), and so does a JSON-RPC
-// write (MAG-5232). REST carries no write outcome yet (MAG-5256), so it gets no header. Every
-// interface's refusal carries the request's own headers (MAG-5076).
+// listener's other refusals of a GraphQL write do (Part I R-Q, Part II Q8), and so do a JSON-RPC
+// write (MAG-5232) and a REST write (MAG-5256). Every interface's refusal carries the request's own
+// headers (MAG-5076).
 func TestWrite_APinToANameTheRouterDoesNotHaveIsNotSent(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range writeInterfaceCases {
@@ -296,11 +296,7 @@ func TestWrite_APinToANameTheRouterDoesNotHaveIsNotSent(t *testing.T) {
 
 			require.ErrorIs(t, err, routersession.SelectedProviderNotConfiguredError)
 			require.Equal(t, [2]int64{0, 0}, [2]int64{atomic.LoadInt64(&hits[0]), atomic.LoadInt64(&hits[1])}, "no provider is asked")
-			want := ""
-			if tc.apiInterface != spectypes.APIInterfaceRest {
-				want = writeOutcomeNotSent
-			}
-			require.Equal(t, want, writeOutcomeHeader(t, result))
+			require.Equal(t, writeOutcomeNotSent, writeOutcomeHeader(t, result))
 			require.NotEmpty(t, refusalReplyHeader(result, common.USER_REQUEST_TYPE), "the refusal carries no router-user-request-type")
 		})
 	}

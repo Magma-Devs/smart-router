@@ -1,14 +1,12 @@
 package relaycore
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
 	"sort"
@@ -20,6 +18,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 )
 
@@ -63,6 +62,9 @@ type RelayProcessor struct {
 	crossValidationProviderGroups     map[string]string
 	crossValidationUnderstaffedGroups map[string]struct{}
 	crossValidationAnswered           map[string]struct{}
+	// crossValidationConsensus is the delivered reply, kept for the comparisons made against it
+	// after the decision. It has its own lock.
+	crossValidationConsensus crossValidationConsensus
 
 	// stopReason is why the state machine stopped this request ("Stateful", "MaxRetriesReached",
 	// "ProcessingTimeout", "Success", …), so the request's final log line can say why there was
@@ -204,6 +206,14 @@ func (rp *RelayProcessor) getMinGroups() int {
 // must independently reach AgreementThreshold matching responses, then per-group winners must agree).
 func (rp *RelayProcessor) perGroupQuorum() bool {
 	return rp.crossValidationParams != nil && rp.crossValidationParams.PerGroupQuorum
+}
+
+// compareField is the path of the one reply field this request compares, "" for the whole reply.
+func (rp *RelayProcessor) compareField() string {
+	if rp.crossValidationParams != nil {
+		return rp.crossValidationParams.CompareField
+	}
+	return ""
 }
 
 // QualifyingGroupCount returns how many groups in the per-group breakdown independently reached the
@@ -633,11 +643,16 @@ func (rp *RelayProcessor) GetResultsSummary() ResultsSummary {
 	hasNonRetryableNodeError := false
 	hasUnsupportedMethod := false
 	hasNodeCapabilityRefusal := false
+	restRead := rp.servesRESTRead()
+	apiInterface := ""
+	if rp.chainIdAndApiInterfaceGetter != nil {
+		_, apiInterface = rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
+	}
 	for _, result := range nodeErrorResults {
 		if result.IsNonRetryable {
 			hasNonRetryableNodeError = true
 		}
-		if result.IsNodeCapability {
+		if refusesTheRequest(result, apiInterface, restRead) {
 			hasNodeCapabilityRefusal = true
 		}
 		if result.IsUnsupportedMethod {
@@ -678,36 +693,153 @@ func (rp *RelayProcessor) GetResultsSummary() ResultsSummary {
 	}
 }
 
+// servesRESTRead reports whether the request is a REST read: neither a write nor a broadcast
+// (isRESTRead, as its sender reads it).
+func (rp *RelayProcessor) servesRESTRead() bool {
+	if rp.RelayStateMachine == nil {
+		return false
+	}
+	protocolMessage := rp.RelayStateMachine.GetProtocolMessage()
+	return protocolMessage != nil && isRESTRead(protocolMessage)
+}
+
+// refusesTheRequest reports whether a node error is the node saying it does not serve this request
+// (ResultsSummary.HasNodeCapabilityRefusal), the refusal that ends a request for a method the spec
+// does not list. Only the node refusing the method is one (rulebook Part I, "Unknown methods": "Only
+// a node's method refusal ends it, per interface"):
+//
+//   - On a REST read (rulebook Part V row 0, MAG-5254) only a 404, 405 or 501, by its status,
+//     whatever a row made of the body: the node does not serve the path. Every other reply asks
+//     another provider: a 401, 402 or 403 is the provider refusing the router (row 27), and any other
+//     status, an unknown reply included, is not the node saying the path is not there.
+//   - On JSON-RPC and Tendermint RPC (MAG-5248) a capability verdict, except the three the chapter
+//     files as capability only so that they are retried without blame, which RelayResult.Unscored
+//     names: the provider refusing the router (401, 402, 403: "retried elsewhere like any C6"), an
+//     unknown reply (a 1xx or 3xx, an error no row reads under a 2xx, a bare 400 or 409: rulebook
+//     R-G, retried like a fault) and a request the node turned down or could not parse (-32600, a
+//     bare 413, -32700: C3, which another provider may accept). None of them says the method is not
+//     served. -32601, a "not supported" row and a bare 404, 405 or 501 still end the request, as on
+//     main.
+//   - Anywhere else, a REST broadcast included, a capability verdict, read by its flag, as on main.
+func refusesTheRequest(result common.RelayResult, apiInterface string, restRead bool) bool {
+	switch {
+	case restRead:
+		switch result.StatusCode {
+		case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+			return true
+		}
+		return false
+	case apiInterface == spectypes.APIInterfaceJsonRPC || apiInterface == spectypes.APIInterfaceTendermintRPC:
+		return result.IsNodeCapability && result.Unscored == common.ScoredAsBefore
+	}
+	return result.IsNodeCapability
+}
+
 // notFoundAnswers counts the node errors that answer a single stateless read with a not-found the
-// not-found rule treats as the answer (rulebook R-F): bitcoind's -5 transaction and block not-found
+// not-found rule treats as the answer (rulebook R-F): a not-found row, a verdict that declares C3
+// not_found (common.IsNotFoundRow, MAG-5279), bitcoind's -5 transaction and block not-found
 // (common.IsNotFoundAnswer, MAG-4448), a null Sui transaction looked up by its digest (MAG-4909 R23)
 // and a JSON-RPC null for a block named by its number (MAG-5933), the last two flagged by
 // their sender (common.RelayResult.IsNotFoundAnswer). bitcoind
 // answers a JSON-RPC 1.0 request's not-found with HTTP 500, and the direct dispatcher files that
 // reply as the node's too (rpcsmartrouter's notFoundAnswerInStatusError), so it is counted with the
 // same reply inside a 200.
+//
+// A batch of reads is read element by element: its reply counts when every element is such a
+// not-found (common.JSONRPCBatchNotFound), so a batch of not-found rows, with batch retries switched
+// on, is asked of one more provider and then answered, as a single read is (rulebook R-F). A batch
+// one element of which was answered or failed otherwise is not a not-found answer and fails over as
+// before, and so is a reply not of the batch's shape (common.RelayResult.UnpairedReply), whatever
+// its elements say. With batch retries off (the default) a batch is asked of one provider either way.
 func (rp *RelayProcessor) notFoundAnswers() int {
-	if rp.selection != Stateless || rp.RelayStateMachine == nil {
+	isNotFoundAnswer := rp.notFoundAnswerReader()
+	if isNotFoundAnswer == nil {
 		return 0
 	}
-	protocolMessage := rp.RelayStateMachine.GetProtocolMessage()
-	if protocolMessage == nil || isWrite(protocolMessage) || protocolMessage.IsBatch() {
-		return 0
-	}
-	chainID, _ := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
-	family := common.GetChainFamilyOrDefault(chainID)
 	_, nodeErrors, _ := rp.GetResultsDetail()
 	count := 0
 	for _, nodeError := range nodeErrors {
-		// A null Sui transaction looked up by its digest (MAG-4909 R23) and a JSON-RPC null for a block
-		// named by its number (MAG-5933) are filed as node errors so that another provider is
-		// asked, and their sender marks them not-found answers.
-		flagged := nodeError.Response != nil && nodeError.Response.RelayResult.IsNotFoundAnswer
-		if flagged || common.IsNotFoundAnswer(family, nodeError.JSONRPCErrorCode, nodeError.RouterError) {
+		if isNotFoundAnswer(nodeError) {
 			count++
 		}
 	}
 	return count
+}
+
+// notFoundAnswerReader is how notFoundAnswers reads one of the request's node errors, nil when the
+// request is no single stateless read or batch of reads, none of whose node errors counts.
+func (rp *RelayProcessor) notFoundAnswerReader() func(RelayError) bool {
+	if rp.selection != Stateless || rp.RelayStateMachine == nil {
+		return nil
+	}
+	protocolMessage := rp.RelayStateMachine.GetProtocolMessage()
+	if protocolMessage == nil || isWrite(protocolMessage) {
+		return nil
+	}
+	chainID, _ := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
+	if protocolMessage.IsBatch() {
+		scope, apiInterface := common.ChainScopeOf(chainID), apiInterfaceOf(protocolMessage)
+		return func(nodeError RelayError) bool {
+			// A reply not of the batch's shape is the provider's fault whatever its elements say
+			// (common.RelayResult.UnpairedReply, rulebook R-O; MAG-5248, 956-8): its not-founds answer
+			// nothing, so they neither end the read nor settle a held strike, its own included.
+			return nodeError.Response != nil && nodeError.Response.RelayResult.Reply != nil &&
+				nodeError.Response.RelayResult.UnpairedReply == nil &&
+				common.JSONRPCBatchNotFound(scope, apiInterface, nodeError.Response.RelayResult.StatusCode, nodeError.Response.RelayResult.Reply.Data)
+		}
+	}
+	family := common.GetChainFamilyOrDefault(chainID)
+	return func(nodeError RelayError) bool {
+		// A null Sui transaction looked up by its digest (MAG-4909 R23) and a JSON-RPC null for a block
+		// named by its number (MAG-5933) are filed as node errors so that another provider is
+		// asked, and their sender marks them not-found answers.
+		flagged := nodeError.Response != nil && nodeError.Response.RelayResult.IsNotFoundAnswer
+		return flagged || common.IsNotFoundRow(nodeError.RouterError) || common.IsNotFoundAnswer(family, nodeError.JSONRPCErrorCode, nodeError.RouterError)
+	}
+}
+
+// reportNotFoundAnswer calls the request's not-found answer hook (WithNotFoundAnswerHook) with the
+// provider that gave response when response, whose node error the results manager has just stored,
+// is one notFoundAnswers counts: the hook hears of the not-founds the policy acts on, read by the
+// same verdict. It hears of none once the request is over: rp.ctx is ProcessRelaySend's, cancelled
+// when it returns, and a reply a later NodeResults reads (readExistingResponses) is still stored and
+// counted but settles nothing. Nor of one to a request that itself carries the words of a not-found
+// row (requestCarriesNotFoundWords): it settles no held strike.
+func (rp *RelayProcessor) reportNotFoundAnswer(response *RelayResponse) {
+	hook := notFoundAnswerHookOf(rp.ctx)
+	if hook == nil || rp.ctx.Err() != nil {
+		return
+	}
+	isNotFoundAnswer := rp.notFoundAnswerReader()
+	if isNotFoundAnswer == nil {
+		return
+	}
+	_, nodeErrors, _ := rp.GetResultsDetail()
+	for i := len(nodeErrors) - 1; i >= 0; i-- {
+		if nodeErrors[i].Response == response {
+			if isNotFoundAnswer(nodeErrors[i]) && !rp.requestCarriesNotFoundWords() {
+				hook(response.RelayResult.ProviderInfo.ProviderAddress)
+			}
+			return
+		}
+	}
+}
+
+// requestCarriesNotFoundWords reports whether the request itself carries the words of a row that reads
+// a not-found on its chain (common.RequestCarriesNotFoundWords). A node may quote a request in its own
+// error, so a not-found read from a reply to such a request may be the request's words and not the
+// node's: it settles none of the read's held strikes (MAG-6332).
+func (rp *RelayProcessor) requestCarriesNotFoundWords() bool {
+	protocolMessage := rp.RelayStateMachine.GetProtocolMessage()
+	if protocolMessage == nil {
+		return false
+	}
+	data := protocolMessage.RelayPrivateData()
+	if data == nil {
+		return false
+	}
+	chainID, _ := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
+	return common.RequestCarriesNotFoundWords(chainID, common.RequestWords(data.Data, data.ApiUrl))
 }
 
 func (rp *RelayProcessor) HasRequiredNodeResults(tries int) (bool, int) {
@@ -806,14 +938,9 @@ func (rp *RelayProcessor) HasRequiredNodeResults(tries int) (bool, int) {
 // (e.g. "{...}A" vs "{...}B") would collapse into one bucket — a false agreement
 // that the raw-byte hash would otherwise have caught.
 func canonicalResponseHash(data []byte) [32]byte {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	var v interface{}
-	if err := dec.Decode(&v); err != nil {
-		return sha256.Sum256(data)
-	}
-	// Reject trailing data: a canonical response must be exactly one JSON value.
-	if _, err := dec.Token(); err != io.EOF {
+	// Not exactly one JSON value (invalid, trailing bytes, concatenated documents): hash the raw bytes.
+	v, ok := decodeSingleJSONValue(data)
+	if !ok {
 		return sha256.Sum256(data)
 	}
 	canonical, err := json.Marshal(v)
@@ -835,6 +962,60 @@ func responseContentHash(data []byte) [32]byte {
 	return canonicalResponseHash(data)
 }
 
+// comparedHash is the hash a request's replies are compared by: responseContentHash, or for a request that
+// compares one field (MAG-6645) the canonical hash of that field's value. It is zero for a reply that does
+// not carry the field, or carries null there. With a field named, a zero hash is no vote: every reader
+// leaves such a reply out, so two replies without the field never agree.
+func comparedHash(data []byte, compareField string) [32]byte {
+	if compareField == "" {
+		return responseContentHash(data)
+	}
+	value, ok := decodeSingleJSONValue(data)
+	if !ok {
+		return [32]byte{}
+	}
+	for _, key := range strings.Split(compareField, ".") {
+		object, isObject := value.(map[string]interface{})
+		if !isObject {
+			return [32]byte{}
+		}
+		value = object[key]
+	}
+	if value == nil {
+		return [32]byte{}
+	}
+	canonical, err := json.Marshal(value)
+	if err != nil {
+		return [32]byte{}
+	}
+	return sha256.Sum256(canonical)
+}
+
+// comparedHashOf is the hash a stored result is compared by: the one handleResponse computed, or comparedHash
+// where it computed none. ResponseHashComputed tells a hash that was not computed from one that is zero
+// because the reply does not carry the compared field, so such a reply is decoded once.
+func comparedHashOf(result common.RelayResult, compareField string) [32]byte {
+	if result.ResponseHashComputed || result.ResponseHash != ([32]byte{}) {
+		return result.ResponseHash
+	}
+	return comparedHash(result.GetReply().GetData(), compareField)
+}
+
+// meteredNodeError is the node error handleResponse meters for response, with the verdict and the
+// reply it is metered by: the results manager's node error, or, for an attempt that failed with a
+// JSON-RPC 5xx whose answer its sender counts as the same reply inside a 2xx
+// (RelayResponse.AnswerInsideError), Err with that answer, metered as that reply is. nil
+// for any other response.
+func meteredNodeError(response *RelayResponse, nodeError error) (*common.RouterError, common.RelayResult, error) {
+	if response == nil {
+		return nil, common.RelayResult{}, nil
+	}
+	if nodeError == nil && response.Err != nil && response.AnswerInsideError != nil {
+		return response.AnswerInsideError.Verdict, response.AnswerInsideError.Result, response.Err
+	}
+	return verdictOfNodeError(nodeError), response.RelayResult, nodeError
+}
+
 func (rp *RelayProcessor) handleResponse(response *RelayResponse) {
 	// Cache the SHA256 of the reply data BEFORE storing it. ResultsManager keeps RelayResult BY VALUE, so
 	// if we hashed after SetResponse the stored copy in successResults would keep the zero hash and the
@@ -847,18 +1028,35 @@ func (rp *RelayProcessor) handleResponse(response *RelayResponse) {
 	if rp.selection == CrossValidation && response != nil && response.RelayResult.GetReply() != nil && len(response.RelayResult.GetReply().GetData()) > 0 {
 		// Canonicalize before hashing so semantically-identical responses that
 		// differ only in JSON key order share a quorum bucket (MAG-2062).
-		// responseContentHash is the shared rule with the responsesCrossValidation
+		// comparedHash is the shared rule with the responsesCrossValidation
 		// fallback and the straggler classifier.
-		response.RelayResult.ResponseHash = responseContentHash(response.RelayResult.GetReply().GetData())
+		response.RelayResult.ResponseHash = comparedHash(response.RelayResult.GetReply().GetData(), rp.compareField())
+		response.RelayResult.ResponseHashComputed = true
 	}
 
 	nodeError := rp.ResultsManager.SetResponse(response, rp.RelayStateMachine.GetProtocolMessage())
 	if response != nil {
 		recordAnswerOutcome(response, nodeError)
 	}
+	if nodeError != nil && response != nil {
+		rp.reportNotFoundAnswer(response)
+	}
+
+	// A provider that refused the router itself, its key, plan or address (HTTP 401, 402, 403; rulebook
+	// class C6, MAG-5248 item 1), is counted by provider, on reads and writes alike: the alert that a
+	// key is dead reads it before a customer sees every provider refuse.
+	if nodeError != nil && response != nil && common.RESTStatusRefusesRouter(response.RelayResult.StatusCode) {
+		chainId, apiInterface := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
+		rp.metricsInf.SetProviderRefusalMetric(chainId, apiInterface, response.RelayResult.ProviderInfo.ProviderAddress, response.RelayResult.StatusCode)
+	}
 
 	// send relay error metrics only on non stateful queries, as stateful queries always return X-1/X errors.
-	if nodeError != nil && rp.selection != Stateful {
+	// A caller's mistake (C2) is the same from every provider and no provider's fault: it moves no
+	// provider failure count, the node-error metric and the debug tally included (Part I R-0.3,
+	// MAG-5250). A node's request or data answer inside a JSON-RPC 5xx is metered as the same reply
+	// inside a 2xx (meteredNodeError).
+	if verdict, result, metered := meteredNodeError(response, nodeError); metered != nil && rp.selection != Stateful &&
+		ClassOfAnswer(result.StatusCode, verdict, result) != AnswerClassCallersMistake {
 		chainId, apiInterface := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
 		rp.metricsInf.SetRelayNodeErrorMetric(chainId, apiInterface, response.RelayResult.ProviderInfo.ProviderAddress, rp.RelayStateMachine.GetProtocolMessage().GetApi().Name)
 		// The router's own health check is not a client request, so its attempts stay out of the
@@ -866,7 +1064,7 @@ func (rp *RelayProcessor) handleResponse(response *RelayResponse) {
 		if recorder, ok := rp.chainIdAndApiInterfaceGetter.(NodeErrorRecorder); ok && !rp.GetUsedProviders().IsRouterHealthCheck() {
 			recorder.RecordNodeError(chainId, apiInterface, response.RelayResult.ProviderInfo.ProviderAddress, rp.RelayStateMachine.GetProtocolMessage())
 		}
-		utils.FormatDebug("Relay received a node error", utils.LogAttr("GUID", rp.guid), utils.LogAttr("Error", nodeError), utils.LogAttr("provider", response.RelayResult.ProviderInfo), utils.LogAttr("Request", rp.RelayStateMachine.GetProtocolMessage().GetApi().Name))
+		utils.FormatDebug("Relay received a node error", utils.LogAttr("GUID", rp.guid), utils.LogAttr("Error", metered), utils.LogAttr("provider", response.RelayResult.ProviderInfo), utils.LogAttr("Request", rp.RelayStateMachine.GetProtocolMessage().GetApi().Name))
 	}
 
 	// A client read the provider answered with a result. rpc_endpoint_total_relays_serviced counts
@@ -918,6 +1116,9 @@ func (rp *RelayProcessor) recordCrossValidationResponse(response *RelayResponse,
 		return
 	}
 	hash := response.RelayResult.ResponseHash // already cached in handleResponse (before SetResponse), canonicalized
+	if hash == ([32]byte{}) && rp.compareField() != "" {
+		return // the reply does not carry the compared field: no vote (comparedHash)
+	}
 	stat := rp.quorumMap[hash]
 	if stat == nil {
 		stat = &quorumStat{groupCounts: make(map[string]int)}
@@ -994,7 +1195,15 @@ func (rp *RelayProcessor) WatchCrossValidationStragglers(ctx context.Context, pe
 			return
 		}
 		delete(pending, addr)
-		outcome, responseHash := classifyStragglerResponse(response, consensusHash, protocolMessage)
+		outcome, responseHash := classifyStragglerResponse(response, consensusHash, protocolMessage, rp.compareField())
+		if outcome == common.CrossValidationStragglerOutcomeDisagreed {
+			// A reply read off the channel was not hashed by handleResponse; the classifier just did.
+			late := response.RelayResult
+			late.ResponseHash = responseHash
+			if rp.CrossValidationAgrees(consensusHash, late) {
+				outcome = common.CrossValidationStragglerOutcomeAgreed
+			}
+		}
 		record(CrossValidationStragglerResult{
 			ProviderAddress: addr,
 			ProviderGroup:   response.RelayResult.ProviderInfo.ProviderGroup,
@@ -1032,10 +1241,10 @@ func (rp *RelayProcessor) WatchCrossValidationStragglers(ctx context.Context, pe
 		}
 		successResults, nodeErrorResults, protocolErrorResults := rp.GetResultsData()
 		for _, result := range successResults {
-			// handleResponse cached ResponseHash via responseContentHash (zero for empty replies),
+			// handleResponse cached ResponseHash via comparedHash (zero for empty replies),
 			// so this is the same comparison classifyStragglerResponse would have made.
 			outcome := common.CrossValidationStragglerOutcomeDisagreed
-			if result.ResponseHash == consensusHash {
+			if rp.CrossValidationAgrees(consensusHash, result) {
 				outcome = common.CrossValidationStragglerOutcomeAgreed
 			}
 			resolveOne(result.ProviderInfo.ProviderAddress, result.ProviderInfo.ProviderGroup, outcome, result.ResponseHash)
@@ -1087,14 +1296,14 @@ func (rp *RelayProcessor) WatchCrossValidationStragglers(ctx context.Context, pe
 }
 
 // classifyStragglerResponse maps a late cross-validation response to its straggler outcome, and
-// returns the content hash that decision was made on. Hashing goes through responseContentHash — the
+// returns the content hash that decision was made on. Hashing goes through comparedHash — the
 // same rule as handleResponse — so a late empty reply only "agrees" with a nil-fallback consensus,
 // exactly as it would have at quorum time.
 //
 // The returned hash is zero for the outcomes where no content was hashed (protocol error, node
 // error), so a caller can tell "this provider's answer differed" from "this provider had no answer"
 // rather than reading a zero hash as a differing one.
-func classifyStragglerResponse(response *RelayResponse, consensusHash [32]byte, protocolMessage chainlib.ProtocolMessage) (outcome string, responseHash [32]byte) {
+func classifyStragglerResponse(response *RelayResponse, consensusHash [32]byte, protocolMessage chainlib.ProtocolMessage, compareField string) (outcome string, responseHash [32]byte) {
 	if response.Err != nil {
 		return common.CrossValidationStragglerOutcomeProtocolError, [32]byte{}
 	}
@@ -1102,13 +1311,18 @@ func classifyStragglerResponse(response *RelayResponse, consensusHash [32]byte, 
 	if reply == nil {
 		return common.CrossValidationStragglerOutcomeProtocolError, [32]byte{}
 	}
+	// A read batch reply that is not the batch's shape is the provider's fault (rulebook Part I R-O,
+	// C5), as the sender filed it (common.RelayResult.UnpairedReply): its bytes are not read again.
+	if response.RelayResult.UnpairedReply != nil {
+		return common.CrossValidationStragglerOutcomeNodeError, [32]byte{}
+	}
 	if protocolMessage != nil {
 		// A not-found answer is an answer under cross-validation, as at quorum time (notFoundIsAnswer).
 		if foundError, _ := protocolMessage.CheckResponseError(reply.Data, response.RelayResult.StatusCode); foundError && !response.RelayResult.IsNotFoundAnswer {
 			return common.CrossValidationStragglerOutcomeNodeError, [32]byte{}
 		}
 	}
-	responseHash = responseContentHash(reply.Data)
+	responseHash = comparedHash(reply.Data, compareField)
 	if responseHash == consensusHash {
 		return common.CrossValidationStragglerOutcomeAgreed, responseHash
 	}
@@ -1249,14 +1463,13 @@ func selectQuorumWinner(guid uint64, countMap map[[32]byte]*resultCount, results
 // tie names no plurality. Only real responses count; nil/empty replies are not agreement on a value, which
 // is why this matches quorumWinner.maxRealCount rather than maxCount. It is a pure function of the results
 // so the header path can describe a failed quorum without the relay processor carrying winner state out.
+// It reads the hashes handleResponse computed, so on a request that compares one field a reply without that
+// field is in no set.
 func CrossValidationPlurality(results []common.RelayResult) (size int, providers []string) {
 	members := make(map[[32]byte][]string)
 	counts := make(map[[32]byte]int)
 	for _, result := range results {
-		hash := result.ResponseHash
-		if hash == [32]byte{} && result.Reply != nil {
-			hash = responseContentHash(result.Reply.Data) // same rule as responsesCrossValidation
-		}
+		hash := comparedHashOf(result, "") // no field: a result that went through handleResponse has its hash
 		if hash == [32]byte{} {
 			continue
 		}
@@ -1307,18 +1520,22 @@ func (rp *RelayProcessor) responsesCrossValidation(results []common.RelayResult,
 		return len(data) > 0
 	}
 
+	compareField := rp.compareField()
 	for idx, result := range results {
+		// The hash handleResponse cached, or the same rule applied now, so the cached and recomputed
+		// hashes agree (MAG-2062).
+		hash := comparedHashOf(result, compareField)
+		if compareField != "" && hash == ([32]byte{}) {
+			// No compared field in this reply, an empty one included: it votes for nothing, not
+			// even for the empty-reply fallback below.
+			utils.FormatDebug("🔍 [Quorum] Response does not carry the compared field",
+				utils.LogAttr("GUID", rp.guid),
+				utils.LogAttr("provider", result.ProviderInfo.ProviderAddress),
+				utils.LogAttr("compareField", compareField),
+			)
+			continue
+		}
 		if result.Reply != nil && result.Reply.Data != nil && isValidResponse(result.Reply.Data) {
-			// Use cached hash if available (set in handleResponse), otherwise compute it
-			// This eliminates redundant SHA256 computation for responses already hashed
-			hash := result.ResponseHash
-			if hash == [32]byte{} {
-				// Fallback: hash not cached (e.g., for old code paths or error cases).
-				// responseContentHash is the shared rule with handleResponse, so the
-				// cached and recomputed hashes agree (MAG-2062).
-				hash = responseContentHash(result.Reply.Data)
-			}
-
 			if count, exists := countMap[hash]; exists {
 				count.count++
 				count.groupCounts[quorumGroupOf(result)]++
@@ -1372,7 +1589,43 @@ func (rp *RelayProcessor) responsesCrossValidation(results []common.RelayResult,
 
 	winner := selectQuorumWinner(rp.guid, countMap, results, nilReplies, nilReplyIdx, nilReplyGroups, crossValidationSize, minGroups, perGroup)
 
+	// No response hash reached the quorum (the winner, if any, is the empty-reply fallback): look for
+	// a reply that enough providers contain. It ranks below an exact agreement and above the fallback.
+	// It compares whole replies, so it has no part in a request that compares one field.
+	var contained containedWinner
+	if compareField == "" && (!winner.found || winner.hash == ([32]byte{})) {
+		contained = selectContainedWinner(results, func(count int, groupCounts map[string]int) bool {
+			return rp.hashQuorumReached(count, groupCounts, crossValidationSize, minGroups)
+		})
+		if contained.found {
+			winner.found = true
+			winner.result = contained.result
+			winner.hash = contained.hash
+			winner.count = contained.count
+			winner.distinctGroups = len(contained.groupCounts)
+			winner.qualifyingGroups = 0
+			if perGroup {
+				winner.qualifyingGroups = QualifyingGroupCount(contained.groupCounts, crossValidationSize)
+			}
+		} else if !winner.found && (contained.conflictPath != "" || len(contained.oneSidedPaths) > 0) {
+			utils.FormatInfo("cross-validation replies differ",
+				utils.LogAttr("GUID", rp.guid),
+				utils.LogAttr("conflictPath", contained.conflictPath),
+				utils.LogAttr("oneSidedPaths", formatReplyPaths(contained.oneSidedPaths)))
+		}
+	}
+
 	if !winner.found {
+		if compareField != "" && len(countMap) == 0 && len(results) > 0 {
+			// Nothing was compared: no reply carries the field, so no provider disagreed with another.
+			// Most often the path is mistyped, or the requested object does not exist.
+			return nil, common.CrossValidationReasonCompareFieldMissing, utils.FormatInfo("cross-validation failed: no reply carries the compared field",
+				utils.LogAttr("GUID", rp.guid),
+				utils.LogAttr("compareField", compareField),
+				utils.LogAttr("results", len(results)),
+				utils.LogAttr("agreementThreshold", crossValidationSize),
+				utils.LogAttr("maxParticipants", rp.getMaxParticipants()))
+		}
 		if perGroup {
 			// Per-group mode: either too few groups reached their own internal quorum, or the per-group
 			// winners disagreed across groups (no single hash was corroborated by MinGroups groups). Both
@@ -1389,6 +1642,7 @@ func (rp *RelayProcessor) responsesCrossValidation(results []common.RelayResult,
 			// form a diverse quorum is still "nothing agreed", not a diversity failure).
 			if rp.selection == CrossValidation {
 				return nil, common.CrossValidationReasonNoAgreement, utils.FormatInfo("cross-validation failed: agreement threshold not reached",
+					utils.LogAttr("GUID", rp.guid),
 					utils.LogAttr("nilReplies", nilReplies),
 					utils.LogAttr("results", len(results)),
 					utils.LogAttr("maxMatchingResults", winner.maxCount),
@@ -1416,6 +1670,18 @@ func (rp *RelayProcessor) responsesCrossValidation(results []common.RelayResult,
 	mostCommonResult := winner.result
 	mostCommonResult.CrossValidation = winner.count
 	mostCommonResult.ResponseHash = winner.hash // ensure the returned consensus carries the winning hash
+	mostCommonResult.CrossValidationContained = contained.found
+	if mostCommonResult.Reply != nil {
+		rp.crossValidationConsensus.set(winner.hash, mostCommonResult.Reply.Data)
+	}
+	if contained.found {
+		utils.FormatInfo("cross-validation agreed on a contained reply",
+			utils.LogAttr("GUID", rp.guid),
+			utils.LogAttr("consensusProvider", mostCommonResult.ProviderInfo.ProviderAddress),
+			utils.LogAttr("agreementCount", winner.count),
+			utils.LogAttr("shareOfFullestReply", contained.share),
+			utils.LogAttr("fieldsOnlyInFullerReplies", formatReplyPaths(contained.toleratedPaths)))
+	}
 
 	// Log successful quorum consensus
 	utils.FormatDebug("✅ [Quorum] CONSENSUS REACHED",
@@ -1591,7 +1857,7 @@ func (rp *RelayProcessor) processNonCrossValidationResult(
 
 // onlyRateLimited reports whether at least one attempt failed and every failure was an
 // upstream rate limit — a typed 429 protocol error, or a node error the classifier flagged
-// IsRateLimited.
+// IsRateLimited (a batch reply only when every element is one).
 //
 // Pure over the slices handed to it: it takes no lock of its own, and it does not depend on
 // rp.lock. Callers pass the results they already read via GetResultsData, which snapshots
@@ -1602,7 +1868,10 @@ func onlyRateLimited(nodeErrorResults []common.RelayResult, protocolErrorResults
 		return false
 	}
 	for _, result := range nodeErrorResults {
-		if !result.IsRateLimited {
+		// A batch whose worst element is a rate limit beside answers or other errors was not refused
+		// for rate as a whole: it is not sent again (rulebook Part I R-O, "a read batch whose every
+		// attempt was rate-limited is retried on another provider, as on main"; MAG-5248 item 8).
+		if !result.IsRateLimited || result.BatchReading.Mixed() {
 			return false
 		}
 	}

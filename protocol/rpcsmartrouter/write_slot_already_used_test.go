@@ -73,7 +73,8 @@ func jsonRPCWriteParser(chainID, write string) func(t *testing.T) chainlib.Chain
 // slotWriteCases are the writes of every interface and chain family the signatures read, each with its
 // node's slot-already-used reply: the EVM node's "nonce too low" (the same text row reads it in a
 // GraphQL reply), the Cosmos SDK's sequence mismatch on REST and Tendermint RPC, bitcoind's -26 and -25
-// in its legacy JSON-RPC shape (HTTP 500 for an error), XRP's tefPAST_SEQ and Starknet's 52.
+// in its legacy JSON-RPC shape (HTTP 500 for an error), XRP's tefPAST_SEQ and Starknet's 52. Beside
+// them, an EVM blob send's "insufficient funds", which reads the transaction's type too (MAG-5268).
 //
 // The GraphQL write is on Fuel's index, a chain with no GraphQL write rows. On Sui, the chain's write
 // rows (MAG-4909) read a codeless error on a mutation as "may have run" and answer with the router's
@@ -86,6 +87,14 @@ func slotWriteCases() []slotWriteCase {
 	fuelGraphQL.chainID, fuelGraphQL.parser = "FUELNETWORK", graphQLWriteParser("FUELNETWORK")
 	xrpPastSeq := `{"result":{"engine_result":"tefPAST_SEQ","engine_result_code":-190,"engine_result_message":"This sequence number has already passed.","status":"success","tx_blob":"1200"}}`
 	starknetNonce := `{"jsonrpc":"2.0","id":1,"error":{"code":52,"message":"Invalid transaction nonce"}}`
+	// geth's blob pool reads the sender's funds (core/txpool/blobpool/blobpool.go L1728, v1.17.11)
+	// before it asks whether it already holds this very transaction (L1744). A copy it already holds
+	// gets core/txpool/validation.go L286's sentence with a bump of 0.
+	blobFunds := `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"insufficient funds for gas * price + value: balance 1000, queued cost 1200, tx bumped 0, overshot 200"}}`
+	blobSend := writeInterfaceCases[0]
+	blobSend.name = "evm blob send"
+	blobSend.body = rywSendRawTx(rywGethVectors[5].raw)
+	blobSend.success = `{"jsonrpc":"2.0","id":1,"result":"` + rywGethVectors[5].hash + `"}`
 	bitcoin := func(name string, code int, message string) slotWriteCase {
 		return slotWriteCase{
 			writeInterfaceCase: writeInterfaceCase{
@@ -101,6 +110,7 @@ func slotWriteCases() []slotWriteCase {
 	}
 	return []slotWriteCase{
 		{writeInterfaceCase: writeInterfaceCases[0], slot2xx: ethNonce, status5xx: http.StatusServiceUnavailable, slot5xx: ethNonce},
+		{writeInterfaceCase: blobSend, slot2xx: blobFunds, status5xx: http.StatusServiceUnavailable, slot5xx: blobFunds},
 		{
 			writeInterfaceCase: writeInterfaceCases[1],
 			slot2xx:            `{"tx_response":{"code":32,"raw_log":"account sequence mismatch, expected 5, got 3: incorrect account sequence","txhash":"ABC"}}`,
@@ -151,21 +161,38 @@ func hasWriteOutcomeHeader(result *common.RelayResult) bool {
 }
 
 // writeOutcomeStatedOn reports whether a write on apiInterface gets the router's write-outcome replies
-// (statesWriteOutcome): JSON-RPC and Tendermint RPC.
+// (statesWriteOutcome): JSON-RPC, Tendermint RPC and REST.
 func writeOutcomeStatedOn(apiInterface string) bool {
-	return apiInterface == spectypes.APIInterfaceJsonRPC || apiInterface == spectypes.APIInterfaceTendermintRPC
+	return apiInterface == spectypes.APIInterfaceJsonRPC || apiInterface == spectypes.APIInterfaceTendermintRPC ||
+		apiInterface == spectypes.APIInterfaceRest
 }
 
 // requireUnknownWriteResult asserts the router's OUTCOME_UNKNOWN reply on a write's result, as the
-// listener sends it: HTTP 200, the router's code, write_outcome unknown, and Router-Write-Outcome.
+// listener sends it, and Router-Write-Outcome: on JSON-RPC and Tendermint RPC HTTP 200 with the
+// router's JSON-RPC code, on REST HTTP 500 with Part I's envelope (MAG-5256), and write_outcome unknown
+// in either.
 func requireUnknownWriteResult(t *testing.T, result *common.RelayResult) {
 	t.Helper()
 	status, body := clientReply(result)
-	require.Equal(t, http.StatusOK, status, body)
-	var reply routerWriteReply
-	require.NoError(t, json.Unmarshal([]byte(body), &reply), body)
-	require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, reply.Error.Code, body)
-	require.Equal(t, writeOutcomeUnknown, reply.Error.Data["write_outcome"], body)
+	var shape struct {
+		Error struct {
+			Code json.RawMessage `json:"code"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(body), &shape), body)
+	if len(shape.Error.Code) > 0 && shape.Error.Code[0] == '"' {
+		require.Equal(t, http.StatusInternalServerError, status, body)
+		var reply restRouterWriteReply
+		require.NoError(t, json.Unmarshal([]byte(body), &reply), body)
+		require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Name, reply.Error.Code, body)
+		require.Equal(t, writeOutcomeUnknown, reply.Error.Data["write_outcome"], body)
+	} else {
+		require.Equal(t, http.StatusOK, status, body)
+		var reply routerWriteReply
+		require.NoError(t, json.Unmarshal([]byte(body), &reply), body)
+		require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, reply.Error.Code, body)
+		require.Equal(t, writeOutcomeUnknown, reply.Error.Data["write_outcome"], body)
+	}
 	outcome := ""
 	for _, md := range result.Reply.GetMetadata() {
 		if md.Name == common.WRITE_OUTCOME_HEADER_NAME {
@@ -198,8 +225,8 @@ func clientReply(result *common.RelayResult) (int, string) {
 // yet used (a backup). When one of those refusals carries a slot-already-used reply, this very
 // transaction may be what used the slot, and the write is not sent again: the second send is the
 // double-spend the rule exists to prevent. No write is sent again now (MAG-5232). A JSON-RPC or
-// Tendermint RPC write every copy answered with 429 is unknown, as a 429 does not prove the node did
-// not run it, and so is a GraphQL write (MAG-5122); a REST write gets the node's own 429, as before.
+// Tendermint RPC or REST write every copy answered with 429 is unknown, as a 429 does not prove the
+// node did not run it (MAG-5232, MAG-5256), and so is a GraphQL write (MAG-5122).
 func TestStatefulBroadcastIsNotSentAgainAfterASlotAlreadyUsedReply(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range slotWriteCases() {
@@ -237,8 +264,8 @@ func TestStatefulBroadcastIsNotSentAgainAfterASlotAlreadyUsedReply(t *testing.T)
 // under a 5xx, the reply goes back to the client as the node sent it, its status and its body, with no
 // Router-Write-Outcome, on every interface and family. bitcoind answers sendrawtransaction's errors to
 // a legacy JSON-RPC request so, with HTTP 500. Beside a copy that may have run (a 503 page), the
-// outcome on JSON-RPC and Tendermint RPC is unknown: that copy makes the router speak, not the match
-// (MAG-5232). The write is still not sent again, to the backup or anywhere else.
+// outcome on JSON-RPC, Tendermint RPC and REST is unknown: that copy makes the router speak, not the
+// match (MAG-5232, MAG-5256). The write is still not sent again, to the backup or anywhere else.
 func TestStatefulWrite5xxSlotAlreadyUsedReplyGoesBackOnlyWhenNoCopyMayHaveRun(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range slotWriteCases() {

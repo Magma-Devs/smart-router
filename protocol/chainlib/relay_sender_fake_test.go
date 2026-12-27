@@ -26,7 +26,7 @@ type relayCall struct {
 	req            string
 	connectionType string
 	dappID         string
-	consumerIp     string
+	clientIp       string
 	metadata       []pairingtypes.Metadata
 	parsed         ProtocolMessage // what SendParsedRelay was handed
 	err            error
@@ -39,6 +39,11 @@ type relayCall struct {
 //   - SendParsedRelay with sendParsed.
 //
 // A path with no hook answers errRelayPathNotUsed.
+//
+// rpcsmartrouter's routerRelaySender is the other RelaySender fake, kept on purpose: a _test.go
+// type is visible only in its own package, and a shared package would import chainlib, which
+// chainlib's own tests cannot import. The two also do different jobs: this one records calls and
+// answers from hooks, and that one parses with the real router.
 type recordingRelaySender struct {
 	send       func(call relayCall) (*common.RelayResult, error)
 	parse      func(call relayCall) (ProtocolMessage, error)
@@ -61,6 +66,9 @@ func answeringWith(result *common.RelayResult, err error) func(relayCall) (*comm
 	return func(relayCall) (*common.RelayResult, error) { return result, err }
 }
 
+// The fake fails to build here, not at some listener test, when RelaySender changes.
+var _ RelaySender = (*recordingRelaySender)(nil)
+
 // jsonRPCResultReply is a JSON-RPC answer a send hook can hand a listener.
 const jsonRPCResultReply = `{"jsonrpc":"2.0","id":1,"result":"0x1"}`
 
@@ -77,8 +85,8 @@ func (r *recordingRelaySender) answered(i int, err error) {
 	r.calls[i].err = err
 }
 
-func (r *recordingRelaySender) SendRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, analytics *metrics.RelayMetrics, metadataValues []pairingtypes.Metadata) (*common.RelayResult, error) {
-	call := relayCall{method: "SendRelay", ctx: ctx, tracing: tracingIdsFromContext(ctx), url: url, req: req, connectionType: connectionType, dappID: dappID, consumerIp: consumerIp, metadata: metadataValues}
+func (r *recordingRelaySender) SendRelay(ctx context.Context, url, req, connectionType, dappID, clientIp string, analytics *metrics.RelayMetrics, metadataValues []pairingtypes.Metadata) (*common.RelayResult, error) {
+	call := relayCall{method: "SendRelay", ctx: ctx, tracing: tracingIdsFromContext(ctx), url: url, req: req, connectionType: connectionType, dappID: dappID, clientIp: clientIp, metadata: metadataValues}
 	i := r.record(call)
 	if r.send == nil {
 		r.answered(i, errRelayPathNotUsed)
@@ -89,8 +97,8 @@ func (r *recordingRelaySender) SendRelay(ctx context.Context, url, req, connecti
 	return result, err
 }
 
-func (r *recordingRelaySender) ParseRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, metadata []pairingtypes.Metadata) (ProtocolMessage, error) {
-	call := relayCall{method: "ParseRelay", ctx: ctx, tracing: tracingIdsFromContext(ctx), url: url, req: req, connectionType: connectionType, dappID: dappID, consumerIp: consumerIp, metadata: metadata}
+func (r *recordingRelaySender) ParseRelay(ctx context.Context, url, req, connectionType, dappID, clientIp string, metadata []pairingtypes.Metadata) (ProtocolMessage, error) {
+	call := relayCall{method: "ParseRelay", ctx: ctx, tracing: tracingIdsFromContext(ctx), url: url, req: req, connectionType: connectionType, dappID: dappID, clientIp: clientIp, metadata: metadata}
 	i := r.record(call)
 	var (
 		protocolMessage ProtocolMessage
@@ -103,7 +111,7 @@ func (r *recordingRelaySender) ParseRelay(ctx context.Context, url, req, connect
 		var chainMessage ChainMessage
 		chainMessage, err = r.parser.ParseMsg(url, []byte(req), connectionType, metadata, extensionslib.ExtensionInfo{})
 		if err == nil {
-			protocolMessage = NewProtocolMessage(chainMessage, nil, nil, dappID, consumerIp)
+			protocolMessage = NewProtocolMessage(chainMessage, nil, nil, dappID, clientIp)
 		}
 	default:
 		err = errRelayPathNotUsed

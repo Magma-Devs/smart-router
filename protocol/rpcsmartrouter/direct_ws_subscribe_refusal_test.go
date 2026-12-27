@@ -44,7 +44,10 @@ func TestWSNoteSubscribeFailure_ANodesRefusalIsReadByTheRegistry(t *testing.T) {
 		{name: "method not found", err: refusedSubscribe(-32601, "the method eth_subscribe does not exist/is not available")},
 		{name: "invalid params", err: refusedSubscribe(-32602, "invalid params")},
 		{name: "a node without subscriptions", err: refusedSubscribe(-32601, "notifications not supported")},
-		{name: "a rate limit", err: refusedSubscribe(-32000, "rate limit exceeded"), heldOff: true},
+		// A rate limit is read by a provider's own code and sentence (MAG-5487); a vendor's wording alone
+		// decides nothing (MAG-5248).
+		{name: "a rate limit", err: refusedSubscribe(-32090, "Too many requests"), heldOff: true},
+		{name: "a vendor's rate-limit wording alone", err: refusedSubscribe(-32000, "rate limit exceeded")},
 		{name: "the node's own internal error", err: refusedSubscribe(-32603, "Internal error"), scored: true},
 		// The data of a CometBFT -32603 names the cause, and decides the verdict: read alone, the
 		// message is the node's internal error.
@@ -65,6 +68,9 @@ func TestWSNoteSubscribeFailure_ANodesRefusalIsReadByTheRegistry(t *testing.T) {
 		// The router refused the slot itself, so the node is not scored, and nothing is held off:
 		// selection leaves the url out while its pool stays full (refusesSubscription).
 		{name: "every connection of the url taken", chainID: "XRP", err: fmt.Errorf("failed to get WebSocket connection: %w", ErrNoFreeUpstreamConnection)},
+		// The same for an account subscription refused the url's last free connection, which is
+		// left to subscriptions to streams (connectionsLeftFree): the url is not at fault.
+		{name: "the url's last connection kept for streams", chainID: "XRP", err: fmt.Errorf("failed to get WebSocket connection: %w", ErrUpstreamConnectionsKeptFree)},
 		{name: "no answer: the connection failed", err: errors.New("connection refused"), scored: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -80,7 +86,7 @@ func TestWSNoteSubscribeFailure_ANodesRefusalIsReadByTheRegistry(t *testing.T) {
 			}
 			dwsm := &DirectWSSubscriptionManager{chainID: chainID, apiInterface: apiInterface, subscriptionEndpoints: subscriptionEndpoints{optimizer: opt}}
 
-			dwsm.noteSubscribeFailure(url, tc.err)
+			dwsm.noteSubscribeFailure(url, tc.err, sentForClient)
 
 			if tc.scored {
 				require.Equal(t, []string{url}, opt.failures)

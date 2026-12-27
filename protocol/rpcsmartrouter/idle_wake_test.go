@@ -105,12 +105,26 @@ func TestAwaitWakeIfIdle_CapBoundsTheWait(t *testing.T) {
 	require.NoError(t, err)
 
 	wakeAt := time.Now().Add(2 * endpointstate.MinIdleAfter)
+	reqCtx, providers := withProviderWait(ctx)
 	started := time.Now()
-	rpcss.awaitWakeIfIdle(ctx, wakeAt)
+	rpcss.awaitWakeIfIdle(reqCtx, wakeAt)
 	elapsed := time.Since(started)
 	require.GreaterOrEqual(t, elapsed, wakeWaitCap, "the request waited for the burst")
 	require.Less(t, elapsed, wakeWaitCap+500*time.Millisecond, "...but no longer than the cap")
 	require.True(t, m.IdleSnapshot(time.Now()).WakeInProgress, "the burst outlives the request's wait")
+	require.GreaterOrEqual(t, providers.stop(time.Now()), wakeWaitCap,
+		"the hold waited on the burst's first poll: provider wait, not the router's own latency")
+}
+
+// TestAwaitWakeIfIdle_NoHoldIsNoProviderWait: a relay that is not held adds nothing to its
+// provider wait, so its whole time stays the router's own.
+func TestAwaitWakeIfIdle_NoHoldIsNoProviderWait(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rpcss := &RPCSmartRouterServer{endpointChainTrackerManager: idleWakeMonitor(t, ctx, false)}
+	reqCtx, providers := withProviderWait(ctx)
+	rpcss.awaitWakeIfIdle(reqCtx, time.Now()) // an active chain: no wake
+	require.Zero(t, providers.stop(time.Now()))
 }
 
 // TestAwaitWakeIfIdle_RespectsRequestContext: a client that is gone releases the wait at once.
@@ -332,6 +346,9 @@ func TestProbeCycle_HeadStallWaitsForTheWakeBurst(t *testing.T) {
 	obsB, _ := f.monitor.GetObservation(nodeB.URL)
 	require.Equal(t, int64(1000), obsB.HighestBlockSeen, "B's wake poll is still in flight")
 	require.GreaterOrEqual(t, obsB.SameBlockCycles, n)
+	// The step marks a url only below the chain tip (MAG-4632): the tip took A's block, and is checked.
+	// Without a tip nothing could be marked here, pause or no pause.
+	f.server.chainState = checkedChainTip(t, 30*time.Second, headA.Load())
 
 	f.server.runProbeCycle(nil, cfg)
 	require.False(t, stalledURL(nodeB.URL), "a url still being re-polled by the wake is not head-stalled")
@@ -476,6 +493,8 @@ func TestRunHeadStall_IdlePausesAddAndTheWakeResumesIt(t *testing.T) {
 		obs, _ := f.monitor.GetObservation(nodeC.URL)
 		return obs.SameBlockCycles >= n
 	}, 10*time.Second, 20*time.Millisecond)
+	// The step marks a url only below the chain tip (MAG-4632): the tip is at A's block, and checked.
+	f.server.chainState = checkedChainTip(t, 30*time.Second, headA.Load())
 	stalledURL := func(url string) bool {
 		for _, e := range f.csm.GetAllDirectRPCEndpoints() {
 			if e.Endpoint.NetworkAddress == url {

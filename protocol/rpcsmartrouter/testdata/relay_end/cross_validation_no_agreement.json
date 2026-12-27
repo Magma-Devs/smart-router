@@ -8,6 +8,7 @@
       "latency_ms": "<ms>",
       "message": "",
       "outcome": "ok",
+      "response_hash": "f1cb61eb1f74e73f3e854b8e9108377f1b2ee13c2ee2fcf59e1562f252c2b9ad",
       "returned_to_client": false,
       "sent_ms": "<ms>",
       "upstream": "node-a"
@@ -18,6 +19,7 @@
       "latency_ms": "<ms>",
       "message": "",
       "outcome": "ok",
+      "response_hash": "b606e20993aa6018057ed7ac3089cbd306441848242928bd4bcbc1d5467d814a",
       "returned_to_client": false,
       "sent_ms": "<ms>",
       "upstream": "node-b"
@@ -28,6 +30,7 @@
       "latency_ms": "<ms>",
       "message": "",
       "outcome": "ok",
+      "response_hash": "d82f1a5b25f60b854ae954c8f32e49117431b13c8cf96ae43646ecf4e57899f3",
       "returned_to_client": false,
       "sent_ms": "<ms>",
       "upstream": "node-c"
@@ -45,7 +48,7 @@
     "per_group_quorum": false,
     "reason": "no-agreement"
   },
-  "error": "cross-validation failed: successful responses did not reach a diverse quorum ErrMsg: cross-validation failed: agreement threshold not reached {nilReplies:0,results:3,maxMatchingResults:1,agreementThreshold:2,maxParticipants:3} {GUID:<GUID>,failureReason:no-agreement,successCount:3,agreementThreshold:2,nodeErrorCount:0}",
+  "error": "cross-validation failed: successful responses did not reach a diverse quorum ErrMsg: cross-validation failed: agreement threshold not reached {GUID:<GUID>,nilReplies:0,results:3,maxMatchingResults:1,agreementThreshold:2,maxParticipants:3} {GUID:<GUID>,failureReason:no-agreement,successCount:3,agreementThreshold:2,nodeErrorCount:0}",
   "error_code": "PROTOCOL_HASH_CONSENSUS_ERROR",
   "event": "relay_end",
   "has_reply": false,

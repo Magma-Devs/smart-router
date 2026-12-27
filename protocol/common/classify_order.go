@@ -18,12 +18,12 @@ import (
 // HTTPStatusContains text rows (httpStatusMessageMappings) are transport rows at the last stage,
 // where evm_http_429 and evm_http_503 keep their verdicts.
 //
-// What the prefix decides today is main's verdict on every interface: a 429 is a rate limit (the
-// senders fail the attempt on that status alone before the body is read; MAG-3030), and a
-// connection-level fault in the reply's text is no reply. The rulebook's other status rules (401,
-// 402 and 403 and gRPC PERMISSION_DENIED and UNAUTHENTICATED as C6, whatever the body) are MAG-5248
-// item 1's, MAG-5254 item 3's and MAG-5132's to add here; until they land those replies reach the
-// rows, as on main.
+// What the prefix decides on every interface: a 429 is a rate limit (the senders fail the attempt on
+// that status alone before the body is read; MAG-3030), and a connection-level fault in the reply's
+// text is no reply. On a REST read, a 401, 402 or 403 is the provider refusing the router (C6),
+// whatever the body (MAG-5254 item 3). The rulebook's other status rules (401, 402 and 403 on
+// JSON-RPC, gRPC PERMISSION_DENIED and UNAUTHENTICATED, as C6) are MAG-5248 item 1's and MAG-5132's
+// to add here; until they land those replies reach the rows, as on main.
 
 // Stage is the stage of the order that decided a reply.
 type Stage int
@@ -81,6 +81,11 @@ type ReplyContext struct {
 	Method string
 	// IsWrite says the api is stateful: a write copy, which step 2 and a row's scope read.
 	IsWrite bool
+	// RESTRead says the reply answers a REST read: neither a write nor a broadcast, the one notion
+	// the REST sender and the results manager share (rpcInterfaceMessages.RestMessage.IsRead). A
+	// broadcast the spec does not mark stateful is no write (IsWrite false) and no read either. Step 3
+	// reads a REST read's 401, 402 and 403 by their status (MAG-5254).
+	RESTRead bool
 	// Body is the reply body, for a success row's `at` on a write copy (step 2). Decoded only then.
 	Body []byte
 	// ConnectionError is a connection-level fault the caller found in the reply's text
@@ -131,11 +136,41 @@ func ClassifyInOrderIn(policy *spectypes.ErrorsSection, scope ChainScope, record
 		return Verdict{Stage: StageCosmosRefusal, RouterError: routerError}
 	}
 	if policy != nil {
-		if row, ok := MatchErrorRow(policy.Rows, record, ctx.Method, ctx.IsWrite); ok {
+		if row, ok := matchSpecRow(policy, nil, record, ctx); ok {
 			return specRowVerdict(StageSpecRow, row)
 		}
 	}
 	return Verdict{Stage: StageRouterRows, RouterError: ClassifyRecordIn(scope, record)}
+}
+
+// matchSpecRow is step 4.2: the first of the section's spec rows that reads record, a reply to the
+// request ctx describes. An application's own text (applicationText: a failed abci_query's log, a
+// failed contract query's text) can say anything, the node's words included, so a row whose verdict
+// says something about the node (speaksForTheNode: a strike or a hold-off) is not applied to it, as
+// the router's own rows are not (ClassifyError, familyStageVerdict). A row about the request or the
+// chain still is. A row's verdict is the one the chain's policy gives it (ChainErrorPolicy.VerdictOf):
+// verdictOf is the caller's policy's, and nil asks the policy the section makes.
+func matchSpecRow(section *spectypes.ErrorsSection, verdictOf func(*spectypes.ErrorRow) *RouterError, record ErrorRecord, ctx ReplyContext) (*spectypes.ErrorRow, bool) {
+	rows := section.Rows
+	if _, _, message := routerRowInputs(record); applicationText(message) {
+		if verdictOf == nil {
+			verdictOf = NewChainErrorPolicy("", section, false).VerdictOf
+		}
+		rows = rowsNotSpeakingForTheNode(rows, verdictOf)
+	}
+	return MatchErrorRow(rows, record, ctx.Method, ctx.IsWrite)
+}
+
+// rowsNotSpeakingForTheNode are the rows whose verdict (verdictOf) says nothing about the node
+// (speaksForTheNode).
+func rowsNotSpeakingForTheNode(rows []*spectypes.ErrorRow, verdictOf func(*spectypes.ErrorRow) *RouterError) []*spectypes.ErrorRow {
+	kept := make([]*spectypes.ErrorRow, 0, len(rows))
+	for _, row := range rows {
+		if row != nil && !speaksForTheNode(verdictOf(row)) {
+			kept = append(kept, row)
+		}
+	}
+	return kept
 }
 
 // ClassifyPrefix is §3.2 steps 1 to 3 alone: ok is false when the prefix leaves the reply to the
@@ -166,6 +201,17 @@ func ClassifyPrefix(policy *spectypes.ErrorsSection, family ChainFamily, record 
 	}
 	if record.Status == httpTooManyRequests {
 		return Verdict{Stage: StageStatus, RouterError: RouterErrorNodeRateLimited}, true
+	}
+	// A REST read's 401, 402 or 403 is the provider refusing the router, whatever the body says
+	// (MAG-5254 item 3; RESTReadVerdict): ahead of the chain's spec rows too.
+	if record.Interface == spectypes.APIInterfaceRest && ctx.RESTRead && RESTStatusRefusesRouter(record.Status) {
+		return Verdict{Stage: StageStatus, RouterError: RouterErrorNodeAccessDenied}, true
+	}
+	// A JSON-RPC or Tendermint RPC reply's 401, 402 or 403 is the provider refusing the router, whatever
+	// the body (rulebook Part IV, 3.1; MAG-5248 item 1), ahead of the chain's spec rows too. A write's
+	// copy refused so is refused by its status in the write's outcome as well.
+	if (record.Interface == spectypes.APIInterfaceJsonRPC || record.Interface == spectypes.APIInterfaceTendermintRPC) && RESTStatusRefusesRouter(record.Status) {
+		return Verdict{Stage: StageStatus, RouterError: JSONRPCRefusalVerdict(record.Status)}, true
 	}
 	return Verdict{}, false
 }

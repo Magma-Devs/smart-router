@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,30 +20,30 @@ import (
 func createTestRPCSmartRouter() *RPCSmartRouter {
 	return &RPCSmartRouter{
 		epochTimer:             common.NewEpochTimer(15 * time.Minute),
-		sessionManagers:        make(map[string]*routersession.ConsumerSessionManager),
-		providerSessions:       make(map[string]map[uint64]*routersession.ConsumerSessionsWithProvider),
-		backupProviderSessions: make(map[string]map[uint64]*routersession.ConsumerSessionsWithProvider),
+		sessionManagers:        make(map[string]*routersession.SessionManager),
+		providerSessions:       make(map[string]map[uint64]*routersession.ProviderSessions),
+		backupProviderSessions: make(map[string]map[uint64]*routersession.ProviderSessions),
 		failedStaticProviders:  make(map[string][]*routersession.RPCStaticProviderEndpoint),
 		failedBackupProviders:  make(map[string][]*routersession.RPCStaticProviderEndpoint),
 		rpcServers:             make(map[string]*RPCSmartRouterServer),
 	}
 }
 
-// createTestSessionManager creates a ConsumerSessionManager for a given chain key.
-func createTestSessionManager(chainID, apiInterface string) (*routersession.ConsumerSessionManager, *routersession.RPCEndpoint) {
+// createTestSessionManager creates a SessionManager for a given chain key.
+func createTestSessionManager(chainID, apiInterface string) (*routersession.SessionManager, *routersession.RPCEndpoint) {
 	rpcEndpoint := &routersession.RPCEndpoint{
 		ChainID:        chainID,
 		ApiInterface:   apiInterface,
 		NetworkAddress: "127.0.0.1:3333",
 	}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, chainID)
-	sm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	sm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	return sm, rpcEndpoint
 }
 
-// createTestProviderSession creates a ConsumerSessionsWithProvider for testing.
-func createTestProviderSession(name string, epoch uint64) *routersession.ConsumerSessionsWithProvider {
-	session := routersession.NewConsumerSessionWithProvider(
+// createTestProviderSession creates a ProviderSessions for testing.
+func createTestProviderSession(name string, epoch uint64) *routersession.ProviderSessions {
+	session := routersession.NewProviderSessions(
 		name,
 		[]*routersession.Endpoint{{NetworkAddress: "http://" + name + ":8080", Enabled: true}},
 		100,
@@ -71,9 +70,9 @@ func TestUpdateEpoch_FreshSessions(t *testing.T) {
 
 	// 1. Setup RPCSmartRouter
 	rpsr := &RPCSmartRouter{
-		sessionManagers:        make(map[string]*routersession.ConsumerSessionManager),
-		providerSessions:       make(map[string]map[uint64]*routersession.ConsumerSessionsWithProvider),
-		backupProviderSessions: make(map[string]map[uint64]*routersession.ConsumerSessionsWithProvider),
+		sessionManagers:        make(map[string]*routersession.SessionManager),
+		providerSessions:       make(map[string]map[uint64]*routersession.ProviderSessions),
+		backupProviderSessions: make(map[string]map[uint64]*routersession.ProviderSessions),
 	}
 
 	// 2. Setup dependencies for SessionManager
@@ -85,14 +84,14 @@ func TestUpdateEpoch_FreshSessions(t *testing.T) {
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "COSMOSHUB")
 
 	chainKey := rpcEndpoint.Key()
-	sessionManager := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	sessionManager := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	rpsr.sessionManagers[chainKey] = sessionManager
 
 	// 3. Create initial provider session
 	providerAddr := "provider@provider1"
 	initialEpoch := uint64(1)
 
-	initialSession := routersession.NewConsumerSessionWithProvider(
+	initialSession := routersession.NewProviderSessions(
 		providerAddr,
 		[]*routersession.Endpoint{{NetworkAddress: "http://provider:8080", Enabled: true}},
 		100,
@@ -101,7 +100,7 @@ func TestUpdateEpoch_FreshSessions(t *testing.T) {
 	)
 	initialSession.StaticProvider = true
 
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: initialSession,
 	}
 
@@ -132,32 +131,32 @@ func TestUpdateEpoch_FreshSessions(t *testing.T) {
 }
 
 // TestUpdateEpoch_PreservesGroupLabel is the Fix 1 regression test: updateEpoch rebuilds fresh
-// ConsumerSessionsWithProvider objects, and the cross-validation GroupLabel must survive that rebuild for
+// ProviderSessions objects, and the cross-validation GroupLabel must survive that rebuild for
 // both primary and backup providers (not just StaticProvider).
 func TestUpdateEpoch_PreservesGroupLabel(t *testing.T) {
 	rand.InitRandomSeed()
 	rpsr := &RPCSmartRouter{
-		sessionManagers:        make(map[string]*routersession.ConsumerSessionManager),
-		providerSessions:       make(map[string]map[uint64]*routersession.ConsumerSessionsWithProvider),
-		backupProviderSessions: make(map[string]map[uint64]*routersession.ConsumerSessionsWithProvider),
+		sessionManagers:        make(map[string]*routersession.SessionManager),
+		providerSessions:       make(map[string]map[uint64]*routersession.ProviderSessions),
+		backupProviderSessions: make(map[string]map[uint64]*routersession.ProviderSessions),
 	}
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "COSMOSHUB", ApiInterface: "tendermintrpc", NetworkAddress: "127.0.0.1:3333"}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "COSMOSHUB")
 	chainKey := rpcEndpoint.Key()
-	rpsr.sessionManagers[chainKey] = routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	rpsr.sessionManagers[chainKey] = routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 
-	primary := routersession.NewConsumerSessionWithProvider("provider@primary",
+	primary := routersession.NewProviderSessions("provider@primary",
 		[]*routersession.Endpoint{{NetworkAddress: "http://primary:8080", Enabled: true}}, 100, 1, int64(1))
 	primary.StaticProvider = true
 	primary.GroupLabel = "tier-1"
 	primary.UnservedInternalPaths = map[string]struct{}{"/v2": {}}
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: primary}
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{0: primary}
 
-	backup := routersession.NewConsumerSessionWithProvider("provider@backup",
+	backup := routersession.NewProviderSessions("provider@backup",
 		[]*routersession.Endpoint{{NetworkAddress: "http://backup:8080", Enabled: true}}, 100, 1, int64(1))
 	backup.StaticProvider = true
 	backup.GroupLabel = "external"
-	rpsr.backupProviderSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: backup}
+	rpsr.backupProviderSessions[chainKey] = map[uint64]*routersession.ProviderSessions{0: backup}
 
 	rpsr.updateEpoch(context.Background(), uint64(2))
 
@@ -174,13 +173,13 @@ func TestUpdateEpoch_PreservesGroupLabel(t *testing.T) {
 	require.Equal(t, "external", freshBackup.GroupLabel, "backup GroupLabel must survive epoch refresh")
 }
 
-func TestUpdateEpoch_ResetsDisabledEndpoints(t *testing.T) {
+func TestUpdateEpoch_PreservesDisabledEndpoints(t *testing.T) {
 	rand.InitRandomSeed()
 
 	rpsr := &RPCSmartRouter{
-		sessionManagers:        make(map[string]*routersession.ConsumerSessionManager),
-		providerSessions:       make(map[string]map[uint64]*routersession.ConsumerSessionsWithProvider),
-		backupProviderSessions: make(map[string]map[uint64]*routersession.ConsumerSessionsWithProvider),
+		sessionManagers:        make(map[string]*routersession.SessionManager),
+		providerSessions:       make(map[string]map[uint64]*routersession.ProviderSessions),
+		backupProviderSessions: make(map[string]map[uint64]*routersession.ProviderSessions),
 	}
 
 	rpcEndpoint := &routersession.RPCEndpoint{
@@ -190,7 +189,7 @@ func TestUpdateEpoch_ResetsDisabledEndpoints(t *testing.T) {
 	}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "COSMOSHUB")
 	chainKey := rpcEndpoint.Key()
-	sessionManager := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	sessionManager := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	rpsr.sessionManagers[chainKey] = sessionManager
 
 	// Create endpoints that are disabled — simulating MaxConsecutiveConnectionAttempts consecutive failures.
@@ -207,7 +206,7 @@ func TestUpdateEpoch_ResetsDisabledEndpoints(t *testing.T) {
 
 	initialEpoch := uint64(1)
 
-	providerSession := routersession.NewConsumerSessionWithProvider(
+	providerSession := routersession.NewProviderSessions(
 		"provider@provider1",
 		[]*routersession.Endpoint{disabledEndpoint},
 		100,
@@ -216,7 +215,7 @@ func TestUpdateEpoch_ResetsDisabledEndpoints(t *testing.T) {
 	)
 	providerSession.StaticProvider = true
 
-	backupSession := routersession.NewConsumerSessionWithProvider(
+	backupSession := routersession.NewProviderSessions(
 		"provider@backup1",
 		[]*routersession.Endpoint{disabledBackupEndpoint},
 		100,
@@ -225,23 +224,22 @@ func TestUpdateEpoch_ResetsDisabledEndpoints(t *testing.T) {
 	)
 	backupSession.StaticProvider = true
 
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: providerSession}
-	rpsr.backupProviderSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: backupSession}
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{0: providerSession}
+	rpsr.backupProviderSessions[chainKey] = map[uint64]*routersession.ProviderSessions{0: backupSession}
 
 	rpsr.updateEpoch(context.Background(), uint64(2))
 
 	// Direct field reads below are safe without mu: updateEpoch is synchronous and
 	// has fully returned, so no other goroutine holds or can acquire the endpoint lock.
-	require.True(t, disabledEndpoint.Enabled, "provider endpoint should be re-enabled after epoch transition")
-	require.Equal(t, uint64(0), disabledEndpoint.ConnectionRefusals, "provider endpoint refusals should be reset")
+	require.False(t, disabledEndpoint.Enabled, "epoch rotation alone cannot prove provider recovery")
+	require.Equal(t, uint64(routersession.MaxConsecutiveConnectionAttempts), disabledEndpoint.ConnectionRefusals)
 
-	require.True(t, disabledBackupEndpoint.Enabled, "backup endpoint should be re-enabled after epoch transition")
-	require.Equal(t, uint64(0), disabledBackupEndpoint.ConnectionRefusals, "backup endpoint refusals should be reset")
+	require.False(t, disabledBackupEndpoint.Enabled, "epoch rotation alone cannot prove backup recovery")
+	require.Equal(t, uint64(routersession.MaxConsecutiveConnectionAttempts), disabledBackupEndpoint.ConnectionRefusals)
 }
 
 // TestUpdateEpoch_NilListenEndpointDoesNotPanic: a server registered with a nil listenEndpoint
-// (a *routersession.RPCEndpoint pointer) must not panic the epoch transition, which would leave
-// every endpoint.ResetHealth() in that chain undone.
+// (a *routersession.RPCEndpoint pointer) must not panic session rotation or change endpoint health.
 func TestUpdateEpoch_NilListenEndpointDoesNotPanic(t *testing.T) {
 	rand.InitRandomSeed()
 
@@ -254,12 +252,12 @@ func TestUpdateEpoch_NilListenEndpointDoesNotPanic(t *testing.T) {
 	chainKey := rpcEndpoint.Key()
 
 	rpsr := &RPCSmartRouter{
-		sessionManagers:        make(map[string]*routersession.ConsumerSessionManager),
-		providerSessions:       make(map[string]map[uint64]*routersession.ConsumerSessionsWithProvider),
-		backupProviderSessions: make(map[string]map[uint64]*routersession.ConsumerSessionsWithProvider),
+		sessionManagers:        make(map[string]*routersession.SessionManager),
+		providerSessions:       make(map[string]map[uint64]*routersession.ProviderSessions),
+		backupProviderSessions: make(map[string]map[uint64]*routersession.ProviderSessions),
 		rpcServers:             make(map[string]*RPCSmartRouterServer),
 	}
-	rpsr.sessionManagers[chainKey] = routersession.NewConsumerSessionManager(
+	rpsr.sessionManagers[chainKey] = routersession.NewSessionManager(
 		rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage(),
 	)
 
@@ -273,18 +271,18 @@ func TestUpdateEpoch_NilListenEndpointDoesNotPanic(t *testing.T) {
 		Enabled:            false,
 		ConnectionRefusals: routersession.MaxConsecutiveConnectionAttempts,
 	}
-	session := routersession.NewConsumerSessionWithProvider(
+	session := routersession.NewProviderSessions(
 		"provider@provider-nil-listen",
 		[]*routersession.Endpoint{disabledEndpoint},
 		100, uint64(1), int64(1),
 	)
 	session.StaticProvider = true
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: session}
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{0: session}
 
 	require.NotPanics(t, func() { rpsr.updateEpoch(context.Background(), uint64(2)) },
 		"updateEpoch must tolerate a server with nil listenEndpoint")
 
-	require.True(t, disabledEndpoint.Enabled, "endpoint.ResetHealth() must still fire when listenEndpoint is nil")
+	require.False(t, disabledEndpoint.Enabled, "session rotation keeps the disabled endpoint state")
 }
 
 // ============================================================================= */
@@ -301,7 +299,7 @@ func TestGracefulFailure_AllProvidersHealthy_NoRetryLaunched(t *testing.T) {
 	rpsr.sessionManagers[chainKey] = sm
 
 	// Two healthy providers, no failures
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: createTestProviderSession("providerA", 1),
 		1: createTestProviderSession("providerB", 1),
 	}
@@ -331,7 +329,7 @@ func TestGracefulFailure_EpochDoesNotResurrectFailedProviders(t *testing.T) {
 	rpsr.sessionManagers[chainKey] = sm
 
 	// Only healthy providers in sessions (B was excluded at startup)
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: createTestProviderSession("providerA", 1),
 		1: createTestProviderSession("providerC", 1),
 	}
@@ -525,7 +523,7 @@ func TestGracefulFailure_RetryLoopIdlesAndExitsOnCancel(t *testing.T) {
 	sm, rpcEndpoint := createTestSessionManager("COSMOSHUB", "tendermintrpc")
 	rpsr.sessionManagers[chainKey] = sm
 
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: createTestProviderSession("providerA", 1),
 	}
 
@@ -536,7 +534,7 @@ func TestGracefulFailure_RetryLoopIdlesAndExitsOnCancel(t *testing.T) {
 	defer cancel()
 
 	// Use a short-lived mock convertProvidersToSessions that should never be called
-	convertFn := func(providers []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider {
+	convertFn := func(providers []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions {
 		t.Fatal("convertProvidersToSessions should not be called when failedProviders is empty")
 		return nil
 	}
@@ -568,7 +566,7 @@ func TestGracefulFailure_ConcurrentEpochAndRetry(t *testing.T) {
 	sm, _ := createTestSessionManager("COSMOSHUB", "tendermintrpc")
 	rpsr.sessionManagers[chainKey] = sm
 
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: createTestProviderSession("providerA", 1),
 	}
 
@@ -582,7 +580,7 @@ func TestGracefulFailure_ConcurrentEpochAndRetry(t *testing.T) {
 		for i := 0; i < 50; i++ {
 			rpsr.mu.Lock()
 			oldSessions := rpsr.providerSessions[chainKey]
-			newSessions := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(oldSessions)+1)
+			newSessions := make(map[uint64]*routersession.ProviderSessions, len(oldSessions)+1)
 			for k, v := range oldSessions {
 				newSessions[k] = v
 			}
@@ -616,7 +614,7 @@ func TestGracefulFailure_ConcurrentEpochAndRetry(t *testing.T) {
 // Scenario 18: Copy-on-write correctness — old map is not mutated when merging recovered providers.
 func TestGracefulFailure_CopyOnWriteDoesNotMutateOldMap(t *testing.T) {
 	// Create the "old" sessions map (currently active)
-	oldSessions := map[uint64]*routersession.ConsumerSessionsWithProvider{
+	oldSessions := map[uint64]*routersession.ProviderSessions{
 		0: createTestProviderSession("providerA", 1),
 		1: createTestProviderSession("providerC", 1),
 	}
@@ -627,7 +625,7 @@ func TestGracefulFailure_CopyOnWriteDoesNotMutateOldMap(t *testing.T) {
 	// Simulate the copy-on-write merge from retryFailedProviders (lines 1719-1737)
 	recoveredSession := createTestProviderSession("providerB", 1)
 
-	mergedSessions := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(oldSessions)+1)
+	mergedSessions := make(map[uint64]*routersession.ProviderSessions, len(oldSessions)+1)
 	for k, v := range oldSessions {
 		mergedSessions[k] = v
 	}
@@ -661,7 +659,7 @@ func TestGracefulFailure_EpochBeforeRetry_OnlyHealthyProviders(t *testing.T) {
 	rpsr.sessionManagers[chainKey] = sm
 
 	// Startup result: only A is healthy, B failed
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: createTestProviderSession("providerA", 1),
 	}
 	rpsr.failedStaticProviders[chainKey] = []*routersession.RPCStaticProviderEndpoint{
@@ -757,13 +755,13 @@ func newReverifyTestRig(t *testing.T, chainID, networkAddress string) *reverifyT
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, chainID)
 	chainKey := rpcEndpoint.Key()
 	rpsr := &RPCSmartRouter{
-		sessionManagers:        make(map[string]*routersession.ConsumerSessionManager),
-		providerSessions:       make(map[string]map[uint64]*routersession.ConsumerSessionsWithProvider),
-		backupProviderSessions: make(map[string]map[uint64]*routersession.ConsumerSessionsWithProvider),
+		sessionManagers:        make(map[string]*routersession.SessionManager),
+		providerSessions:       make(map[string]map[uint64]*routersession.ProviderSessions),
+		backupProviderSessions: make(map[string]map[uint64]*routersession.ProviderSessions),
 		rpcServers:             make(map[string]*RPCSmartRouterServer),
 		reverifyInputs:         make(map[string]*chainReverifyInputs),
 	}
-	rpsr.sessionManagers[chainKey] = routersession.NewConsumerSessionManager(
+	rpsr.sessionManagers[chainKey] = routersession.NewSessionManager(
 		rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage(),
 	)
 	return &reverifyTestRig{rpsr: rpsr, chainKey: chainKey, endpoint: rpcEndpoint}
@@ -783,8 +781,8 @@ func makeReverifyProvider(name, chainID string) *routersession.RPCStaticProvider
 // makeReverifySession builds a session matching one a freshen pass would produce:
 // PublicAddress == provider name, StaticProvider true, single trivial endpoint
 // (UpdateAllProviders only requires non-empty endpoints).
-func makeReverifySession(name string, epoch uint64) *routersession.ConsumerSessionsWithProvider {
-	s := routersession.NewConsumerSessionWithProvider(
+func makeReverifySession(name string, epoch uint64) *routersession.ProviderSessions {
+	s := routersession.NewProviderSessions(
 		name,
 		[]*routersession.Endpoint{{NetworkAddress: "http://" + name + ":8080", Enabled: true}},
 		100, epoch, int64(1),
@@ -796,9 +794,9 @@ func makeReverifySession(name string, epoch uint64) *routersession.ConsumerSessi
 // fakeConvertSessions is the convertProvidersToSessions stub used by promote-path
 // tests. The production closure (see CreateSmartRouterEndpoint) opens real
 // DirectRPCConnections; tests only need session shape, not transport.
-func fakeConvertSessions(epoch uint64) func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider {
-	return func(providers []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider {
-		out := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(providers))
+func fakeConvertSessions(epoch uint64) func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions {
+	return func(providers []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions {
+		out := make(map[uint64]*routersession.ProviderSessions, len(providers))
 		for i, p := range providers {
 			out[uint64(i)] = makeReverifySession(p.Name, epoch)
 		}
@@ -817,7 +815,7 @@ func TestUpdateEpoch_ReverifyDemotesFailingStatic(t *testing.T) {
 	rpsr, chainKey := rig.rpsr, rig.chainKey
 
 	const providerName = "provider@A"
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: makeReverifySession(providerName, uint64(1)),
 	}
 	rpsr.reverifyInputs[chainKey] = &chainReverifyInputs{
@@ -829,7 +827,7 @@ func TestUpdateEpoch_ReverifyDemotesFailingStatic(t *testing.T) {
 		},
 	}
 
-	rpsr.updateEpoch(context.Background(), uint64(2))
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), uint64(2))
 
 	require.Empty(t, rpsr.providerSessions[chainKey],
 		"failed-validation provider must be dropped from rpsr.providerSessions after updateEpoch — applyReverification returned the demote, updateEpoch is responsible for storing it")
@@ -857,7 +855,7 @@ func TestUpdateEpoch_ReverifyPromotesRecoveredStatic(t *testing.T) {
 	// No prior session: simulates failed-init or a provider that was quarantined
 	// last cycle. Freshen loop produces an empty map; applyReverification must
 	// promote A through convertProvidersToSessions.
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{}
 	rpsr.reverifyInputs[chainKey] = &chainReverifyInputs{
 		rpcEndpoint:                rig.endpoint,
 		configuredStatic:           []*routersession.RPCStaticProviderEndpoint{makeReverifyProvider(providerName, rig.endpoint.ChainID)},
@@ -867,11 +865,11 @@ func TestUpdateEpoch_ReverifyPromotesRecoveredStatic(t *testing.T) {
 		},
 	}
 
-	rpsr.updateEpoch(context.Background(), newEpoch)
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), newEpoch)
 
 	require.Len(t, rpsr.providerSessions[chainKey], 1,
 		"recovered provider must be promoted into rpsr.providerSessions after updateEpoch")
-	var promoted *routersession.ConsumerSessionsWithProvider
+	var promoted *routersession.ProviderSessions
 	for _, s := range rpsr.providerSessions[chainKey] {
 		promoted = s
 	}
@@ -902,7 +900,7 @@ func TestUpdateEpoch_ReverifyMixedDemoteAndPromote(t *testing.T) {
 		recoveredName = "provider@B"
 		newEpoch      = uint64(2)
 	)
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: makeReverifySession(failingName, uint64(1)),
 	}
 	rpsr.reverifyInputs[chainKey] = &chainReverifyInputs{
@@ -920,9 +918,9 @@ func TestUpdateEpoch_ReverifyMixedDemoteAndPromote(t *testing.T) {
 		},
 	}
 
-	rpsr.updateEpoch(context.Background(), newEpoch)
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), newEpoch)
 
-	gotNames := map[string]*routersession.ConsumerSessionsWithProvider{}
+	gotNames := map[string]*routersession.ProviderSessions{}
 	for _, s := range rpsr.providerSessions[chainKey] {
 		gotNames[s.PublicAddress] = s
 	}
@@ -947,7 +945,7 @@ func TestUpdateEpoch_ReverifyEmptyBackupTierDeletes(t *testing.T) {
 	rpsr, chainKey := rig.rpsr, rig.chainKey
 
 	const providerName = "provider@backup-A"
-	rpsr.backupProviderSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.backupProviderSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: makeReverifySession(providerName, uint64(1)),
 	}
 	rpsr.reverifyInputs[chainKey] = &chainReverifyInputs{
@@ -959,7 +957,7 @@ func TestUpdateEpoch_ReverifyEmptyBackupTierDeletes(t *testing.T) {
 		},
 	}
 
-	rpsr.updateEpoch(context.Background(), uint64(2))
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), uint64(2))
 
 	_, present := rpsr.backupProviderSessions[chainKey]
 	require.False(t, present,
@@ -982,7 +980,7 @@ func TestUpdateEpoch_ReverifyBackupPartialDemote(t *testing.T) {
 		survivorName = "provider@backup-B"
 		newEpoch     = uint64(2)
 	)
-	rpsr.backupProviderSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.backupProviderSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: makeReverifySession(failingName, uint64(1)),
 		1: makeReverifySession(survivorName, uint64(1)),
 	}
@@ -1001,7 +999,7 @@ func TestUpdateEpoch_ReverifyBackupPartialDemote(t *testing.T) {
 		},
 	}
 
-	rpsr.updateEpoch(context.Background(), newEpoch)
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), newEpoch)
 
 	stored, present := rpsr.backupProviderSessions[chainKey]
 	require.True(t, present, "partial-demote must take the assign branch, not delete")
@@ -1027,7 +1025,7 @@ func TestUpdateEpoch_ReverifyPromotesRecoveredBackup(t *testing.T) {
 	const providerName = "provider@backup-A"
 	const newEpoch = uint64(2)
 
-	rpsr.backupProviderSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	rpsr.backupProviderSessions[chainKey] = map[uint64]*routersession.ProviderSessions{}
 	rpsr.reverifyInputs[chainKey] = &chainReverifyInputs{
 		rpcEndpoint:                rig.endpoint,
 		configuredBackup:           []*routersession.RPCStaticProviderEndpoint{makeReverifyProvider(providerName, rig.endpoint.ChainID)},
@@ -1037,12 +1035,12 @@ func TestUpdateEpoch_ReverifyPromotesRecoveredBackup(t *testing.T) {
 		},
 	}
 
-	rpsr.updateEpoch(context.Background(), newEpoch)
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), newEpoch)
 
 	stored, present := rpsr.backupProviderSessions[chainKey]
 	require.True(t, present, "recovered backup must take the assign branch, not delete")
 	require.Len(t, stored, 1, "exactly one backup must be promoted")
-	var promoted *routersession.ConsumerSessionsWithProvider
+	var promoted *routersession.ProviderSessions
 	for _, s := range stored {
 		promoted = s
 	}
@@ -1081,7 +1079,7 @@ func TestUpdateEpoch_ReverifyCrossEpochDemoteThenPromote(t *testing.T) {
 	const providerName = "provider@A"
 
 	shouldFail := false
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{}
 	rpsr.reverifyInputs[chainKey] = &chainReverifyInputs{
 		rpcEndpoint:                rig.endpoint,
 		configuredStatic:           []*routersession.RPCStaticProviderEndpoint{makeReverifyProvider(providerName, rig.endpoint.ChainID)},
@@ -1095,11 +1093,11 @@ func TestUpdateEpoch_ReverifyCrossEpochDemoteThenPromote(t *testing.T) {
 	}
 
 	// Epoch 1: A is configured and validates clean → promote into pairing.
-	rpsr.updateEpoch(context.Background(), uint64(1))
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), uint64(1))
 	require.Equal(t, 1, sm.GetNumberOfValidProviders(), "epoch 1: A must be in pairing after first promote")
 	require.True(t, sm.IsStaticProvider(providerName), "epoch 1: A must be in csm.pairing")
 	require.Len(t, rpsr.providerSessions[chainKey], 1, "epoch 1: rpsr cache must hold A")
-	var epoch1Session *routersession.ConsumerSessionsWithProvider
+	var epoch1Session *routersession.ProviderSessions
 	for _, s := range rpsr.providerSessions[chainKey] {
 		epoch1Session = s
 	}
@@ -1107,7 +1105,7 @@ func TestUpdateEpoch_ReverifyCrossEpochDemoteThenPromote(t *testing.T) {
 
 	// Epoch 2: validate flips to failing → A demoted out of pairing.
 	shouldFail = true
-	rpsr.updateEpoch(context.Background(), uint64(2))
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), uint64(2))
 	require.Equal(t, 0, sm.GetNumberOfValidProviders(), "epoch 2: A demoted, validAddresses must be empty")
 	require.Empty(t, rpsr.providerSessions[chainKey], "epoch 2: rpsr cache must reflect the demote")
 
@@ -1117,11 +1115,11 @@ func TestUpdateEpoch_ReverifyCrossEpochDemoteThenPromote(t *testing.T) {
 	// have entered currentlyBlockedProviderAddresses), and the new fresh session
 	// must carry PairingEpoch == 3.
 	shouldFail = false
-	rpsr.updateEpoch(context.Background(), uint64(3))
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), uint64(3))
 	require.Equal(t, 1, sm.GetNumberOfValidProviders(), "epoch 3: A re-promoted, validAddresses must hold one entry")
 	require.True(t, sm.IsStaticProvider(providerName), "epoch 3: re-promoted A must be in csm.pairing")
 	require.Len(t, rpsr.providerSessions[chainKey], 1, "epoch 3: rpsr cache must hold the re-promoted A")
-	var epoch3Session *routersession.ConsumerSessionsWithProvider
+	var epoch3Session *routersession.ProviderSessions
 	for _, s := range rpsr.providerSessions[chainKey] {
 		epoch3Session = s
 	}
@@ -1131,62 +1129,22 @@ func TestUpdateEpoch_ReverifyCrossEpochDemoteThenPromote(t *testing.T) {
 		"epoch 3: re-promoted session must carry PairingEpoch=3")
 }
 
-// TestEpochTimer_FirstTickIsSwallowed verifies the H2 defense-in-depth gate
-// added in PR #54 (MAG-1926) at rpcsmartrouter.go:312-318. The EpochTimer.Start
-// callback now fires a synchronous boot tick (see protocol/common/epoch_timer.go
-// notifyCallbacks). Before the fix, that boot tick invoked updateEpoch at the
-// exact moment the connector pool was still warming up — amplifying the H1
-// race in addClientsAsynchronouslyGrpc. The fix wraps updateEpoch in an
-// atomic.Bool one-shot gate that swallows the first invocation and lets every
-// subsequent epoch tick through.
-//
-// This test replicates the exact closure pattern shipped at rpcsmartrouter.go
-// :313-318 (atomic.Bool + CompareAndSwap(false, true) + early return) and
-// asserts a spy stand-in for updateEpoch sees zero calls after the first
-// invocation and exactly one call after the second.
-func TestEpochTimer_FirstTickIsSwallowed(t *testing.T) {
-	rpsr := createTestRPCSmartRouter()
-
-	var spyCount atomic.Int64
-	var capturedEpoch atomic.Uint64
-	// Stand-in for rpsr.updateEpoch(ctx, epoch). We can't call the real
-	// updateEpoch here without spinning up endpoints/session managers, so we
-	// observe via a counter the same way the production closure would invoke it.
-	updateEpochSpy := func(epoch uint64) {
-		spyCount.Add(1)
-		capturedEpoch.Store(epoch)
-	}
-
-	// Mirror of the closure registered inside RPCSmartRouter.Start at
-	// protocol/rpcsmartrouter/rpcsmartrouter.go:312-318. The atomic.Bool gate
-	// is local to the closure on purpose so each Start() call gets a fresh
-	// one-shot.
-	var firstTick atomic.Bool
-	cb := func(epoch uint64) {
-		if firstTick.CompareAndSwap(false, true) {
-			return
-		}
-		updateEpochSpy(epoch)
-	}
-	rpsr.epochTimer.RegisterCallback(cb)
-
-	// First invocation = the synchronous boot tick from EpochTimer.Start.
-	// Gate must swallow it.
-	cb(uint64(42))
-	require.Equal(t, int64(0), spyCount.Load(),
-		"first epoch tick must be swallowed by firstTick gate; pre-fix the boot tick called updateEpoch during connector pool warm-up")
-
-	// Second invocation = a normal timer-driven tick. Gate is consumed; this
-	// must call updateEpoch with the supplied epoch.
-	cb(uint64(43))
-	require.Equal(t, int64(1), spyCount.Load(),
-		"second epoch tick must invoke updateEpoch exactly once")
-	require.Equal(t, uint64(43), capturedEpoch.Load(),
-		"updateEpoch must receive the second tick's epoch value, not the boot epoch")
-
-	// Third invocation = another normal tick. Gate stays open.
-	cb(uint64(44))
-	require.Equal(t, int64(2), spyCount.Load(),
-		"subsequent epoch ticks must continue invoking updateEpoch (gate is one-shot, not permanent)")
-	require.Equal(t, uint64(44), capturedEpoch.Load())
+// Initial, duplicate and late callbacks leave serving sessions intact.
+func TestEpochRotationOnlyAdvancesTheInstalledPairing(t *testing.T) {
+	rig := newReverifyTestRig(t, "CALLBACK_ORDER", "127.0.0.1:3497")
+	r := rig.rpsr
+	boot := makeReverifySession("primary", 42)
+	sessions := map[uint64]*routersession.ProviderSessions{0: boot}
+	r.providerSessions[rig.chainKey] = sessions
+	sm := r.sessionManagers[rig.chainKey]
+	require.NoError(t, sm.UpdateAllProviders(42, sessions, nil))
+	r.updateEpoch(t.Context(), 42)
+	require.Same(t, boot, r.providerSessions[rig.chainKey][0])
+	r.updateEpoch(t.Context(), 43)
+	fresh := r.providerSessions[rig.chainKey][0]
+	require.NotSame(t, boot, fresh)
+	r.updateEpoch(t.Context(), 42)
+	require.Same(t, fresh, r.providerSessions[rig.chainKey][0])
+	require.Equal(t, uint64(43), fresh.GetPairingEpoch())
+	require.Equal(t, uint64(43), sm.PairingEpoch())
 }

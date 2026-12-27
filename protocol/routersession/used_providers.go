@@ -28,6 +28,17 @@ type BlockedProvidersInf interface {
 	GetBlockedProviders() []string
 }
 
+// CallerBlockedProviders is the request's own router-providers-block list: the providers the caller
+// excluded, without any the router added while it served the request.
+func (up *UsedProviders) CallerBlockedProviders() map[string]struct{} {
+	if up == nil {
+		return nil
+	}
+	up.lock.RLock()
+	defer up.lock.RUnlock()
+	return maps.Clone(up.originalUnwantedProviders)
+}
+
 func NewUsedProviders(blockedProviders BlockedProvidersInf) *UsedProviders {
 	// originalUnwantedProviders holds ONLY the user's blocklist. Each router key is seeded from a
 	// COPY of it (see newSeededUniqueUsedProviders), never a reference — sharing one reference let a
@@ -343,6 +354,25 @@ func (up *UsedProviders) createOrUseUniqueUsedProvidersForKey(key RouterKey) *Un
 	return uniqueUsedProviders
 }
 
+// ExcludeProviders leaves the given providers out of the whole request, on every extension route,
+// the way the caller's own router-providers-block list does: they join that list, so a route
+// opened later is seeded with them too, and callerBlockedEveryProvider counts them as the caller's
+// doing. The cross-validation groups header uses it for the providers outside the groups the caller
+// named (MAG-6214).
+func (up *UsedProviders) ExcludeProviders(addresses []string) {
+	if up == nil || len(addresses) == 0 {
+		return
+	}
+	up.lock.Lock()
+	defer up.lock.Unlock()
+	for _, address := range addresses {
+		up.originalUnwantedProviders[address] = struct{}{}
+		for _, unique := range up.uniqueUsedProviders {
+			unique.unwantedProviders[address] = struct{}{}
+		}
+	}
+}
+
 func (up *UsedProviders) AddUnwantedAddresses(address string, routerKey RouterKey) {
 	if up == nil {
 		utils.FormatError("UsedProviders.AddUnwantedAddresses is nil, misuse detected", nil)
@@ -369,7 +399,7 @@ func (up *UsedProviders) AddUnwantedAddresses(address string, routerKey RouterKe
 // map check guards against double-decrement).
 //
 // MUST NOT be called from the response path. The response path goes through
-// SingleConsumerSession.Free → RemoveUsed, which intentionally leaves
+// SingleSession.Free → RemoveUsed, which intentionally leaves
 // sessionsLatestBatch alone — the RelayProcessor counts via responsesCount.
 func (up *UsedProviders) ReleaseFromLatestBatch(provider string, routerKey RouterKey, err error) {
 	if up == nil {
@@ -409,7 +439,7 @@ func (up *UsedProviders) ReleaseFromLatestBatch(provider string, routerKey Route
 // extensions), and a mismatched key releases nothing.
 //
 // Call it before the sessions are freed: Free resets the session's key.
-func (up *UsedProviders) ReleaseSessionsFromLatestBatch(sessions ConsumerSessionsMap, err error) {
+func (up *UsedProviders) ReleaseSessionsFromLatestBatch(sessions SessionsMap, err error) {
 	for provider, sessionInfo := range sessions {
 		if sessionInfo == nil { // AddUsed would have dereferenced it, so it was never registered
 			continue
@@ -491,7 +521,7 @@ func (up *UsedProviders) RemoveUnwantedAddresses(addresses []string) {
 	}
 }
 
-func (up *UsedProviders) AddUsed(sessions ConsumerSessionsMap, err error) {
+func (up *UsedProviders) AddUsed(sessions SessionsMap, err error) {
 	if up == nil {
 		return
 	}
@@ -501,7 +531,7 @@ func (up *UsedProviders) AddUsed(sessions ConsumerSessionsMap, err error) {
 	if len(sessions) > 0 && err == nil {
 		up.sessionsLatestBatch = 0
 		takenAt := time.Now()
-		for provider, sessionInfo := range sessions { // the key for ConsumerSessionsMap is the provider public address
+		for provider, sessionInfo := range sessions { // the key for SessionsMap is the provider public address
 			var routerKey RouterKey
 			if sessionInfo.Session != nil {
 				routerKey = sessionInfo.Session.routerKey

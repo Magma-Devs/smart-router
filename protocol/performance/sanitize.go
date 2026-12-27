@@ -26,7 +26,8 @@ import (
 //
 // Content-Type is load-bearing rather than cosmetic: the fiber serving paths only pre-set
 // application/json as a default that upstream metadata overrides, so dropping it would
-// hand a caller Protobuf or CSV bytes labelled as JSON. Content-Encoding goes with it:
+// hand a caller Protobuf or CSV bytes labelled as JSON, or on REST under whatever type the
+// listener reads off an untyped body. Content-Encoding goes with it:
 // the stored Data is encoded exactly as the header says. Content-Length is deliberately
 // not kept: the payload is re-stamped by the request's outputFormatter before it is
 // served, so a replayed length can disagree with the body.

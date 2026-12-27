@@ -19,7 +19,7 @@
   "selection": "",
   "served_by": "",
   "stateful": false,
-  "status": 0,
+  "status": 400,
   "stop_reason": "",
   "task_id": "task-42",
   "tx_id": "tx-0009"

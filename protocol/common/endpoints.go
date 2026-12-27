@@ -46,16 +46,33 @@ const (
 	// can compute it from the request with the chain's formula: EVM's keccak-256 of the raw
 	// transaction, Solana's first signature (MAG-5232), Sui's digest (MAG-5122).
 	TX_HASH_HEADER_NAME = "Router-Tx-Hash"
+	// ROUTER_ERROR_HEADER_NAME carries, in the trailers of a reply the gRPC listener writes itself to a
+	// call, the router error's name: one of chainlib.RouterReplyCodes, the names JSON-RPC publishes in
+	// error.data.router_error (MAG-5131; Part I R-C). The reply's status carries the same name as the
+	// reason of a google.rpc.ErrorInfo detail, for a client that reads status details; the trailer is
+	// for one that cannot (gRPC-Web, Node.js). A node's reply the router passes on never carries it,
+	// so it tells the router's reply from a node's with the same status. An open server stream the
+	// router ends itself does not carry it yet, nor does the health service's NOT_FOUND for an
+	// unknown service name (grpcproxy.RouterReplyError lists the replies that do).
+	ROUTER_ERROR_HEADER_NAME = "Router-Error"
 	// WRITE_REPLY_PER_REQUEST names the shape of the router's own reply to a JSON-RPC or Tendermint
 	// RPC batch that holds a write (MAG-5232): a batch reply, each request with an id answered under
 	// its id by its kind, a write with the outcome reply and a read with the router's no-answer error.
 	// No reply carries the value: a router source that declares it is a build that answers a batch so,
 	// which a test suite reading this file can tell apart from one that does not.
 	WRITE_REPLY_PER_REQUEST = "per-request"
+	// WRITE_BATCH_READ_REPLY_COMPACT names the shape of a read's object in that batch reply (MAG-5939):
+	// a compact JSON-RPC error, its code, a short sentence about the request, and data with
+	// router_error alone (the code's name), on a WebSocket frame the guid too. Each write's object is
+	// the full outcome reply, write_outcome and guid among its data. On HTTP the batch's guid is in
+	// Router-Guid. No reply carries the value: a router source that declares it is a build that answers
+	// a batch so, which a test suite reading this file can tell apart from one that does not.
+	WRITE_BATCH_READ_REPLY_COMPACT = "compact"
 	// WRITE_ANSWER_FORWARDED_ALLOWLIST names the rule that reads a JSON-RPC or Tendermint RPC write
 	// copy's reply under a status other than a 2xx, 401, 402, 403 and 429 (MAG-5232): it is the node's
 	// answer, which goes back as it came, only when the registry flags its verdict
-	// (RouterError.WriteAnswerForwarded), and a copy that may have run makes the outcome unknown
+	// (RouterError.WriteAnswerForwarded) and does not hold it from a write's answer under a status
+	// (writeAnswersHeldUnderAStatus, MAG-6471), and a copy that may have run makes the outcome unknown
 	// before a reply that says the slot is used is read. No reply carries the value: a router source
 	// that declares it is a build that reads a write's replies so, which a test suite reading this
 	// file can tell apart from one that does not.
@@ -89,6 +106,11 @@ const (
 	// which is what makes a client-settable directive an acceptable gate for them.
 	CACHE_TIER_HEADER_NAME    = "Router-Cache-Tier"
 	CACHE_OUTCOME_HEADER_NAME = "Router-Cache-Outcome"
+	// CACHE_MERGE_HEADER_NAME says whether the request waited for another request's answer to
+	// its cache key, and how the wait ended ("pod=served"), "none" when it did not wait
+	// (CacheMerge.HeaderValue). A router run with --inflight-merge emits it under the
+	// router-debug-relay directive, beside the two above; it names nothing internal either.
+	CACHE_MERGE_HEADER_NAME = "Router-Cache-Merge"
 	// these headers need to be lowercase
 	BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME = "router-providers-block"
 	RELAY_TIMEOUT_HEADER_NAME             = "router-relay-timeout"
@@ -105,9 +127,27 @@ const (
 	// router-select-provider is a strict pin: the named provider answers or the request fails, with
 	// no retry, hedge or consistency-gate reroute on another provider (MAG-5711). router-stickiness
 	// is always strict, and this header does not loosen it.
-	SELECT_PROVIDER_ALLOW_RETRY_HEADER_NAME       = "router-select-provider-allow-retry"
-	CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS      = "router-cross-validation-max-participants"
-	CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD   = "router-cross-validation-agreement-threshold"
+	SELECT_PROVIDER_ALLOW_RETRY_HEADER_NAME     = "router-select-provider-allow-retry"
+	CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS    = "router-cross-validation-max-participants"
+	CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD = "router-cross-validation-agreement-threshold"
+	// CROSS_VALIDATION_HEADER_GROUPS names the provider groups (group-label values, separated by
+	// commas) a cross-validated request may ask. A provider of any other group, primary or backup,
+	// is left out of that request, the way router-providers-block leaves a named provider out. It
+	// changes who can be asked and nothing else: the two numbers and an operator's policy apply
+	// to the providers that remain. On a request that is not cross-validated it is refused, so a
+	// caller never takes an answer from any provider for a filtered one. The exception is where the
+	// caller's cross-validation headers are ignored altogether, a method in the stateful category, a
+	// method with forbid-caller-cv and a subscription: there this header is ignored with them. The
+	// caller tells by router-cross-validation-all-providers on the reply, which lists the providers
+	// asked: it is absent, or it lists a provider outside the named groups (MAG-6214).
+	CROSS_VALIDATION_HEADER_GROUPS = "router-cross-validation-groups"
+	// CROSS_VALIDATION_HEADER_COMPARE_FIELD names one field of the reply by its path ("result.hash").
+	// The router then compares that field alone, and a reply without it never counts toward agreement.
+	// An operator's policy that mandates cross-validation for the method wins: the header is ignored
+	// and the whole reply is compared. CROSS_VALIDATION_COMPARED_FIELD_HEADER on the reply names the
+	// field that was compared, and is absent when the whole reply was (MAG-6645).
+	CROSS_VALIDATION_HEADER_COMPARE_FIELD         = "router-cross-validation-compare-field"
+	CROSS_VALIDATION_COMPARED_FIELD_HEADER        = "router-cross-validation-compared-field"
 	CROSS_VALIDATION_ALL_PROVIDERS_HEADER_NAME    = "router-cross-validation-all-providers"
 	CROSS_VALIDATION_STATUS_HEADER_NAME           = "router-cross-validation-status"
 	CROSS_VALIDATION_AGREEING_PROVIDERS_HEADER    = "router-cross-validation-agreeing-providers"
@@ -127,8 +167,8 @@ const (
 	CROSS_VALIDATION_PLURALITY_SIZE_HEADER      = "router-cross-validation-plurality-size"
 	CROSS_VALIDATION_PLURALITY_PROVIDERS_HEADER = "router-cross-validation-plurality-providers"
 	// send http request to /router/health to see if the process is up - (ret code 200)
-	DEFAULT_HEALTH_PATH                                       = "/router/health"
-	MAXIMUM_ALLOWED_TIMEOUT_EXTEND_MULTIPLIER_BY_THE_CONSUMER = 4
+	DEFAULT_HEALTH_PATH                                     = "/router/health"
+	MAXIMUM_ALLOWED_TIMEOUT_EXTEND_MULTIPLIER_BY_THE_CLIENT = 4
 )
 
 // FORCE_CACHE_REFRESH_SKIPS names what a request carrying FORCE_CACHE_REFRESH_HEADER_NAME skips: the
@@ -157,6 +197,7 @@ const (
 	CrossValidationReasonInsufficientResponses = "insufficient-responses" // fewer successful responses than the agreement threshold
 	CrossValidationReasonNoAgreement           = "no-agreement"           // enough responses, but none agreed up to the threshold
 	CrossValidationReasonDiversityUnmet        = "diversity-unmet"        // a quorum agreed, but did not span the required number of groups
+	CrossValidationReasonCompareFieldMissing   = "compare-field-missing"  // enough responses, but none carries the one field the request compares (MAG-6645)
 
 	// Request-time (structural) reasons: the request was aborted before any relay completed because the
 	// candidate provider set cannot satisfy the policy. Unlike the quorum-time reasons, a retry against
@@ -201,11 +242,13 @@ var SPECIAL_DIRECTIVE_HEADERS = map[string]struct{}{
 	INTERNAL_PROBE_HEADER_NAME:                  {},
 	CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS:    {},
 	CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD: {},
+	CROSS_VALIDATION_HEADER_GROUPS:              {},
+	CROSS_VALIDATION_HEADER_COMPARE_FIELD:       {},
 }
 
 type UserData struct {
-	ConsumerIp string
-	DappId     string
+	ClientIp string
+	DappId   string
 }
 
 type NodeUrl struct {
@@ -369,7 +412,7 @@ func (url *NodeUrl) LowerContextTimeout(ctx context.Context, processingTimeout t
 	// allowing the consumer's context to increase the timeout by up to x2
 	// this allows the consumer to get extra timeout than the spec up to a threshold so
 	// the provider wont be attacked by infinite context timeout
-	processingTimeout *= MAXIMUM_ALLOWED_TIMEOUT_EXTEND_MULTIPLIER_BY_THE_CONSUMER
+	processingTimeout *= MAXIMUM_ALLOWED_TIMEOUT_EXTEND_MULTIPLIER_BY_THE_CLIENT
 	if url == nil || url.Timeout <= 0 {
 		return CapContextTimeout(ctx, processingTimeout)
 	}
@@ -468,12 +511,21 @@ type GrpcConfig struct {
 	// "reflection" or "hybrid".
 	// Default: 5s
 	//
-	// It is also how long the router remembers what the node does not describe: a service the
-	// node said it does not describe ("reflection" and "hybrid"), and a method missing from a
-	// service the router has read (every mode, "file" included). Where the node's reflection is
-	// its whole descriptor source, it is also how long a read of the node's service list is used
-	// (see DescriptorSource). A service the node starts describing is found within about one
-	// reflection-timeout.
+	// It is also how long the router remembers what the node does not describe: a service or a
+	// type the node said it does not describe ("reflection" and "hybrid"), and a method missing
+	// from a service the router has read (every mode, "file" included). Where the node's
+	// reflection is its whole descriptor source, it is also how long a read of the node's service
+	// list is used (see DescriptorSource). A service the node starts describing is found within
+	// about one reflection-timeout.
+	//
+	// It also bounds what the router asks a node's reflection. Once the node answers that it
+	// serves no reflection, it is not asked again for one reflection-timeout. A name the node's
+	// service list does not name is looked up one at a time per resolver, each waiting at most
+	// one reflection-timeout for its turn; one that waits longer gets no definition from that
+	// node, and a JSON request is tried on another provider. Each url has two resolvers, the
+	// unary connection's and the subscription stream pool's, so a url carries at most two such
+	// lookups at once. A service the node's list names, a name the descriptor set holds, and a
+	// name in a file the router already holds are not held to that.
 	ReflectionTimeout time.Duration `yaml:"reflection-timeout,omitempty" json:"reflection-timeout,omitempty" mapstructure:"reflection-timeout"`
 
 	// AllowInsecure permits grpc:// (non-TLS) connections.
@@ -721,9 +773,15 @@ type RelayResult struct {
 	IsNodeError         bool
 	ResponseHash        [32]byte // cached SHA256 hash of Reply.Data for cross-validation comparison, zero-value if not computed
 	IsUnsupportedMethod bool     // Indicates this node error is an unsupported method (zero CU, cached)
+	// ResponseHashComputed marks ResponseHash as computed. A zero hash is then a result, not an absence: a
+	// request that compares one field hashes a reply without that field to zero (MAG-6645).
+	ResponseHashComputed bool
 	// CrossValidationFailureReason distinguishes WHY cross-validation failed, surfaced to the client via
 	// the router-cross-validation-failure-reason header. One of CrossValidationReason* ("" on success).
 	CrossValidationFailureReason string
+	// CrossValidationContained is set on a cross-validation consensus that no response hash reached:
+	// the reply was chosen because enough providers contain all of it.
+	CrossValidationContained bool
 	// IsNonRetryable is the umbrella flag the retry state machine consults:
 	// it's true whenever the matched registry RouterError has Retryable=false,
 	// which covers execution reverted, out of gas, invalid signature, double
@@ -765,10 +823,31 @@ type RelayResult struct {
 	// several providers, so there it is an answer from the start, and counts toward the quorum as
 	// any other reply does.
 	IsNotFoundAnswer bool
+	// UpstreamContentEncoding is the Content-Encoding the node's answer came in when its sender decoded
+	// it (routersession.HTTPDirectRPCResponse.DecodeAnswer), its lines joined as one list: the reply
+	// carries the decoded body and no Content-Encoding, so this is for the log of a relay that fails
+	// on the answer's status. Empty when the answer came in no coding.
+	UpstreamContentEncoding string
+	// HasFailedBatchElement — the reply is a batch with at least one element that is not an answer,
+	// each element read as the sender reads one reply forwarded alone, and the sender did not file it
+	// as a node error: with --batch-node-error-on-any off a success masks its siblings, and under
+	// either value a write batch with an accepted element is an answer. A batch the sender files as a
+	// node error carries IsNodeError instead. Either way the batch is not sent again (Part I R-O), and
+	// is served as the node sent it, with the node-error header, and never cached (MAG-5061 item 3),
+	// the same under both values of the flag. A Tendermint abci_query's application error is an
+	// answer, as one abci_query is: a batch whose failed elements are all such errors sets NeverCached
+	// instead, and carries no header. The flag moves nothing on the provider and nothing reads it for
+	// counting: R-O's per-class side effects are BatchReading's (ticket 5248), and R-0.3 keeps a C2
+	// element from ever counting against it.
+	HasFailedBatchElement bool
 	// IsNodeAtFault — positive evidence the endpoint itself is broken or unable to serve, as
 	// opposed to answering truthfully about a request it cannot satisfy. This is what the
 	// endpoint-health counter reads; see RouterError.EndpointAtFault for why it is not Retryable.
 	IsNodeAtFault bool
+	// Unscored — the reply gives its provider no score sample at all, neither the success arm's
+	// positive one nor the failure arm's negative one, and says why (UnscoredReply, MAG-5248 round
+	// 3). ScoredAsBefore leaves the scoring to the fault-axis flags above.
+	Unscored UnscoredReply
 	// IsOwnVerdict — the sender filed this reply by rows that read its body: its interface's own
 	// rows (a GraphQL read, MAG-5121), a chain's write rows (a Sui write, MAG-4909), or the claim of
 	// a JSON REST 500 or a 5xx no status row names (ChainClaimsServerErrorReply). The
@@ -801,13 +880,45 @@ type RelayResult struct {
 	// headers already read (IsNodeError, StatusCode, CrossValidationFailureReason);
 	// see CacheLookupReport for why the cache_tier counter could not answer this.
 	CacheLookup CacheLookupReport
+	// CacheWrite is what the router decided about writing this reply to its cache, set by the write
+	// path before the result is handed to the relay processor and read by relay_end. The zero value
+	// means no decision was made (CacheWriteDecision).
+	CacheWrite CacheWriteDecision
 	// AttemptLatency is how long the upstream attempt behind this result took; zero when no
 	// upstream was asked (a cache hit, a result the router built itself).
 	AttemptLatency time.Duration
+	// TipBlock is the chain head this reply reported, when it answers a request for the chain's
+	// latest block (the block number, the latest block, a Solana context slot); zero when the reply
+	// reports none: a historical block, a cache hit, a result the router built itself. relay_end and
+	// smartrouter_served_lag_blocks read it for the reply that reached the client, except on the
+	// Solana family.
+	TipBlock int64
 	// FromUnverifiedURL — the result came from a url verification holds out of rotation, because a
 	// check it could not run left nothing to prove the url serves the chain (MAG-5134). Its reply is
 	// served to the caller and never cached, by whichever path writes the cache.
 	FromUnverifiedURL bool
+	// NeverCached — the reply is an answer that must not be written to the cache: a Tendermint
+	// abci_query whose result.response.code is not 0 and that no chain row marks not found or behind
+	// (MAG-5248 item 10). The application said no, which is an answer, but another moment's state may
+	// say yes.
+	NeverCached bool
+	// BatchReading is a JSON-RPC or Tendermint RPC read batch's reply read element by element, each
+	// by its own verdict (rulebook Part I R-O; MAG-5248 item 8), when an element failed. The flags
+	// above are its worst element's verdict, the attempt's kind. The results manager files the reply
+	// under that verdict, as its sender read it, and the classes the other elements hold add their
+	// side effects once: a provider fault beside a rate limit still counts toward N
+	// (BatchReading.HoldsProviderFault), and a rate limit among answers is no attempt refused for rate,
+	// so the batch is not sent again for it (BatchReading.Mixed). Nil on every other reply.
+	BatchReading *BatchReading
+	// UnpairedReply is why the JSON-RPC sender found that this read's 2xx batch reply is not the
+	// batch's shape: its element count or ids are not the batch's (JSONRPCBatchReplyMismatch), as
+	// geth's array of one -32600 for a batch over its limit, an element under an id the batch did not
+	// send, or a short array of results. Rulebook Part I R-O makes that C5, the provider's fault,
+	// whatever the reply's elements say, and only the sender holds the batch it sent, so the results
+	// manager files it under NODE_MALFORMED_REPLY without reading the bytes (MAG-5248). The reply is
+	// still the node's, served when no provider answers (R-A, R-K). Nil on every other reply. Ticket
+	// 5279 sets the same field for a reply that does not pair with the ids the router sent.
+	UnpairedReply error
 	// ReplyCheck is the sender's record that it read Reply.Data for a node error and found none,
 	// so the results manager does not read a multi-megabyte reply a second time (MAG-5810). Set it
 	// with MarkReplyCheckedClean and read it with ReplyCheckedClean; a code path that copies a
@@ -885,6 +996,7 @@ func (rr *RelayResult) applyClassification(classification NodeErrorClassificatio
 	rr.IsDataScope = classification.IsDataScope
 	rr.IsNodeCapability = classification.IsNodeCapability
 	rr.IsNodeAtFault = classification.IsNodeAtFault
+	rr.Unscored = classification.Unscored
 }
 
 func (rr *RelayResult) GetReply() *pairingtypes.RelayReply {

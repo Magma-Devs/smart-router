@@ -18,7 +18,6 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	"github.com/magma-Devs/smart-router/utils"
@@ -162,7 +161,9 @@ func TestUnverifiedURL_ACrossValidatedRequestIsNeverLentAHeldURL(t *testing.T) {
 
 			response := relayGetCodeAnyStatus(t, server, "latest", crossValidated)
 			if tc.hold {
-				require.Equal(t, http.StatusInternalServerError, response.StatusCode)
+				// Cross-validation that cannot be staffed is the router's 503 NO_PROVIDERS (MAG-5247, as REST
+				// since MAG-5255); the relay's own result carries 500.
+				require.Equal(t, http.StatusServiceUnavailable, response.StatusCode)
 				require.Equal(t, common.CrossValidationReasonInsufficientCapacity, response.Header.Get(common.CROSS_VALIDATION_FAILURE_REASON_HEADER))
 				require.Equal(t, before, getCodeHits(u, held+upArchive), "the held url was not asked")
 				assert.Never(t, func() bool { return cache.emptyCodeWrites() > 0 }, capTestNoWriteWindow, 20*time.Millisecond, "nothing is cached")
@@ -201,11 +202,10 @@ func relayGetCodeAnyStatus(t *testing.T, server *RPCSmartRouterServer, block str
 // flag, which the relay set from the endpoint it went to.
 func TestWritesCrossValidationWinner(t *testing.T) {
 	reply := &pairingtypes.RelayReply{Data: []byte(`{"result":"0x"}`)}
-	require.True(t, writesCrossValidationWinner(relaycore.CrossValidation, &common.RelayResult{Reply: reply}))
-	require.False(t, writesCrossValidationWinner(relaycore.CrossValidation, &common.RelayResult{Reply: reply, FromUnverifiedURL: true}), "a held url's winner")
-	require.False(t, writesCrossValidationWinner(relaycore.Stateless, &common.RelayResult{Reply: reply}), "not cross-validated: the relay wrote it")
-	require.False(t, writesCrossValidationWinner(relaycore.CrossValidation, &common.RelayResult{}), "no reply")
-	require.False(t, writesCrossValidationWinner(relaycore.CrossValidation, nil))
+	whole, oneField := &common.CrossValidationParams{}, &common.CrossValidationParams{CompareField: "result.hash"}
+	require.True(t, writesCrossValidationWinner(whole, &common.RelayResult{Reply: reply}))
+	require.False(t, writesCrossValidationWinner(whole, &common.RelayResult{Reply: reply, FromUnverifiedURL: true}), "a held url's winner")
+	require.False(t, writesCrossValidationWinner(oneField, &common.RelayResult{Reply: reply}), "agreed on one field alone (MAG-6645)")
 }
 
 // heldSpecFile writes GRPCTEST's spec under the index GRPCHELD, with one check that calls a gRPC
@@ -423,6 +423,10 @@ func TestBoot_AHeldURLLogsNoErrorWhileHeld(t *testing.T) {
 	first, _ := startChainNode(t, false)
 	second, _ := startChainNode(t, false)
 	captured := &lockedLog{}
+	// The lookups' failures are logged at debug, and the level is process-wide: another test of this
+	// binary (a command's --log-level) can leave it at info. So it is set here for the capture.
+	utils.SetGlobalLoggingLevel("trace")
+	t.Cleanup(func() { utils.SetGlobalLoggingLevel("debug") }) // utils' package default
 	t.Cleanup(utils.SetStdLogger(zerolog.New(captured).Level(zerolog.TraceLevel)))
 	server := bootEndpoint(t, "GRPCHELD", "grpc", heldSpecFile(t), []*routersession.RPCStaticProviderEndpoint{
 		{Name: "primary-1", ChainID: "GRPCHELD", ApiInterface: "grpc", NodeUrls: []common.NodeUrl{first}},

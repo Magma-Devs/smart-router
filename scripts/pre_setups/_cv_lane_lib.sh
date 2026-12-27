@@ -220,6 +220,8 @@ call() {
 }
 
 hdr() { grep -i "^router-cross-validation-$1:" "$HDR" | head -1 | tr -d '\r' | cut -d' ' -f2-; }
+# http_status : the HTTP status of the last call's reply, read from its status line in $HDR.
+http_status() { head -n1 "$HDR" | tr -d '\r' | cut -d' ' -f2; }
 cv_present() { grep -qi '^router-cross-validation-' "$HDR"; }
 count_csv() { printf '%s' "$1" | tr ',' '\n' | grep -c '[^[:space:]]' | tr -d ' '; }
 

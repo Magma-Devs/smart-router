@@ -343,21 +343,37 @@ func TestRESTRelay_Write_OtherBodies200_AreSuccesses(t *testing.T) {
 	}
 }
 
-// TestRESTRelay_Read_EmptyOrHTML200_StaysASuccess: the MAG-3971 rule is for writes only. A read's
-// HTML 2xx is read as today, and so is its empty 2xx.
-func TestRESTRelay_Read_EmptyOrHTML200_StaysASuccess(t *testing.T) {
-	for name, body := range map[string]string{
-		"empty": "",
-		"html":  "<html><body>Please enable cookies.</body></html>",
-	} {
-		t.Run(name, func(t *testing.T) {
-			const path = "/cosmos/base/tendermint/v1beta1/blocks/17"
-			result := sendRESTThroughMockUpstreamAt(t, common.ChainFamilyUnknown, http.MethodGet, path, nil, http.StatusOK, body)
+// TestRESTRelay_Read_HTMLOrEmpty200_IsTheAnswerUntilTheChainOptsIn: a read's HTML or empty 2xx is
+// its answer, as on main, on a chain that declared no plain_text: a chain can serve stored HTML. Once
+// the chain declares plain_text (MAG-5254 item 2), a 2xx that is not JSON on a read the list does not
+// name is not the node's answer: a node error at fault, so another provider is asked. The sender and
+// the results manager read it alike.
+func TestRESTRelay_Read_HTMLOrEmpty200_IsTheAnswerUntilTheChainOptsIn(t *testing.T) {
+	const path = "/cosmos/base/tendermint/v1beta1/blocks/17"
+	bodies := map[string]string{"empty": "", "html": "<html><body>Please enable cookies.</body></html>"}
 
+	for name, body := range bodies {
+		t.Run(name+" on a chain that declared nothing", func(t *testing.T) {
+			result := sendRESTThroughMockUpstreamAt(t, common.ChainFamilyUnknown, http.MethodGet, path, nil, http.StatusOK, body)
 			assert.Equal(t, http.StatusOK, result.StatusCode)
 			assert.False(t, result.IsNodeError)
 			assert.False(t, chainMessageCheck(t, http.MethodGet, path, nil, result),
-				"the results manager must file a read's 2xx as a success too")
+				"the results manager must file it as a success too")
+		})
+	}
+
+	common.RegisterChainPlainText("COSMOSHUB", &spectypes.ErrorsSection{SchemaVersion: 1, PlainText: []string{}}, true)
+	t.Cleanup(func() { common.RegisterChainPlainText("COSMOSHUB", nil, false) })
+	for name, body := range bodies {
+		t.Run(name+" on a chain that declared plain_text", func(t *testing.T) {
+			result := sendRESTThroughMockUpstreamAt(t, common.ChainFamilyUnknown, http.MethodGet, path, nil, http.StatusOK, body)
+			assert.Equal(t, http.StatusOK, result.StatusCode)
+			assert.True(t, result.IsNodeError)
+			assert.False(t, result.IsNonRetryable)
+			assert.True(t, result.IsNodeAtFault, "a reply in place of the answer is the provider's fault")
+			assert.False(t, relayProvesEndpointHealthy(result))
+			assert.True(t, chainMessageCheck(t, http.MethodGet, path, nil, result),
+				"the results manager files it as a node error too")
 		})
 	}
 }
@@ -740,8 +756,8 @@ func TestRESTRelay_501_NotImplemented_relayInnerDirect(t *testing.T) {
 	// relayInnerDirect's MarkUnhealthy/metrics blocks (guarded by
 	// `targetEndpoint != nil`) are skipped — smartRouterEndpointMetrics is never
 	// dereferenced, keeping the harness self-contained.
-	cswp := &routersession.ConsumerSessionsWithProvider{PublicAddress: "test-cosmos-lcd"}
-	session := &routersession.SingleConsumerSession{
+	cswp := &routersession.ProviderSessions{PublicAddress: "test-cosmos-lcd"}
+	session := &routersession.SingleSession{
 		Parent: cswp,
 		Connection: &routersession.DirectRPCSessionConnection{
 			DirectConnection: directConn,
@@ -803,8 +819,8 @@ func relayInnerDirectREST(t *testing.T, status int, body string) (*common.RelayR
 	nodeUrl := endpoint.NodeUrls[0]
 	directConn, err := routersession.NewDirectRPCConnection(ctx, nodeUrl, 5, "")
 	require.NoError(t, err)
-	session := &routersession.SingleConsumerSession{
-		Parent: &routersession.ConsumerSessionsWithProvider{PublicAddress: "test-rest"},
+	session := &routersession.SingleSession{
+		Parent: &routersession.ProviderSessions{PublicAddress: "test-rest"},
 		Connection: &routersession.DirectRPCSessionConnection{
 			DirectConnection: directConn,
 			EndpointAddress:  nodeUrl.Url,

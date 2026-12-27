@@ -95,3 +95,80 @@ func TestStickySession_TypedNilCacheIsSafe(t *testing.T) {
 		core.StickyPin{Provider: "node-a"}, time.Minute)
 	require.ErrorIs(t, err, performance.NotInitializedError)
 }
+
+// How long the registry still holds a claim, and whether a write created it, reach the session
+// manager's registry through the real hop: store, cache server, JSON wire, cache client, adapter
+// (MAG-4128). A pod trusts its copy of a claim for the remaining life it is handed here.
+func TestStickySession_TimeLeftAndCreatedReachTheRouter(t *testing.T) {
+	srv := cachetest.NewServer(t, cachetest.TTLs{Finalized: time.Hour, NonFinalized: time.Second, NodeErrors: time.Second})
+	podA := performance.NewCacheStickyStore(cachetest.Serve(t, srv))
+	podB := performance.NewCacheStickyStore(cachetest.Serve(t, srv))
+	ctx := context.Background()
+	const lifetime = 30 * time.Minute
+
+	winner, _, left, created, err := podA.PublishIfAbsent(ctx, "ETH1", "jsonrpc", "base", "digest-1", "node-a", 1, lifetime)
+	require.NoError(t, err)
+	require.Equal(t, "node-a", winner)
+	require.True(t, created, "pod A's write stored the claim")
+	require.Greater(t, left, lifetime-time.Minute)
+	require.LessOrEqual(t, left, lifetime)
+
+	// Pod B names the same upstream, and still created nothing.
+	winner, _, left, created, err = podB.PublishIfAbsent(ctx, "ETH1", "jsonrpc", "base", "digest-1", "node-a", 1, lifetime)
+	require.NoError(t, err)
+	require.Equal(t, "node-a", winner)
+	require.False(t, created)
+	require.Greater(t, left, lifetime-time.Minute)
+	require.LessOrEqual(t, left, lifetime)
+
+	_, _, left, found, err := podB.Fetch(ctx, "ETH1", "jsonrpc", "base", "digest-1")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Greater(t, left, lifetime-time.Minute)
+	require.LessOrEqual(t, left, lifetime)
+}
+
+// olderStickyServer is a cache server built before MAG-4128: its sticky replies carry neither the
+// remaining life nor whether the write created the claim.
+type olderStickyServer struct {
+	relaytypes.RelayerCacheServer
+}
+
+func (s olderStickyServer) GetStickySession(ctx context.Context, req *relaytypes.StickySessionGet) (*relaytypes.StickySessionReply, error) {
+	reply, err := s.RelayerCacheServer.GetStickySession(ctx, req)
+	if reply != nil {
+		reply.TtlMs, reply.Created = 0, false
+	}
+	return reply, err
+}
+
+func (s olderStickyServer) SetStickySession(ctx context.Context, req *relaytypes.StickySessionSet) (*relaytypes.StickySessionReply, error) {
+	reply, err := s.RelayerCacheServer.SetStickySession(ctx, req)
+	if reply != nil {
+		reply.TtlMs, reply.Created = 0, false
+	}
+	return reply, err
+}
+
+// During an upgrade a new router can sit in front of an older cache server. The claim itself
+// still arrives, with no remaining life: the session manager reads zero as "not reported" and
+// judges the claim by its epoch, as it did before the fields existed.
+func TestStickySession_AnOlderCacheServerReportsNoTimeLeft(t *testing.T) {
+	srv := cachetest.NewServer(t, cachetest.TTLs{Finalized: time.Hour, NonFinalized: time.Second, NodeErrors: time.Second})
+	pod := performance.NewCacheStickyStore(cachetest.Serve(t, olderStickyServer{srv}))
+	ctx := context.Background()
+
+	winner, epoch, left, created, err := pod.PublishIfAbsent(ctx, "ETH1", "jsonrpc", "base", "digest-1", "node-a", 4, 30*time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, "node-a", winner)
+	require.EqualValues(t, 4, epoch)
+	require.Zero(t, left)
+	require.False(t, created)
+
+	claimed, epoch, left, found, err := pod.Fetch(ctx, "ETH1", "jsonrpc", "base", "digest-1")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, "node-a", claimed)
+	require.EqualValues(t, 4, epoch)
+	require.Zero(t, left)
+}

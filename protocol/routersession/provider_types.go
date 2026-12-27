@@ -43,6 +43,27 @@ type RPCStaticProviderEndpoint struct {
 	// Empty means the provider belongs to the implicit common.DefaultProviderGroup; it has no effect unless a
 	// per-method policy sets a group-diversity requirement.
 	GroupLabel string `yaml:"group-label,omitempty" json:"group-label,omitempty" mapstructure:"group-label,omitempty"`
+	// KeyOwner says who can act when this provider refuses the router (HTTP 401, 402 or 403): magma,
+	// customer or unknown, the default when it is left out (rulebook Part I R-I, Metric; MAG-6269).
+	// It rides on the access_refused event and the refusal episode gauge, so whoever reads the alert
+	// knows whose key it is. It changes nothing in routing.
+	KeyOwner string `yaml:"key-owner,omitempty" json:"key-owner,omitempty" mapstructure:"key-owner,omitempty"`
+}
+
+// The values key-owner takes (rulebook Part I R-I, Metric: "magma|customer|unknown, default
+// unknown").
+const (
+	KeyOwnerMagma    = "magma"
+	KeyOwnerCustomer = "customer"
+	KeyOwnerUnknown  = "unknown"
+)
+
+// EffectiveKeyOwner is the provider's key-owner, unknown when it is left out.
+func (ext *RPCStaticProviderEndpoint) EffectiveKeyOwner() string {
+	if ext.KeyOwner == "" {
+		return KeyOwnerUnknown
+	}
+	return ext.KeyOwner
 }
 
 // ToBase returns the base RPCProviderEndpoint (for compatibility with existing code)
@@ -73,6 +94,11 @@ func (ext *RPCStaticProviderEndpoint) Validate() error {
 		if err := ext.NodeUrls[i].ValidateAcceptEncoding(); err != nil {
 			return fmt.Errorf("provider %s, node url %d: %w", ext.Name, i+1, err)
 		}
+	}
+	switch ext.KeyOwner {
+	case "", KeyOwnerMagma, KeyOwnerCustomer, KeyOwnerUnknown:
+	default:
+		return fmt.Errorf("provider %s: key-owner %q is not one of %s, %s or %s", ext.Name, ext.KeyOwner, KeyOwnerMagma, KeyOwnerCustomer, KeyOwnerUnknown)
 	}
 	return nil
 }

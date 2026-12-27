@@ -289,13 +289,13 @@ func subscribeXRPL(t *testing.T, manager *DirectWSSubscriptionManager, wsUID, id
 	return subscribeXRPLFrom(t, manager, "10.0.0.1", wsUID, id, params)
 }
 
-// subscribeXRPLFrom is subscribeXRPL from the client at consumerIp: a client of its own, each
+// subscribeXRPLFrom is subscribeXRPL from the client at clientIp: a client of its own, each
 // with its own share of the per-client cap on XRP Ledger subscriptions.
-func subscribeXRPLFrom(t *testing.T, manager *DirectWSSubscriptionManager, consumerIp, wsUID, id string, params interface{}) (*pairingtypes.RelayReply, <-chan *pairingtypes.RelayReply, error) {
+func subscribeXRPLFrom(t *testing.T, manager *DirectWSSubscriptionManager, clientIp, wsUID, id string, params interface{}) (*pairingtypes.RelayReply, <-chan *pairingtypes.RelayReply, error) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	return manager.StartSubscription(ctx, xrplRequest(t, "subscribe", id, params), "dapp", consumerIp, wsUID, nil)
+	return manager.StartSubscription(ctx, xrplRequest(t, "subscribe", id, params), "dapp", clientIp, wsUID, nil)
 }
 
 func nextPushTo(t *testing.T, pushes <-chan *pairingtypes.RelayReply) []byte {
@@ -357,9 +357,11 @@ func TestXRPLSubscription_IsServedAndNotBooked(t *testing.T) {
 	require.Equal(t, []string{node.URL()}, answered, "a served subscribe is scored as an answer")
 }
 
-// Nothing in an XRPL push says which subscription it is for, so two subscriptions that shared a
-// connection would each get the other's stream.
-func TestXRPLSubscription_EachSubscriptionGetsAConnectionOfItsOwn(t *testing.T) {
+// A stream subscription follows the streams it opened with, and a subscribe to a stream it does not
+// follow opens another, which follows that stream and the first one's (xrplStreamVersion). Each
+// client is still handed only the frames of its own stream, and the router knows each upstream
+// subscription by an id of its own.
+func TestXRPLSubscription_AStreamTheOpenSubscriptionDoesNotFollowOpensAnother(t *testing.T) {
 	withFreshRelayHoldoff(t)
 	node := newRippledNode(t)
 	manager := newXRPLManager(t, node, &tallyOptimizer{}, nil)
@@ -536,8 +538,9 @@ func TestXRPLSubscription_ParamsThatNameNothingAreNotSent(t *testing.T) {
 	}
 }
 
-// Each XRPL subscription takes a connection of its own, so a url serves as many at once as its pool
-// may open connections. The next is refused by the router itself, without asking the node, and is
+// An XRPL subscription no open one covers takes a connection of its own, so a url serves as many
+// such subscriptions at once as its pool may open connections. Here the second asks for a stream the
+// first does not follow. It is refused by the router itself, without asking the node, and is
 // not booked; the refusal names no node. Nothing is held against the url: selection leaves it out
 // while its pool stays full, and the url's relays and its chain tracker's poll go on.
 func TestXRPLSubscription_EveryConnectionTakenRefusesWithoutBooking(t *testing.T) {

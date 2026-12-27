@@ -36,22 +36,28 @@ func NewChainListener(
 	listenEndpoint *routersession.RPCEndpoint,
 	relaySender RelaySender,
 	healthReporter HealthReporter,
-	rpcConsumerLogs *metrics.RPCConsumerLogs,
+	rpcLogs *metrics.RPCLogs,
 	chainParser ChainParser,
 	refererData *RefererData,
 	wsSubscriptionManager WSSubscriptionManager,
 ) (ChainListener, error) {
 	switch listenEndpoint.ApiInterface {
 	case spectypes.APIInterfaceJsonRPC:
-		return NewJrpcChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcConsumerLogs, refererData, wsSubscriptionManager), nil
+		return NewJrpcChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcLogs, refererData, wsSubscriptionManager), nil
 	case spectypes.APIInterfaceTendermintRPC:
-		return NewTendermintRpcChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcConsumerLogs, refererData, wsSubscriptionManager), nil
+		return NewTendermintRpcChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcLogs, refererData, wsSubscriptionManager), nil
 	case spectypes.APIInterfaceRest:
-		return NewRestChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcConsumerLogs), nil
+		listener := NewRestChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcLogs)
+		if restParser, ok := chainParser.(interface {
+			MethodRefusal(method, path string) error
+		}); ok {
+			listener.methodRefusal = restParser.MethodRefusal
+		}
+		return listener, nil
 	case spectypes.APIInterfaceGrpc:
-		return NewGrpcChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcConsumerLogs, chainParser), nil
+		return NewGrpcChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcLogs, chainParser), nil
 	case spectypes.APIInterfaceGraphQL:
-		return NewGraphQLChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcConsumerLogs), nil
+		return NewGraphQLChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcLogs), nil
 	}
 	return nil, fmt.Errorf("chainListener for apiInterface (%s) not found", listenEndpoint.ApiInterface)
 }
@@ -156,7 +162,7 @@ type GRPCSubscriptionManager interface {
 	// see grpcproxy.StreamResponse.Metadata.
 	//
 	// err is for the router's log and relay_end: the client gets the listener's own
-	// status (grpcSubscriptionStartStatus). A subscription turned away at a limit wraps
+	// status (grpcSubscriptionStartReply). A subscription turned away at a limit wraps
 	// ErrSubscriptionLimitReached. A request the method's input message does not read wraps
 	// ErrSubscriptionRequestNotValidJSON, or ErrSubscriptionRequestDoesNotDecode for a binary one,
 	// and a method the node does not describe as server-streaming wraps
@@ -165,7 +171,7 @@ type GRPCSubscriptionManager interface {
 		ctx context.Context,
 		chainMessage ChainMessage,
 		dappID string,
-		consumerIp string,
+		clientIp string,
 		connectionUniqueId string,
 		metricsData *metrics.RelayMetrics,
 	) (firstReply *pairingtypes.RelayReply, repliesChan <-chan *pairingtypes.RelayReply, err error)
@@ -175,7 +181,7 @@ type GRPCSubscriptionManager interface {
 
 	// ClientKey builds the key that StartSubscription and UnsubscribeAll agree on,
 	// so the listener never has to reproduce the manager's key format.
-	ClientKey(dappID, consumerIp, connectionUniqueId string) string
+	ClientKey(dappID, clientIp, connectionUniqueId string) string
 }
 
 // SubscriptionRefusedByRouter is what a WSSubscriptionManager returns for a subscribe or an
@@ -267,7 +273,7 @@ type RelaySender interface {
 		req string,
 		connectionType string,
 		dappID string,
-		consumerIp string,
+		clientIp string,
 		analytics *metrics.RelayMetrics,
 		metadataValues []pairingtypes.Metadata,
 	) (*common.RelayResult, error)
@@ -277,7 +283,7 @@ type RelaySender interface {
 		req string,
 		connectionType string,
 		dappID string,
-		consumerIp string,
+		clientIp string,
 		metadata []pairingtypes.Metadata,
 	) (ProtocolMessage, error)
 	SendParsedRelay(
@@ -295,8 +301,17 @@ type RelayRejectionReporter interface {
 	ReportRejectedRelay(ctx context.Context, start time.Time, dappID string, err error)
 }
 
+// ClientRateLimitReporter is implemented by a relay sender that counts each request the router
+// refuses because its client is over the router's own rate limit: a WebSocket frame over its
+// connection's limit (WebSocketRateLimit, or the WebSocketRateLimitHeader the connection opened with),
+// answered with the rate-limit error and never parsed. dappID is the customer id the frame's
+// connection came with.
+type ClientRateLimitReporter interface {
+	ReportClientRateLimited(dappID string)
+}
+
 type ChainListener interface {
-	Serve(ctx context.Context, cmdFlags common.ConsumerCmdFlags)
+	Serve(ctx context.Context, cmdFlags common.CmdFlags)
 	GetListeningAddress() string
 	Shutdown(ctx context.Context) error
 }

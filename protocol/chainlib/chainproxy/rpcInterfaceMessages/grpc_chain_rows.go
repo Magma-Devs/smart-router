@@ -15,14 +15,20 @@ import (
 type grpcChainRows struct {
 	// writeMethod is the chain's gRPC write, without the leading slash.
 	writeMethod string
-	// writeCopy reads one copy's error reply to the write: the node's status and message.
-	writeCopy func(code uint32, message string) GRPCWriteCopy
+	// writeCopy reads one copy's error reply to the write: the node's status and message. known is
+	// false for a reply the list does not read, which keeps the status table's reading.
+	writeCopy func(code uint32, message string) (reading GRPCWriteCopy, known bool)
+	// readsEveryCopy is a list that reads every copy of the write: each status, and a success as
+	// accepted (Sui's). A list that reads some statuses only (the Cosmos SDK's) leaves every other
+	// copy, a success included, to the readers the write has without it (IsChainListWrite).
+	readsEveryCopy bool
 }
 
 // grpcChainFamilyRows are the chains that have a gRPC list, keyed by the error registry's families,
 // as graphQLChainFamilyRows is for GraphQL.
 var grpcChainFamilyRows = map[common.ChainFamily]*grpcChainRows{
-	common.ChainFamilySui: &suiGRPCRows,
+	common.ChainFamilySui:       &suiGRPCRows,
+	common.ChainFamilyCosmosSDK: &cosmosGRPCRows,
 }
 
 // GRPCWriteOutcome is what one copy of a write tells about the transaction (Part I R-L, verdict per
@@ -72,36 +78,55 @@ func (gm *GrpcMessage) SetChainFamily(family common.ChainFamily) {
 	gm.chainRows = grpcChainFamilyRows[family]
 }
 
+// listWrite is the chain's gRPC list when the request is the list's write, nil for any other request
+// and on a chain with no list.
+func (gm *GrpcMessage) listWrite() *grpcChainRows {
+	if gm == nil || gm.chainRows == nil || strings.TrimPrefix(gm.Path, "/") != gm.chainRows.writeMethod {
+		return nil
+	}
+	return gm.chainRows
+}
+
 // IsChainListWrite reports whether the request is its chain's gRPC write, on a chain whose list reads
-// each copy of it.
+// each copy of it (readsEveryCopy): relay_end records each copy's outcome by the list, and the write's
+// reply checks and budget are the chain's. A Cosmos SDK chain's BroadcastTx is not one: its list reads
+// one kind of status, and every other copy keeps the readers it has without the list.
 func (gm *GrpcMessage) IsChainListWrite() bool {
-	return gm != nil && gm.chainRows != nil && strings.TrimPrefix(gm.Path, "/") == gm.chainRows.writeMethod
+	rows := gm.listWrite()
+	return rows != nil && rows.readsEveryCopy
 }
 
 // WriteCopy reads one copy's error reply to the chain's write: the node's status and message. known
-// is false for any other request, and on a chain with no gRPC list.
+// is false for any other request, on a chain with no gRPC list, and for a reply the chain's list does
+// not read, which the status table reads.
 func (gm *GrpcMessage) WriteCopy(code uint32, message string) (GRPCWriteCopy, bool) {
-	if !gm.IsChainListWrite() {
+	rows := gm.listWrite()
+	if rows == nil {
 		return GRPCWriteCopy{}, false
 	}
-	return gm.chainRows.writeCopy(code, message), true
+	return rows.writeCopy(code, message)
 }
 
 // WriteCopyOfReply is WriteCopy for a copy as the relay recorded it: a node error's JSON (status and
-// message), or the reply of a copy that succeeded, which is accepted. known is false as for WriteCopy,
-// and for an error reply that is not the router's JSON.
+// message), or the reply of a copy that succeeded, which a list that reads every copy reads as
+// accepted. known is false as for WriteCopy, for an error reply that is not the router's JSON, and for
+// a success on a list that does not read every copy.
 func (gm *GrpcMessage) WriteCopyOfReply(data []byte, isNodeError bool) (GRPCWriteCopy, bool) {
-	if !gm.IsChainListWrite() {
+	rows := gm.listWrite()
+	if rows == nil {
 		return GRPCWriteCopy{}, false
 	}
 	if !isNodeError {
+		if !rows.readsEveryCopy {
+			return GRPCWriteCopy{}, false
+		}
 		return GRPCWriteCopy{Outcome: GRPCWriteAccepted}, true
 	}
 	var reply grpcNodeErrorReply
 	if json.Unmarshal(data, &reply) != nil || reply.ErrorCode == 0 {
 		return GRPCWriteCopy{}, false
 	}
-	return gm.chainRows.writeCopy(reply.ErrorCode, reply.ErrorMessage), true
+	return rows.writeCopy(reply.ErrorCode, reply.ErrorMessage)
 }
 
 // ChainRowVerdict is the verdict the chain's list files a node error reply of this request under, or

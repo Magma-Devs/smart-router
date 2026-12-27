@@ -39,6 +39,7 @@ const (
 // configFlagVisibility classifies every flag of the rpcsmartrouter command. A flag missing here is
 // written nowhere, and TestConfigEffective_EveryFlagIsClassified fails until it is classified.
 var configFlagVisibility = map[string]flagVisibility{
+	"additional-cache-metrics":                       flagWritten,
 	"allow-insecure-provider-dialing":                flagWritten,
 	"ban-duration-for-websocket-rate-limit-exceeded": flagWritten,
 	"batch-node-error-on-any":                        flagWritten,
@@ -51,6 +52,8 @@ var configFlagVisibility = map[string]flagVisibility{
 	"cdn-cache-duration":                             flagWritten,
 	"chain-tracker-idle-after":                       flagWritten,
 	"chain-tracker-idle-poll-interval":               flagWritten,
+	"chain-tracker-park-backups-after":               flagWritten,
+	"chain-tracker-park-poll-interval":               flagWritten,
 	"chain-tracker-poll-divisor":                     flagWritten,
 	"consistency-block-gap-factor":                   flagWritten,
 	"cors-credentials":                               flagWritten,
@@ -68,6 +71,8 @@ var configFlagVisibility = map[string]flagVisibility{
 	"epoch-duration":                                 flagWritten,
 	"github-token":                                   flagWithheld,
 	"gitlab-token":                                   flagWithheld,
+	"inflight-merge":                                 flagWritten,
+	"inflight-merge-wait":                            flagWritten,
 	"limit-parallel-websocket-connections-per-ip":    flagWritten,
 	"limit-websocket-connection-idle-time":           flagWritten,
 	"log-format":                                     flagWritten,
@@ -97,6 +102,7 @@ var configFlagVisibility = map[string]flagVisibility{
 	"qos-sync-weight":                                flagWritten,
 	"rate-limit-websocket-requests-per-connection":   flagWritten,
 	"read-your-writes-window":                        flagWritten,
+	"refusal-episode-quiet-window":                   flagWritten,
 	"relays-health-enable":                           flagWritten,
 	"relays-health-interval":                         flagWritten,
 	"relays-health-unhealthy-interval":               flagWritten,
@@ -137,6 +143,8 @@ var configFlagVisibility = map[string]flagVisibility{
 	"use-static-spec":                                flagWithheld,
 	"verification-retry-delay":                       flagWritten,
 	"verification-retry-max-delay":                   flagWritten,
+	"verifications-interval":                         flagWritten,
+	"verifications-jitter":                           flagWritten,
 	"websocket-keep-alive-interval":                  flagWritten,
 	"websocket-trusted-proxies":                      flagWritten,
 	"websocket-upstream-connections-per-url":         flagWritten,
@@ -174,6 +182,8 @@ var configFlagsFromCommandLine = map[string]bool{
 	"test-mode":                                    true,
 	"verification-retry-delay":                     true,
 	"verification-retry-max-delay":                 true,
+	"verifications-interval":                       true,
+	"verifications-jitter":                         true,
 }
 
 // configEffective is the event's body. Every field is built from allowlisted values: no url, path,

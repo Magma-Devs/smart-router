@@ -37,7 +37,7 @@ func (s *endpointObservationStore) set(key string, block int64, podID string, tt
 	if block <= 0 {
 		return false
 	}
-	_, applied := s.put(key, endpointObservation{block: block, podID: podID}, ttl,
+	_, _, applied := s.put(key, endpointObservation{block: block, podID: podID}, ttl,
 		func(live endpointObservation) bool { return block < live.block })
 	return applied
 }
@@ -45,7 +45,7 @@ func (s *endpointObservationStore) set(key string, block int64, podID string, tt
 // get returns the live observation's block, publisher, and age on this clock. Found is false
 // when nothing was published or the entry expired (expired entries are dropped on read).
 func (s *endpointObservationStore) get(key string) (block int64, podID string, age time.Duration, found bool) {
-	obs, age, found := s.expiringMap.get(key)
+	obs, age, _, found := s.expiringMap.get(key)
 	return obs.block, obs.podID, age, found
 }
 

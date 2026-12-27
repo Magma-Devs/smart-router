@@ -118,6 +118,10 @@ var canonicalAliases = map[string]LabelAlias{
 	"smartrouter_requests_success_total":                        AliasEndpointID,
 	"smartrouter_requests_total":                                AliasEndpointID,
 	"smartrouter_requests_write_total":                          AliasEndpointID,
+	"smartrouter_upstream_subscription_notifications_total":     AliasEndpointID,
+	"smartrouter_upstream_subscriptions_active":                 AliasEndpointID,
+	"smartrouter_provider_access_refused_total":                 AliasProviderEndpointID,
+	"smartrouter_provider_refusal_episode":                      AliasProviderEndpointID,
 	"smartrouter_provider_verification_check_failures_total":    AliasProviderEndpointID,
 	"smartrouter_provider_verification_failed":                  AliasProviderEndpointID,
 	"smartrouter_spec_errors_section_dropped_total":             AliasSpec,
@@ -154,6 +158,12 @@ func TestCanonicalLabels_AddNoSeries(t *testing.T) {
 			failure := ProviderVerificationFailure{Scope: VerificationScopeProvider, Check: "connect"}
 			m.CountVerificationCheckFailure(spec, "jsonrpc", provider, "static", failure)
 			m.SetProviderVerificationFailures(spec, "jsonrpc", provider, "static", []ProviderVerificationFailure{failure})
+			for _, source := range []string{"client", "probe"} {
+				m.RecordProviderAccessRefused(spec, "jsonrpc", provider, "https://"+provider+".example/key", source, "403")
+			}
+			m.SetProviderRefusalEpisode(spec, "jsonrpc", provider, "magma", true, true)
+			m.SetUpstreamSubscriptionActive(spec, "jsonrpc", provider, true)
+			m.CountUpstreamSubscriptionNotification(spec, "jsonrpc", provider)
 		}
 		m.SetSpecPolicyFallback(spec, "jsonrpc", []string{"schema_unknown", "rule_violation"}, "rule_violation")
 	}

@@ -1,10 +1,12 @@
 package rpcsmartrouter
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -18,7 +20,6 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/relayprotocol"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
-	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
@@ -114,6 +115,8 @@ func TestReadJSONRPCAnswer(t *testing.T) {
 		alreadyKnown    = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"already known"}}`
 		bitcoinInChain  = `{"result":null,"error":{"code":-27,"message":"Transaction already in block chain"},"id":1}`
 		invalidParams   = `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid argument 0: hex string has odd length"}}`
+		unread          = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"payload refused upstream"}}`
+		parseError      = `{"jsonrpc":"2.0","id":1,"error":{"code":-32700,"message":"Parse error"}}`
 	)
 	cosmos := common.ChainFamilyCosmosSDK
 	evm, bitcoin, xrp, solana := common.ChainFamilyEVM, common.ChainFamilyBitcoin, common.ChainFamilyXRP, common.ChainFamilySolana
@@ -162,6 +165,19 @@ func TestReadJSONRPCAnswer(t *testing.T) {
 		{"-32601 under a 404", evm, http.StatusNotFound, noMethod, false, verdict},
 		{"-32601 under a 405", evm, http.StatusMethodNotAllowed, noMethod, false, verdict},
 		{"-32601 under a 503", evm, http.StatusServiceUnavailable, noMethod, false, verdict},
+		// A verdict only the status gave is not the node's answer (MAG-5248): -32000 has no row, so a
+		// status row named the verdict, and a non-2xx copy other than a 401, 402, 403 or 429 may have
+		// run. A row that reads the body still decides under the same statuses.
+		{"an error no row reads under a 413", evm, http.StatusRequestEntityTooLarge, unread, false, not},
+		{"an error no row reads under a 404", evm, http.StatusNotFound, unread, false, not},
+		{"an error no row reads under a 405", evm, http.StatusMethodNotAllowed, unread, false, not},
+		{"the caller's invalid params under a 413", evm, http.StatusRequestEntityTooLarge, invalidParams, false, verdict},
+		// A node's -32700 (MAG-5248 item 4, C3): the node could not parse the write, so it did not run it.
+		{"a node's -32700 under a 400", evm, http.StatusBadRequest, parseError, false, verdict},
+		{"a node's -32700 under a 503", evm, http.StatusServiceUnavailable, parseError, false, verdict},
+		// A 3xx to a write copy may have run, whatever its body (rulebook R-A).
+		{"-32601 under a 307", evm, http.StatusTemporaryRedirect, noMethod, false, not},
+		{"a slot-already-used reply under a 308", evm, http.StatusPermanentRedirect, ethNonce, true, not},
 		{"a string error under a 200", evm, http.StatusOK, stringError, false, not},
 		{"a JSON-RPC error under a 401", evm, http.StatusUnauthorized, ethNonce, false, not},
 		{"a JSON-RPC error under a 402", evm, http.StatusPaymentRequired, ethNonce, false, not},
@@ -201,6 +217,25 @@ func TestBase58(t *testing.T) {
 	}
 	_, err := base58Decode("0OIl")
 	require.ErrorIs(t, err, errNotBase58)
+}
+
+// base58Decode reads a text of up to base58MaxTextLength characters, longer than any it is given, and
+// refuses a longer one. The longest it is given is a Solana transaction: 1232 bytes take at most 1683
+// characters in base58, agave's MAX_BASE58_SIZE (its golden test encodes 1232 bytes of 0xff).
+func TestBase58DecodeReadsUpToBase58MaxTextLength(t *testing.T) {
+	longestTransaction := base58Encode(bytes.Repeat([]byte{0xff}, 1232))
+	require.Len(t, longestTransaction, 1683, "agave's MAX_BASE58_SIZE")
+	decoded, err := base58Decode(longestTransaction)
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte{0xff}, 1232), decoded)
+
+	longest := strings.Repeat("z", base58MaxTextLength)
+	decoded, err = base58Decode(longest)
+	require.NoError(t, err)
+	require.Equal(t, longest, base58Encode(decoded))
+
+	_, err = base58Decode(longest + "z")
+	require.ErrorIs(t, err, errBase58TooLong)
 }
 
 // Solana's compact-u16: seven bits a byte, low bits first, at most three bytes.
@@ -247,10 +282,10 @@ func TestWriteTxHash_BatchHasNone(t *testing.T) {
 	server := &RPCSmartRouterServer{listenEndpoint: &routersession.RPCEndpoint{ChainID: tc.chainID, ApiInterface: tc.apiInterface}}
 	protocolMessage := parsedWrite(t, tc, chainParser)
 	require.True(t, protocolMessage.IsBatch())
-	require.Empty(t, server.writeTxHash(protocolMessage))
+	require.Empty(t, server.writeTxHash(protocolMessage, nil))
 
 	single := writeInterfaceCases[0]
-	require.Equal(t, "0x5fe7f977e71dba2ea1a68e21057beebb9be2ac30c6410aa38d4f3fbe41dcffd2", server.writeTxHash(parsedWrite(t, single, chainParser)),
+	require.Equal(t, "0x5fe7f977e71dba2ea1a68e21057beebb9be2ac30c6410aa38d4f3fbe41dcffd2", server.writeTxHash(parsedWrite(t, single, chainParser), nil),
 		"keccak-256 of the raw transaction 0x01")
 	require.Empty(t, requestGUID(context.Background()))
 }
@@ -307,10 +342,10 @@ func TestWriteTxHash_EVMRawTransactionVariants(t *testing.T) {
 	write := parsedWrite(t, tc, chainParser)
 	const keccakOf01 = "0x5fe7f977e71dba2ea1a68e21057beebb9be2ac30c6410aa38d4f3fbe41dcffd2"
 	for name := range evmRawTxMethods {
-		require.Equal(t, keccakOf01, server.writeTxHash(renamedWrite{write, name}), name)
+		require.Equal(t, keccakOf01, server.writeTxHash(renamedWrite{write, name}, nil), name)
 	}
 	for _, name := range []string{"eth_sendRawTransactions", "eth_sendTransaction", "quai_sendRawTransaction"} {
-		require.Empty(t, server.writeTxHash(renamedWrite{write, name}), name)
+		require.Empty(t, server.writeTxHash(renamedWrite{write, name}, nil), name)
 	}
 }
 
@@ -325,7 +360,7 @@ func TestWriteTxHash_IsTheHashTheNodesReport(t *testing.T) {
 	hashOf := func(raw string) string {
 		write := tc
 		write.body = `{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["` + raw + `"],"id":1}`
-		return server.writeTxHash(parsedWrite(t, write, chainParser))
+		return server.writeTxHash(parsedWrite(t, write, chainParser), nil)
 	}
 	for _, vector := range rywGethVectors {
 		require.Equal(t, vector.hash, hashOf(vector.raw), vector.name)
@@ -410,7 +445,7 @@ func TestWriteTxHash_ZKsyncEIP712TransactionHasNone(t *testing.T) {
 	hashOf := func(raw string) string {
 		write := tc
 		write.body = `{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["` + raw + `"],"id":1}`
-		return server.writeTxHash(parsedWrite(t, write, chainParser))
+		return server.writeTxHash(parsedWrite(t, write, chainParser), nil)
 	}
 	require.Empty(t, hashOf(zkSyncEraEIP712Raw))
 	require.Equal(t, zkSyncEraEIP1559Hash, hashOf(zkSyncEraEIP1559Raw), "an EIP-1559 transaction on ZKsync Era")
@@ -436,6 +471,7 @@ func TestReadInBatchReply(t *testing.T) {
 		message    string
 	}{
 		{"not sent: the named provider cannot be asked", notSent, fmt.Errorf("pin: %w", routersession.SelectedProviderUnavailableError), 0, chainlib.RouterReplyProviderUnavailable, "The selected provider cannot be asked."},
+		{"not sent: the named provider is one the request blocks", notSent, fmt.Errorf("pin: %w", routersession.SelectedProviderAlreadyFailedError), 0, chainlib.RouterReplyProviderUnavailable, "The selected provider cannot be asked."},
 		{"not sent: no provider serves the request", notSent, fmt.Errorf("pairing: %w", routersession.PairingListEmptyError), 0, chainlib.RouterReplyNoProviders, "No provider can serve this request."},
 		{"not sent: every copy failed before it left the router", notSent, errors.New("connection refused"), 2, chainlib.RouterReplyNoProviderAnswer, "No provider answered this request."},
 		{"unknown, whatever the cause", unknown, fmt.Errorf("pin: %w", routersession.SelectedProviderUnavailableError), 0, chainlib.RouterReplyNoProviderAnswer, "No provider answered this request."},
@@ -446,27 +482,4 @@ func TestReadInBatchReply(t *testing.T) {
 			require.Equal(t, c.message, message)
 		})
 	}
-}
-
-// A request of a batch is read as the listener reads it: a read is a read, and a write, or a request
-// the parser cannot read, is a write, whose reply tells the caller to look the transaction up rather
-// than that nothing happened.
-func TestBatchRequestIsWrite(t *testing.T) {
-	srv := &RPCSmartRouterServer{chainParser: relayEndSpecParser(t, "ETH1", spectypes.APIInterfaceJsonRPC)}
-	relayData := &pairingtypes.RelayPrivateData{ConnectionType: http.MethodPost}
-	for _, c := range []struct {
-		name, request string
-		write         bool
-	}{
-		{"a read", `{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`, false},
-		{"a write", `{"jsonrpc":"2.0","id":2,"method":"eth_sendRawTransaction","params":["0x01"]}`, true},
-		{"a method the spec does not declare, which the listener reads as no write", `{"jsonrpc":"2.0","id":3,"method":"eth_noSuchMethod","params":[]}`, false},
-		{"a request that does not parse", `{"jsonrpc":`, true},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			require.Equal(t, c.write, srv.batchRequestIsWrite(relayData, []byte(c.request)))
-		})
-	}
-	require.True(t, srv.batchRequestIsWrite(nil, []byte(`{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`)),
-		"with no request data to read it by, a request counts as a write")
 }

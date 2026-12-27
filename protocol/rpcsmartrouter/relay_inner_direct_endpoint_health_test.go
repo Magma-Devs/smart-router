@@ -25,18 +25,17 @@ import (
 // neither direction.
 
 // benchAfter pins the disable threshold for one test and restores it. Low, so a case can cross the
-// threshold in a readable number of relays.
+// threshold in a readable number of relays. It goes through the threshold's atomic override, never
+// the var: a relay goroutine an earlier test left running may still read the threshold.
 func benchAfter(t *testing.T, value uint64) {
 	t.Helper()
-	original := routersession.MaxConsecutiveConnectionAttempts
-	t.Cleanup(func() { routersession.MaxConsecutiveConnectionAttempts = original })
-	routersession.MaxConsecutiveConnectionAttempts = value
+	t.Cleanup(routersession.SwapBenchAfterForTest(value))
 }
 
 // directRelayHarness wires one endpoint to one upstream through the real relay path.
 type directRelayHarness struct {
 	rpcss    *RPCSmartRouterServer
-	session  *routersession.SingleConsumerSession
+	session  *routersession.SingleSession
 	endpoint *routersession.Endpoint
 	// lostBroadcast is handed to relayInnerDirect as is; nil is a relay outside a broadcast.
 	lostBroadcast func(answeredWithNodeError bool) bool
@@ -68,6 +67,14 @@ func (h *directRelayHarness) relay(t *testing.T, hasNodeError bool, message stri
 	return h.endpoint.ConnectionRefusals, h.endpoint.IsEnabled()
 }
 
+// ofProvider gives the harness's endpoint to the provider name and returns the harness. A harness's
+// provider is "upstream-under-test" unless named: two harnesses are then two urls of one provider,
+// and an answer from one settles none of the other's held read faults (readFaultHolder).
+func (h *directRelayHarness) ofProvider(name string) *directRelayHarness {
+	h.session.Parent.PublicAddress = name
+	return h
+}
+
 func newDirectRelayHarness(t *testing.T, status int, body string) *directRelayHarness {
 	t.Helper()
 	return newDirectRelayHarnessServing(t, func(w http.ResponseWriter, r *http.Request) {
@@ -93,7 +100,7 @@ func newDirectRelayHarnessServing(t *testing.T, handler http.HandlerFunc) *direc
 		Enabled:           true,
 		DirectConnections: []routersession.DirectRPCConnection{directConn},
 	}
-	cswp := &routersession.ConsumerSessionsWithProvider{
+	cswp := &routersession.ProviderSessions{
 		PublicAddress: "upstream-under-test",
 		PairingEpoch:  100,
 		Endpoints:     []*routersession.Endpoint{endpoint},
@@ -105,7 +112,7 @@ func newDirectRelayHarnessServing(t *testing.T, handler http.HandlerFunc) *direc
 		rpcss: &RPCSmartRouterServer{
 			listenEndpoint: &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
 		},
-		session: &routersession.SingleConsumerSession{
+		session: &routersession.SingleSession{
 			Parent: cswp,
 			Connection: &routersession.DirectRPCSessionConnection{
 				DirectConnection: directConn,

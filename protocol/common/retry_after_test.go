@@ -1,6 +1,7 @@
 package common
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -9,6 +10,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func hdr(v string) http.Header {
@@ -160,4 +163,37 @@ func TestWithRetryAfter_PreservesTheSentinel(t *testing.T) {
 		require.Contains(t, enriched.Error(), "upstream eth-mainnet")
 		require.Contains(t, enriched.Error(), "retry after 1m0s")
 	})
+}
+
+// RefusedForRate is the one question the client relay path and the router's own head reads ask:
+// a typed 429 in either shape, or a server's HTTP/2 ENHANCE_YOUR_CALM, which carries no status
+// (MAG-5866). Any other connection fault is not, and neither is grpc-go's text for the frame on its
+// own: the gRPC client reads its status before any caller asks this. A gRPC call the server cut off
+// this way, a reply lost on a stream it took, is a rate refusal, so the router's own gRPC head reads
+// hold the url off on it too (MAG-5865).
+func TestRefusedForRate(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"the 429 sentinel", StatusCodeError429, true},
+		{"a typed 429 with a wait", RateLimited(errors.New("json-rpc error 429"), time.Minute), true},
+		{"a 429 wrapped by a sender", fmt.Errorf("send failed: %w", RateLimited(nil, 0)), true},
+		{"a stream reset with ENHANCE_YOUR_CALM", errors.New(`Post "https://node.example/": stream error: stream ID 3; ENHANCE_YOUR_CALM; received from peer`), true},
+		{"a GOAWAY with ENHANCE_YOUR_CALM that closed the connection", errors.New(`http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=ENHANCE_YOUR_CALM, debug=""`), true},
+		{"a GOAWAY with ENHANCE_YOUR_CALM for a stream never received", errors.New(`Post "https://node.example/": http2: Transport received GOAWAY from server ErrCode:ENHANCE_YOUR_CALM`), true},
+		{"any other GOAWAY", errors.New(`http2: server sent GOAWAY and closed the connection; ErrCode=NO_ERROR, debug=""`), false},
+		{"a connection refused", errors.New("dial tcp 10.0.0.1:443: connect: connection refused"), false},
+		{"a deadline", context.DeadlineExceeded, false},
+		{"grpc-go's words for the frame", errors.New(`rpc error: code = Unavailable desc = received prior goaway: code: ENHANCE_YOUR_CALM, debug data: "too_many_pings"`), false},
+		{"a gRPC call whose stream the server reset with ENHANCE_YOUR_CALM", NewGRPCReplyLostError(status.Error(codes.ResourceExhausted, "stream terminated by RST_STREAM with error code: ENHANCE_YOUR_CALM")), true},
+		{"a gRPC call cut off by a GOAWAY with ENHANCE_YOUR_CALM, wrapped by a sender", fmt.Errorf("send failed: %w", NewGRPCReplyLostError(status.Error(codes.Unavailable, `closing transport due to: connection error: desc = "error reading from server: EOF", received prior goaway: code: ENHANCE_YOUR_CALM, debug data: "too_many_pings"`))), true},
+		{"a gRPC call cut off by any other GOAWAY", NewGRPCReplyLostError(status.Error(codes.Unavailable, `closing transport due to: connection error: desc = "error reading from server: EOF", received prior goaway: code: NO_ERROR`)), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, RefusedForRate(tc.err))
+		})
+	}
 }

@@ -103,3 +103,13 @@ func (p Policy) ForRelayEntry(finalized, isNodeError bool, averageBlockTime time
 	}
 	return p.ForChain(averageBlockTime)
 }
+
+// KeptFor is the lifetime of an entry the policy gives ttl and whose writer asks for keepFor
+// (RelayCacheSet.KeepFor). The ask only ever lengthens a lifetime, and never past Finalized, the
+// longest any answer is kept: a writer cannot make an entry permanent or outlive the settled ones.
+func (p Policy) KeptFor(ttl, keepFor time.Duration) time.Duration {
+	if keepFor <= 0 {
+		return ttl
+	}
+	return max(ttl, min(keepFor, p.Finalized))
+}

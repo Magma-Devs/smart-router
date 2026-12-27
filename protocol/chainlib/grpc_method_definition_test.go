@@ -13,6 +13,7 @@ import (
 	"github.com/jhump/protoreflect/desc"
 	"github.com/jhump/protoreflect/grpcreflect"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/grpcproxy/dyncodec"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -343,4 +344,25 @@ func TestAdmit_AnAddOnCheckThatCannotRunCostsOnlyItsAddOn(t *testing.T) {
 		require.True(t, admission.URLHeld(0), "%s that cannot run holds the url", name)
 		require.True(t, admission.AwaitsDefinition(), name)
 	}
+}
+
+// A client request whose block the parser cannot read for want of a method definition is reported
+// once, with its reason, however many times its block is parsed (MAG-4563).
+func TestGrpcMessage_UnreadBlockIsReportedOncePerRequest(t *testing.T) {
+	parser, err := NewGrpcChainParser()
+	require.NoError(t, err)
+	var reasons []string
+	parser.SetUnreadBlockObserver(func(reason string) { reasons = append(reasons, reason) })
+
+	registry := dyncodec.NewRegistry(dyncodec.NewSnapshotRemote(nil))
+	message := rpcInterfaceMessages.GrpcMessage{
+		Msg:           []byte{0x08, 0x01},
+		Path:          "bank.Query/Params",
+		Registry:      registry,
+		Codec:         dyncodec.NewCodec(registry),
+		OnUnreadBlock: parser.unreadBlockOnce(),
+	}
+	require.Nil(t, message.GetParams())
+	require.Nil(t, message.GetParams())
+	require.Equal(t, []string{dyncodec.UnreadBlockNoSnapshot}, reasons, "no snapshot held, reported once")
 }

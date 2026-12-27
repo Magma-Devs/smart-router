@@ -29,7 +29,7 @@ func TestRestChainListener_LeadingSlashesCollapseBeforeTheRelay(t *testing.T) {
 	defer cancel()
 
 	stub := newRestHealthRelay()
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	endpoint := &routersession.RPCEndpoint{
 		NetworkAddress:  "127.0.0.1:0",
@@ -38,7 +38,7 @@ func TestRestChainListener_LeadingSlashesCollapseBeforeTheRelay(t *testing.T) {
 		HealthCheckPath: common.DEFAULT_HEALTH_PATH,
 	}
 	listener := NewRestChainListener(ctx, endpoint, stub, alwaysHealthyReporter{}, logger)
-	go listener.Serve(ctx, common.ConsumerCmdFlags{})
+	go listener.Serve(ctx, common.CmdFlags{})
 	require.Eventually(t, func() bool { return listener.GetListeningAddress() != "" }, 3*time.Second, 20*time.Millisecond,
 		"listener never reported a listening address")
 	addr := listener.GetListeningAddress()
@@ -55,6 +55,10 @@ func TestRestChainListener_LeadingSlashesCollapseBeforeTheRelay(t *testing.T) {
 		// Only the leading slashes collapse; a host-shaped first segment is still path text.
 		{http.MethodPost, "//127.0.0.1:9/cosmos/tx/v1beta1/txs", "/127.0.0.1:9/cosmos/tx/v1beta1/txs?"},
 		{http.MethodGet, "/cosmos/bank/v1beta1/balances/addr1", "/cosmos/bank/v1beta1/balances/addr1?"},
+		// The listener hands the relay the path as the client wrote it, an encoded slash included, in
+		// either case: the sender sends it to the node so (rulebook Part V §2.2, MAG-5259).
+		{http.MethodGet, "/cosmos/bank/v1beta1/denoms_metadata/ibc%2F27394FB0", "/cosmos/bank/v1beta1/denoms_metadata/ibc%2F27394FB0?"},
+		{http.MethodGet, "/cosmos/bank/v1beta1/denoms_metadata/ibc%2f27394FB0?x=1", "/cosmos/bank/v1beta1/denoms_metadata/ibc%2f27394FB0?x=1"},
 	} {
 		t.Run(tc.method+" "+tc.requestPath, func(t *testing.T) {
 			before := len(stub.sentURLs())

@@ -25,7 +25,7 @@
   "method": "cosmos/tx/v1beta1/txs",
   "outcome": "ok",
   "reply_bytes": 155,
-  "request_bytes": 52,
+  "request_bytes": 492,
   "schema": 2,
   "selection": "stateful",
   "served_by": "node-a",
@@ -33,5 +33,5 @@
   "status": 200,
   "stop_reason": "Success",
   "tx_code": 0,
-  "tx_hash": "49B96E09453E85137E30965771E18AB87349AEF356EE63BA200E449857A7FA08"
+  "tx_hash": "02DC024C94468FCECD86A8E7BEC4501F4765CD5BD581207254B6156E40F89809"
 }

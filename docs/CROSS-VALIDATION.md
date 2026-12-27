@@ -6,6 +6,10 @@ answer once a **quorum** of providers agree on the same hash — optionally requ
 agreeing providers to span multiple distinct vendor **groups**. It defends against a single
 compromised or buggy provider returning a wrong-but-well-formed answer.
 
+Providers that return the same data with different fields still agree: when no hash reaches
+the quorum, a reply that enough providers contain in full forms it. See
+[Replies that differ in shape](../protocol/rpcsmartrouter/README.md#replies-that-differ-in-shape).
+
 This page is the **operator-facing setup guide**: how to wire it from a config file, with
 two ready-to-run example configs. For the full knob/header/failure-reason reference and the
 internals (outlier handling, per-group quorum selection, gRPC trailers), see the in-package
@@ -90,6 +94,101 @@ self-consistent shape is honored — including the degenerate `max-participants:
 single response because the requested quorum of one was met. Nothing is compared in that
 case; `…-all-providers` and `…-agreeing-providers` each list the one provider queried, so a
 client that needs real corroboration should read those lists rather than `status` alone.
+
+### Naming the groups a request may ask
+
+A caller can limit a cross-validated request to the providers of some groups, with one more
+request header:
+
+```
+router-cross-validation-max-participants: 2
+router-cross-validation-agreement-threshold: 2
+router-cross-validation-groups: external
+```
+
+The value is one `group-label`, or several separated by commas. The providers with no label are
+the group named `default`.
+
+- **It changes who can be asked, and nothing else.** Every provider of any other group, primary
+  or backup, is left out of that request, the way `router-providers-block` leaves a named
+  provider out. The two numbers, the response headers and an operator's policy work as before,
+  on the providers that remain.
+- **Too few providers in the named groups is refused before any provider is asked**, with
+  `router-cross-validation-failure-reason: insufficient-capacity`. A name no provider carries
+  ends the same way. The router does not fill the request from another group.
+- **On a request that is not cross-validated it is refused** as invalid cross-validation headers.
+  A caller who names groups and forgets the two numbers gets an error, never an answer from
+  any provider. The one exception is the next point.
+- **Where the caller's cross-validation headers are ignored, this one is ignored too:** on a
+  method in the stateful category, on a method with `forbid-caller-cv: true`, and on a
+  subscription (`eth_subscribe` and the like), which reads no cross-validation header at all.
+  Such a request is served as if it carried no cross-validation header: any provider may answer
+  it, and there is no error. One of them is still cross-validated: a GraphQL request that bundles
+  a root under a mandated policy with a root under `forbid-caller-cv` runs the policy's
+  cross-validation over every group. A caller that relies on the groups reads
+  `router-cross-validation-all-providers` on the reply, which lists the providers asked. A reply
+  without it was not cross-validated, and a reply that lists a provider outside the named groups
+  was not limited to them.
+- **Under an operator's policy** the header narrows the policy's cross-validation as well, with
+  or without the caller's two numbers. The policy's own rules then apply to the named groups:
+  a policy with `min-groups: 2` and a caller naming one group is refused as
+  `insufficient-groups`, and `max-participants: primary` or `all` asks for more providers than
+  the named groups hold, so it is refused as `insufficient-capacity`.
+- **Backups follow the primaries the request may ask.** A backup of another group is left out
+  like any other provider of it. A backup of a named group is not counted by the capacity check,
+  and joins the way a backup joins without the header: once no primary the request may ask can
+  take it. With the header those are the named groups' primaries alone, so when one of them
+  cannot take a session while the providers are chosen (at its session limit, or every endpoint
+  out of rotation), a backup of a named group takes its place, where without the header another
+  primary would.
+
+A use for it: a deployment labels its own nodes `internal` and third-party nodes `external`,
+and one client asks "what do the third-party nodes agree on" without that question ever being
+answered by one of its own nodes. Normal traffic, which sends no such header, is not affected.
+
+### Comparing one field of the reply
+
+Two honest providers can hold the same block and still send replies that differ. Seen between two
+vendors of one chain: the same `hash`, and `size` is `0xf6d7` on one and `0xf6d6` on the other. The
+whole replies do not agree, and the request fails `no-agreement`. A caller that needs only one value
+to be proven can name it, with one more request header:
+
+```
+router-cross-validation-max-participants: 2
+router-cross-validation-agreement-threshold: 2
+router-cross-validation-compare-field: result.hash
+```
+
+The value is the path of one field: its keys separated by dots, from the top of the reply as the
+provider sends it. On JSON-RPC and Tendermint RPC the path starts with `result` (`result.hash`, or
+`result` for a plain value); `jsonrpc` and `id` are the same in every reply and are refused. On REST it starts at the document (`block_id.hash`). A path cannot go into an array, and a
+key that holds a dot cannot be named. A field that is an object or an array is compared whole.
+
+- **Only that field is proven.** The reply is one provider's, unchanged, and nothing vouches for the
+  rest of it. `router-cross-validation-compared-field` on the reply names the field that was
+  compared. When that header is absent, the whole reply was compared.
+- **The reply is not written to the cache**, because later callers would be served it without that
+  notice. A cross-validated reply that was compared whole is cached as before.
+- **A reply without the field never counts toward agreement.** That holds for a missing field, a
+  `null`, an empty reply and a reply that is not JSON. Two of them do not agree with each other.
+  Such a provider is listed in `router-cross-validation-disagreeing-providers`, and it is not counted
+  in `smartrouter_cross_validation_mismatch_total`: it showed no other value.
+- **When no reply carries the field the reason is `compare-field-missing`**, not `no-agreement`. Check
+  the path first; the requested object may also not exist.
+- **Values are compared exactly as sent.** `0xAB` and `0xab` differ. Containment
+  ([Replies that differ in shape](../protocol/rpcsmartrouter/README.md#replies-that-differ-in-shape))
+  has no part in it.
+- **An operator's policy wins.** On a method with an `enabled: true` policy the header is ignored,
+  whatever it holds, and the whole reply is compared. Otherwise a caller could name a field that is
+  the same in every reply (`jsonrpc`), and the policy would check nothing. The caller sees it by the
+  absent `router-cross-validation-compared-field`.
+- **A header the router cannot use is refused** as invalid cross-validation headers: a value that is
+  not a path (an empty key, a space, more than 128 characters), a JSON-RPC
+  path that does not start with `result`, a request without the two numbers, a JSON-RPC batch, and gRPC, whose replies are not JSON.
+- **Where the caller's cross-validation headers are ignored, this one is ignored too**, in the cases
+  listed for the groups header above.
+- **Over a WebSocket it is ignored, not refused.** The caller's cross-validation headers have no
+  effect on a WebSocket connection.
 
 ### max-participants: every configured upstream
 
@@ -260,6 +359,12 @@ on regardless of `--log-level` — see
     client following the head under cross-validation gets that failure, not a validated `null`,
     for the next block.
 - **Cost & latency.** N relays per request. Scope policies to the methods that warrant it.
+- **A field only some providers send can be missing from the reply.** When providers differ only
+  by a field some of them add, the delivered reply is the one every counted provider sent in
+  full, so the added field is absent unless enough providers send it. A client that needs such a
+  field asks for a quorum among providers that all send it. Two providers that each add a field
+  of their own do not agree. See
+  [Replies that differ in shape](../protocol/rpcsmartrouter/README.md#replies-that-differ-in-shape).
 - **A group smaller than the agreement threshold is an availability risk.** Cross-validation
   does not retry or hedge, and a backup joins a request only when it is selected (see
   `max-participants: all` above): none stands in for a provider that goes quiet. With
@@ -522,12 +627,15 @@ scripts/pre_setups/init_smartrouter_cv_demo.sh --uc5
     all-providers                          sim-1,sim-2,sim-3,sim-4,sim-5,sim-6
 
 [2] STRUCTURAL failure: a caller asks for more providers than exist
+    http status                            400
     status                                 failed
     failure-reason                         insufficient-capacity
+  PASS  refused as the caller's to fix, not as the fleet's 503
+  PASS  the router's REQUEST_REFUSED names the headers to change
   PASS  no provider lists — nothing was queried, and the headers say so
 
 [3] the contrast: a REAL upstream error on a cross-validated method
-    body      {"error":{"code":-32000,"data":{"error":"failed processing responses…
+    body      {"error":{"code":-32093,"data":{"guid":"…","router_error":"NO_PROVIDER_ANSWER"},"message":"Too few…
     status    failed
     failure-reason  insufficient-responses
   PASS  the upstream error reaches the client as an error
@@ -541,7 +649,8 @@ reason therefore cannot mistake "your fleet is down" for "your fleet disagreed".
 
 The split in the reason enum is the client's decision procedure. A **quorum-time** reason
 (`no-agreement`, `insufficient-responses`, `diversity-unmet`, `group-quorum-unmet`) means
-responses came back and did not agree — a retry against a different set may help. A
+responses came back and did not agree — a retry against a different set may help.
+`compare-field-missing` means they came back without the field the caller named: check the path. A
 **request-time structural** reason (`insufficient-capacity`, `insufficient-groups`) means the
 candidate set could not even be assembled, so the client should fall back. Retrying this router
 helps only once the set can be assembled: a blocked provider is re-admitted, or a provider reaches
@@ -552,15 +661,39 @@ The same split is on the metrics side, so alerts can distinguish them without pa
 
 ```
 smartrouter_cross_validation_failures_total{method="eth_getBalance",reason="no-agreement",…} 1
-smartrouter_cross_validation_failures_total{method="eth_getBlockByNumber",reason="insufficient-capacity",…} 1
 smartrouter_cross_validation_failures_total{method="eth_getTransactionCount",reason="diversity-unmet",…} 1
 smartrouter_cross_validation_failures_total{method="eth_call",reason="group-quorum-unmet",…} 1
 ```
+
+Step 2 adds no line here: its refusal is the caller's (see below), and a caller's refusal moves
+no `smartrouter_cross_validation_*` series. A set the providers cannot assemble is counted as
+`insufficient-capacity` or `insufficient-groups`, under the method it refused.
 
 Neither request was retried against a different provider set. That is deliberate: the router
 applies the policy, returns a structured result, and emits metrics; retry, fallback and
 resubmission policy belong to the client, which is the only party that knows what the request
 was for.
+
+Who must act decides the reply's status (MAG-6223). When only the caller's own
+cross-validation headers make the set impossible, the request is the caller's to fix. Two things
+hold then. The headers ask for more than the router has for the request even with every
+provider it holds back in rotation; a configured primary that has not passed its verification yet
+counts as one it has. And the providers in rotation could serve the request without those
+headers: some provider can take it, and it passes under the operator's policy alone, or with no
+cross-validation at all. The router refuses it with HTTP 400 `REQUEST_REFUSED`
+(`INVALID_ARGUMENT` on gRPC), and the sentence names the headers to change. Lowering
+`router-cross-validation-max-participants` or `router-cross-validation-agreement-threshold`, or
+naming more groups, helps; sending it again does not. Every other refusal keeps the fleet's
+reply, whatever the headers asked: a request that fails only because a provider is blocked or
+otherwise out of rotation now, one the providers cannot staff under the operator's policy either,
+and one no provider can take at all. That reply is `503` `NO_PROVIDERS` on REST, JSON-RPC and
+Tendermint RPC, `UNAVAILABLE` on gRPC, and the server error it always was on GraphQL. Either way `failure-reason` is the same `insufficient-capacity` or
+`insufficient-groups`. Only the fleet's refusal is counted in the cross-validation metrics: the
+caller's moves no `smartrouter_cross_validation_*` series, so an alert on `insufficient-capacity`
+does not fire on a caller whose headers ask too much. relay_end records both, with `error_code`
+`USER_INVALID_REQUEST` for the caller's refusal and `PROTOCOL_INSUFFICIENT_PROVIDERS` for the
+fleet's. Like every request that ends in an error to the client, both still count in
+`smartrouter_customer_requests_failed_total`.
 
 ### 5. An outlier is outvoted, not filtered (UC-6)
 
@@ -581,8 +714,8 @@ The same single divergence, under two policies:
     failure-reason                         no-agreement
 ```
 
-There is no separate outlier-detection step. An outlier is just a successful response whose
-hash differs from the reached consensus: it forms its own bucket of one and loses the vote.
+There is no separate outlier-detection step. An outlier is just a successful response that holds
+a different value from the reached consensus: it forms its own bucket of one and loses the vote.
 It never becomes the answer (`0x0`, not the injected value) and it is never silently dropped —
 it is named in `disagreeing-providers` and counted on the mismatch metric.
 
@@ -649,7 +782,7 @@ policy floor instead.
 | `finality="unknown"` on the mismatch metric | The request did not carry a resolvable block number, or the chain tracker had not learned the head yet. Query a concrete finalized block, not `latest`. |
 | A cross-validated method answers without fanning out | Something served it from cache. These lanes configure no cache for that reason; if you add one, vary the request parameters. |
 | The pod never becomes Ready / `/readyz` answers 503 while client requests succeed | Fixed in MAG-3746. On a build before it, a policy on the **latest-block** method (`eth_blockNumber`, `/cosmos/base/tendermint/v1beta1/blocks/latest`) made the router's own health check impossible to pass, because the check takes one session and one session cannot meet a threshold above 1. Tell-tale: repeated `insufficient sessions for cross-validation consensus` with `sessionsAcquired 1`, and no `[+] init relay succeeded`, which such a build writes at INFO. Workarounds on such a build: drop the policy from that method, set its `agreement-threshold` to 1 (only if the policy has no `min-groups` floor above 1 — that floor refuses a one-session check on its own), or probe readiness elsewhere. |
-| Router exits at startup with a cross-validation error | Working as intended for an unsatisfiable policy. The error itself carries the numbers: `requiredGroups` / `configuredGroups` on the `min-groups` refusal, `groupSizes` on the per-group one. Don't look for the `distinctGroups` startup line — the validation runs *before* it, so a router that exits this way never logs it. A policy that could never apply is refused the same way. `no endpoint serves` lists the endpoints that do exist, and `does not serve` flags a method the spec lacks. Both name each policy by its position in `cross-validation.policies`, counting from 0. The position matters for a gRPC method name: the log redactor mistakes it for a url and prints its method part as `[redacted]`. |
+| Router exits at startup with a cross-validation error | Working as intended for an unsatisfiable policy. The error itself carries the numbers: `requiredGroups` / `configuredGroups` on the `min-groups` refusal, `groupSizes` on the per-group one. Don't look for the `distinctGroups` startup line — the validation runs *before* it, so a router that exits this way never logs it. A policy that could never apply is refused the same way. `no endpoint serves` lists the endpoints that do exist, and `does not serve` flags a method the spec lacks. Both name each policy by its position in `cross-validation.policies`, counting from 0. The position matters for a gRPC method name: the redactor reads `pkg.Service/Method`, with or without a leading `/`, as a url and prints its method part as `[redacted]`. It does so in log lines, in `smartrouter health` rows and in a gRPC node error's message alike, so the position is what identifies the policy. |
 | Startup logs `ATTENTION: the providers that passed startup verification cannot meet a cross-validation policy` | A primary failed its startup verification (it is named in `unavailableProviders`), and the primaries left cannot meet a policy: fewer groups than its `min-groups` (`requiredGroups`), or fewer providers than its `max-participants` (`requiredProviders`). The router is serving: requests without cross-validation are answered, and requests under that policy fail fast with `insufficient-groups` or `insufficient-capacity` until the background retry re-admits the provider, which happens at most 3 minutes after it recovers. `configuredGroupSizes` is the configured layout and `verifiedGroupSizes` the one serving now. |
 | Startup logs `ATTENTION: the configured primaries cannot meet a cross-validation policy` | The configured primaries themselves are too few for a policy's `max-participants` (`requiredProviders`), so no recovery closes the gap: lower the bound, add primaries, or give more primaries a node url for the policy's method. Each policy is counted by the primaries that can take its method: a primary whose node urls' `methods` lists leave the method out does not count. A `max-participants` above the fleet is reported here rather than refused at startup. `unavailableProviders` may name a primary that is out as well; re-admitting it still leaves the policy unmet. |
 | Startup logs `ATTENTION: this endpoint has no configured primary, and cross-validation never draws on backup providers` | The endpoint is configured with backup providers only. Its plain requests are served from them, but cross-validation selects among primaries, so every request one of its policies governs is refused. Add primaries or remove the policies. |

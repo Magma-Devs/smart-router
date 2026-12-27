@@ -34,7 +34,7 @@ type knownProvider struct {
 	age     time.Duration
 }
 
-func requiredBlockCSM(t *testing.T, primaries, backups []knownProvider) *ConsumerSessionManager {
+func requiredBlockCSM(t *testing.T, primaries, backups []knownProvider) *SessionManager {
 	t.Helper()
 	// Every test provider dials the same listener, so tips are keyed by provider here.
 	tips := map[string]endpointtip.Tip{}
@@ -44,12 +44,12 @@ func requiredBlockCSM(t *testing.T, primaries, backups []knownProvider) *Consume
 		return tip, ok
 	}
 	t.Cleanup(func() { endpointTipFor = saved })
-	csm := CreateConsumerSessionManager()
-	pool := func(providers []knownProvider) map[uint64]*ConsumerSessionsWithProvider {
+	csm := CreateSessionManager()
+	pool := func(providers []knownProvider) map[uint64]*ProviderSessions {
 		if len(providers) == 0 {
 			return nil
 		}
-		built := make(map[uint64]*ConsumerSessionsWithProvider, len(providers))
+		built := make(map[uint64]*ProviderSessions, len(providers))
 		for i, provider := range providers {
 			if provider.block > 0 {
 				tips[provider.address] = endpointtip.Tip{Block: provider.block, ObservedAt: time.Now().Add(-provider.age), Source: endpointtip.SourcePoll}
@@ -62,7 +62,7 @@ func requiredBlockCSM(t *testing.T, primaries, backups []knownProvider) *Consume
 	return csm
 }
 
-func requiredBlockSessions(csm *ConsumerSessionManager, wanted int, opts GetSessionsOptions) (ConsumerSessionsMap, error) {
+func requiredBlockSessions(csm *SessionManager, wanted int, opts GetSessionsOptions) (SessionsMap, error) {
 	if opts.RequiredBlock > 0 && opts.RequiredBlockFreshFor == 0 {
 		opts.RequiredBlockFreshFor = tipFreshFor
 	}
@@ -71,7 +71,7 @@ func requiredBlockSessions(csm *ConsumerSessionManager, wanted int, opts GetSess
 
 // knowsBlock records block as the optimizer's last known block for provider, as a relay it served
 // would.
-func knowsBlock(t *testing.T, csm *ConsumerSessionManager, provider string, block int64) {
+func knowsBlock(t *testing.T, csm *SessionManager, provider string, block int64) {
 	t.Helper()
 	optimizer, ok := csm.providerOptimizer.(*provideroptimizer.ProviderOptimizer)
 	require.True(t, ok)
@@ -216,7 +216,7 @@ func TestBackupTier_RequiredBlockSetsAsideAgainAfterItsEpochReset(t *testing.T) 
 		requiredBlock:         requiredBlock,
 		requiredBlockFreshFor: tipFreshFor,
 	}
-	sessions, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(context.Background(), 1, ignored, cuForFirstRequest, requiredBlock, "", nil, nil, 0, NewUsedProviders(nil))
+	sessions, err := csm.getValidProviderSessionsFromBackupProviderList(context.Background(), 1, ignored, cuForFirstRequest, requiredBlock, "", nil, nil, 0, NewUsedProviders(nil))
 	require.Error(t, err, "a backup below the block was handed out after the epoch reset")
 	require.Empty(t, sessions)
 	require.Contains(t, ignored.providers, "backup-behind")
@@ -248,7 +248,7 @@ func TestProviderBlockHolding_ReadsEveryURL(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tips := map[string]endpointtip.Tip{}
-			provider := &ConsumerSessionsWithProvider{PublicAddress: "multi-url"}
+			provider := &ProviderSessions{PublicAddress: "multi-url"}
 			for i, tip := range tc.urls {
 				url := fmt.Sprintf("http://url-%d", i)
 				provider.Endpoints = append(provider.Endpoints, &Endpoint{NetworkAddress: url, Enabled: true})
@@ -267,7 +267,7 @@ func TestProviderBlockHolding_ReadsEveryURL(t *testing.T) {
 	}
 
 	t.Run("no recent tip: the last known block counts for cross-validation only", func(t *testing.T) {
-		provider := &ConsumerSessionsWithProvider{PublicAddress: "multi-url", Endpoints: []*Endpoint{{NetworkAddress: "http://url-0", Enabled: true}}}
+		provider := &ProviderSessions{PublicAddress: "multi-url", Endpoints: []*Endpoint{{NetworkAddress: "http://url-0", Enabled: true}}}
 		saved := endpointTipFor
 		endpointTipFor = func(string, string) (endpointtip.Tip, bool) { return endpointtip.Tip{}, false }
 		t.Cleanup(func() { endpointTipFor = saved })

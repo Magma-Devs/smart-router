@@ -45,7 +45,7 @@ func TestWSNoteSubscribeFailure_RateLimitHoldsOffInsteadOfScoring(t *testing.T) 
 	opt := &recordingOptimizer{}
 	dwsm := &DirectWSSubscriptionManager{subscriptionEndpoints: subscriptionEndpoints{optimizer: opt}}
 
-	dwsm.noteSubscribeFailure("wss://busy.example/ws", common.RateLimited(errors.New("handshake refused"), 2*time.Minute))
+	dwsm.noteSubscribeFailure("wss://busy.example/ws", common.RateLimited(errors.New("handshake refused"), 2*time.Minute), sentForClient)
 
 	require.Empty(t, opt.failures, "a rate-limited subscribe must not produce an availability sample")
 	require.True(t, reg.HeldOff("wss://busy.example/ws", "wss://busy.example/ws"))
@@ -57,7 +57,7 @@ func TestWSNoteSubscribeFailure_GenuineFailureStillScores(t *testing.T) {
 	opt := &recordingOptimizer{}
 	dwsm := &DirectWSSubscriptionManager{subscriptionEndpoints: subscriptionEndpoints{optimizer: opt}}
 
-	dwsm.noteSubscribeFailure("wss://broken.example/ws", errors.New("connection refused"))
+	dwsm.noteSubscribeFailure("wss://broken.example/ws", errors.New("connection refused"), sentForClient)
 
 	require.Equal(t, []string{"wss://broken.example/ws"}, opt.failures)
 	require.False(t, reg.HeldOff("wss://broken.example/ws", "wss://broken.example/ws"))

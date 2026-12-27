@@ -30,11 +30,11 @@ func serveRelayEndSubscriptions(t *testing.T, server *RPCSmartRouterServer, mana
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	endpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: server.listenEndpoint.ChainID, ApiInterface: spectypes.APIInterfaceJsonRPC, HealthCheckPath: common.DEFAULT_HEALTH_PATH}
 	listener := chainlib.NewJrpcChainListener(ctx, endpoint, server, nil, logs, nil, manager)
-	go listener.Serve(ctx, common.ConsumerCmdFlags{})
+	go listener.Serve(ctx, common.CmdFlags{})
 	t.Cleanup(func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer shutdownCancel()
@@ -269,5 +269,18 @@ func TestRelayEnd_SubscriptionOutcomes(t *testing.T) {
 		require.Equal(t, relayOutcomeOK, end.outcome)
 		require.Equal(t, "node-ws", end.servedBy)
 		require.Empty(t, end.attempts, "nothing was sent")
+	})
+	t.Run("sent, failed, then joined an open subscription on another node (the last chance)", func(t *testing.T) {
+		dial := errors.New("dial tcp 127.0.0.1:1: connect: connection refused")
+		end := build(subscribe, func(u *chainlib.SubscriptionUpstream) {
+			u.Sent("node-in-rotation", start, time.Millisecond, dial)
+			u.Joined("node-out-of-rotation")
+		}, nil)
+		require.Equal(t, relayOutcomeOK, end.outcome)
+		require.Equal(t, "node-out-of-rotation", end.servedBy, "the node whose subscription it joined served it")
+		require.Len(t, end.attempts, 1, "the failed attempt is kept")
+		require.Equal(t, "node-in-rotation", end.attempts[0].upstream)
+		require.Equal(t, attemptOutcomeTransportError, end.attempts[0].outcome)
+		require.False(t, end.attempts[0].returnedToClient, "the client got the joined subscription's reply, not this attempt's")
 	})
 }

@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -181,6 +182,17 @@ type RouterError struct {
 	// verdict that may have reached the node, EIP-1474's generic -32001 and -32002, what the registry
 	// cannot read, and the transaction already known.
 	WriteAnswerForwarded bool
+
+	// RequestOrDataAnswer reports that the verdict is an answer about the request or the data it
+	// names: a method or a feature the node does not serve, the request as sent, data the node does
+	// not hold, a reply too large for the request, the chain's answer about a transaction or a call,
+	// and the caller's mistake. A JSON-RPC 5xx whose body is released as such a verdict counts as the
+	// same body inside a 2xx (rpcsmartrouter's servedAnswerInsideStatusError). A verdict
+	// without it counts as before inside a 5xx, a verdict added later included until it is flagged:
+	// the node's capacity or timeout, the node refusing the router, the node's own state, and a
+	// verdict that cannot tell which it is. It is set where the verdict is registered, so a chain's
+	// own verdict stays named by its family's table alone (TestFamilyOnlyVerdictsDeclareTheirClass).
+	RequestOrDataAnswer bool
 
 	// Class and Reason are a chain's own verdict's rulebook class and, on C3, its reason (PRD §2.3,
 	// §4.1, §7 Step 1): set where the verdict is registered, on a verdict that one family's table
@@ -452,6 +464,11 @@ var rootChainFamilies = map[string]ChainFamily{
 	"STACKS": ChainFamilyStacks, "VECHAIN": ChainFamilyVeChain,
 	// The P-Chain's platform.* API; the EVM C-Chain is AVALANCHEC, which imports ETH1.
 	"AVALANCHEP": ChainFamilyAvalancheP,
+	// A chain's second REST service, each its own root spec: Algorand's indexer and the MultiversX API
+	// service. Some of their routes are also the node's, the same verb on the same path, and nothing in
+	// the router's key for a REST api names the service, so one entry would replace the other: neither
+	// imports the node's spec. Each takes the node's family here.
+	"ALGORANDIDX": ChainFamilyAlgorand, "MULTIVERSXAPI": ChainFamilyMultiversX,
 	// monero.json imports nothing and monerod speaks JSON-RPC 2.0: not a Bitcoin Core derivative.
 	"MONERO": ChainFamilyMonero,
 }
@@ -586,15 +603,7 @@ var (
 // spec it loads, so a chain that adds EVM JSON-RPC in lava-specs reads the EVM node software's rows
 // from then on, with no list to update.
 func RegisterEVMJSONRPCChain(spec spectypes.Spec) {
-	serves := false
-	for _, collection := range spec.ApiCollections {
-		if !collection.Enabled || collection.CollectionData.ApiInterface != spectypes.APIInterfaceJsonRPC {
-			continue
-		}
-		for _, api := range collection.Apis {
-			serves = serves || (api.Enabled && api.Name == evmJSONRPCWriteMethod)
-		}
-	}
+	serves := servesEVMJSONRPC(spec)
 
 	evmJSONRPCChainsWriteMu.Lock()
 	defer evmJSONRPCChainsWriteMu.Unlock()
@@ -604,6 +613,22 @@ func RegisterEVMJSONRPCChain(spec spectypes.Spec) {
 	}
 	chains[spec.Index] = serves
 	evmJSONRPCChains.Store(&chains)
+}
+
+// servesEVMJSONRPC is whether spec enables eth_sendRawTransaction in an enabled JSON-RPC collection:
+// what RegisterEVMJSONRPCChain records for the chain.
+func servesEVMJSONRPC(spec spectypes.Spec) bool {
+	for _, collection := range spec.ApiCollections {
+		if !collection.Enabled || collection.CollectionData.ApiInterface != spectypes.APIInterfaceJsonRPC {
+			continue
+		}
+		for _, api := range collection.Apis {
+			if api.Enabled && api.Name == evmJSONRPCWriteMethod {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ---------------------------------------------------------------------------
@@ -709,10 +734,10 @@ func MessageRegex(pattern string) ErrorMatcher {
 
 // CodeAndMessage matches only when BOTH the error code and a case-insensitive
 // message substring match. It exists for rows whose message alone is too broad to
-// stand on its own: nodeos says "unknown block" in a 400, but the same words in a
-// 500 body are not evidence of a block-not-found, and on REST the raw response body
-// is what reaches the matcher as the message (extractErrorMessage's fallback), so a
-// bare substring row is matched against whatever the upstream happened to print.
+// stand on its own: the Sidecar says "unable to retrieve header and parent" in a 500,
+// but the same words under another status are not its, and on REST the raw response
+// body is what reaches the matcher as the message (extractErrorMessage's fallback), so
+// a bare substring row is matched against whatever the upstream happened to print.
 type codeAndMessageMatcher struct {
 	code      int
 	substring string // pre-lowercased at construction time
@@ -730,6 +755,25 @@ func (m codeAndMessageMatcher) matchesLowered(errorCode int, loweredMessage stri
 
 func CodeAndMessage(code int, substring string) ErrorMatcher {
 	return codeAndMessageMatcher{code: code, substring: strings.ToLower(substring)}
+}
+
+// codeAndMessageRegex matches only when BOTH the error code and the regex on the message match: a
+// node's own sentence (MessageRegex) that it writes under one status only, or a row in a node
+// software's own shape, its code and a sentence that needs a pattern, such as geth's -32000 and an
+// rlp error that names a transaction type (MAG-5268). Unlike CodeAndMessage, the match is
+// case-sensitive, as MessageRegex's is: the pattern is matched against the message as the node wrote
+// it. A row that must also take another casing says so in its pattern, with (?i).
+type codeAndMessageRegexMatcher struct {
+	code int
+	re   *regexp.Regexp
+}
+
+func (m codeAndMessageRegexMatcher) Matches(errorCode int, errorMessage string) bool {
+	return errorCode == m.code && m.re.MatchString(errorMessage)
+}
+
+func codeAndMessageRegex(code int, pattern string) ErrorMatcher {
+	return codeAndMessageRegexMatcher{code: code, re: regexp.MustCompile(pattern)}
 }
 
 // HTTPStatusContains matches an HTTP status in an error message where the router wrote it, and
@@ -796,6 +840,56 @@ func (m httpStatusMatcher) startsWithStatus(text string) bool {
 
 func HTTPStatusContains(status int) ErrorMatcher {
 	return httpStatusMatcher{status: fmt.Sprintf("%d", status)}
+}
+
+// HTTPStatusInRange matches an HTTP status from low to high, both included, where the router wrote
+// it, by HTTPStatusContains' rule: after one of httpStatusLeads at the start of the message, as a
+// whole word. It is a row for every status of a class the rows above it do not name (MAG-5248 item
+// 6: a JSON-RPC 4xx or 5xx that carries no JSON-RPC error a row reads is decided by its status).
+type httpStatusRangeMatcher struct {
+	low, high int
+}
+
+func (m httpStatusRangeMatcher) Matches(errorCode int, errorMessage string) bool {
+	return m.matchesLowered(errorCode, strings.ToLower(errorMessage))
+}
+
+func (m httpStatusRangeMatcher) matchesLowered(_ int, loweredMessage string) bool {
+	start := strings.TrimPrefix(loweredMessage, grpcNodeErrorRecordLead)
+	for _, lead := range httpStatusLeads {
+		rest, ok := strings.CutPrefix(start, lead)
+		if !ok || len(rest) < 3 || !isASCIIDigits(rest[:3]) {
+			continue
+		}
+		status, err := strconv.Atoi(rest[:3])
+		if err != nil || status < m.low || status > m.high {
+			continue
+		}
+		if len(rest) == 3 {
+			return true
+		}
+		if c := rest[3]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z') {
+			return true
+		}
+	}
+	return false
+}
+
+// isASCIIDigits reports whether text is made of the digits 0 to 9 only.
+func isASCIIDigits(text string) bool {
+	for i := 0; i < len(text); i++ {
+		if text[i] < '0' || text[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// HTTPStatusInRange returns a matcher for an HTTP status from low to high, both included, where the
+// router wrote the status at the start of the message (httpStatusRangeMatcher). It is the last row of
+// a status table, for every status of a class the rows above it do not name.
+func HTTPStatusInRange(low, high int) ErrorMatcher {
+	return httpStatusRangeMatcher{low: low, high: high}
 }
 
 // GRPCCodeEquals matches a gRPC status code.
@@ -953,6 +1047,9 @@ type RouterWrappedError struct {
 	// cancellation carve-out silently died (MAG-2648). Prefer NewRouterErrorWrapping
 	// whenever the original error is in hand.
 	cause error
+	// bySender says RouterErr is the verdict a relay's sender gave the attempt's error
+	// (NewSenderRouterErrorWrapping), which the attempt is recorded under (SenderRouterError).
+	bySender bool
 }
 
 // Every method below guards e.RouterErr. The constructors always set it today, so these are
@@ -1044,6 +1141,25 @@ func NewRouterErrorWrapping(routerErr *RouterError, cause error) error {
 		return &RouterWrappedError{RouterErr: routerErr}
 	}
 	return &RouterWrappedError{RouterErr: routerErr, Context: cause.Error(), cause: cause}
+}
+
+// NewSenderRouterErrorWrapping is NewRouterErrorWrapping for a relay's sender: routerErr is the
+// verdict the sender gave cause, the one that decides the attempt's retry, failover and client
+// reply. A failed attempt is recorded under it (SenderRouterError), not under its error's text.
+func NewSenderRouterErrorWrapping(routerErr *RouterError, cause error) error {
+	wrapped, _ := NewRouterErrorWrapping(routerErr, cause).(*RouterWrappedError)
+	wrapped.bySender = true
+	return wrapped
+}
+
+// SenderRouterError is the verdict a relay's sender gave err (NewSenderRouterErrorWrapping), read
+// from the first RouterWrappedError in err's chain, or nil when no sender gave it one.
+func SenderRouterError(err error) *RouterError {
+	var wrapped *RouterWrappedError
+	if errors.As(err, &wrapped) && wrapped.bySender {
+		return wrapped.RouterErr
+	}
+	return nil
 }
 
 // AsRouterError extracts the *RouterError from the first RouterWrappedError in err's chain, or

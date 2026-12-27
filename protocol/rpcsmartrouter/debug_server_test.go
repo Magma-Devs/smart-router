@@ -514,12 +514,12 @@ func TestDebugResetAll_DoesNotTouchChainStateWarp(t *testing.T) {
 func TestDebugProviderRouting_ReportsPerCSMShape(t *testing.T) {
 	var offsetNano atomic.Int64
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "ETH1")
-	csm := routersession.NewConsumerSessionManager(
+	csm := routersession.NewSessionManager(
 		&routersession.RPCEndpoint{NetworkAddress: "stub", ChainID: "ETH1", ApiInterface: "jsonrpc", HealthCheckPath: "/"},
 		optimizer, nil, "provider@test", routersession.NewActiveSubscriptionProvidersStorage(),
 	)
 	router := &RPCSmartRouter{
-		sessionManagers: map[string]*routersession.ConsumerSessionManager{
+		sessionManagers: map[string]*routersession.SessionManager{
 			"ETH1-jsonrpc": csm,
 			"NIL-rest":     nil, // skipped, not panic
 		},
@@ -558,7 +558,7 @@ func TestDebugEndpointState_WiringSafe(t *testing.T) {
 			"ETH1-jsonrpc": {endpointChainTrackerManager: monitor, listenEndpoint: &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"}},
 			"NIL-rest":     {endpointChainTrackerManager: nil}, // skipped, not panic
 		},
-		sessionManagers: map[string]*routersession.ConsumerSessionManager{}, // no CSM for the chain → no rows, no panic
+		sessionManagers: map[string]*routersession.SessionManager{}, // no CSM for the chain → no rows, no panic
 	}
 	mux := buildDebugMux(debugMuxDeps{optimizers: newEmptyOptimizersRouter(), offsetNano: &offsetNano, router: router})
 
@@ -964,7 +964,7 @@ func TestDebugRuntimeConfig_SmartRouter_ReturnsValues(t *testing.T) {
 
 	require.Equal(t, 1, resp.SchemaVersion)
 
-	require.Equal(t, routersession.MaxConsecutiveConnectionAttempts, resp.MaxConsecutiveConnectionAttempts)
+	require.Equal(t, routersession.BenchAfter(), resp.MaxConsecutiveConnectionAttempts, "the threshold in force, as the router reads it")
 	require.Equal(t, routersession.MaximumNumberOfFailuresAllowedPerConsumerSession, resp.MaximumNumberOfFailuresAllowedPerConsumerSession)
 
 	require.Equal(t, relaycore.RelayRetryLimit, resp.RelayRetryLimit)

@@ -51,9 +51,9 @@ func TestResultsManagerReadsANodeErrorThroughTheChainsPolicy(t *testing.T) {
 	require.NoError(t, err)
 	protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, "", "")
 	usedProviders := routersession.NewUsedProviders(nil)
-	rp := NewRelayProcessor(ctx, nil, RelayProcessorMetrics, chainGetter(chainID), newMockRelayStateMachineWithSelection(protocolMessage, usedProviders, Stateful))
+	rp := NewRelayProcessor(ctx, nil, RelayProcessorMetrics, &RelayProcessorMetricsMock{ChainID: chainID, APIInterface: spectypes.APIInterfaceRest}, newMockRelayStateMachineWithSelection(protocolMessage, usedProviders, Stateful))
 	require.NoError(t, usedProviders.TryLockSelection(ctx))
-	usedProviders.AddUsed(routersession.ConsumerSessionsMap{"gateway@test": &routersession.SessionInfo{}, "node@test": &routersession.SessionInfo{}}, nil)
+	usedProviders.AddUsed(routersession.SessionsMap{"gateway@test": &routersession.SessionInfo{}, "node@test": &routersession.SessionInfo{}}, nil)
 
 	refused := `{"tx_response":{"height":"0","code":5,"codespace":"sdk","raw_log":"insufficient funds: 1uatom is smaller than 2uatom","txhash":"ABC"}}`
 	sendRestReply(rp, "gateway@test", 0, http.StatusOK, refused)
@@ -76,8 +76,8 @@ func TestResultsManagerReadsANodeErrorThroughTheChainsPolicy(t *testing.T) {
 }
 
 // The switch in the results manager (MAG-5609): at shadow the router's own rows name a node error; at
-// reads a bundled spec row names a read's, the chain's own verdict included, which is what the logs,
-// smartrouter_errors_total and relay_end report. A loaded source's row never does.
+// reads a pinned source's spec row names a read's, the chain's own verdict included, which is what
+// the logs, smartrouter_errors_total and relay_end report. An unpinned source's row never does.
 func TestResultsManagerNamesANodeErrorByTheSpecRowWhereTheSwitchLetsIt(t *testing.T) {
 	const chainID = "MAG5609RM"
 	common.RegisterChainFamilies(map[string]spectypes.Spec{chainID: {Index: chainID, Imports: []string{"COSMOSSDK"}}, "COSMOSSDK": {Index: "COSMOSSDK"}})
@@ -115,5 +115,5 @@ func TestResultsManagerNamesANodeErrorByTheSpecRowWhereTheSwitchLetsIt(t *testin
 	require.True(t, acted.SubCategory.IsDataScope())
 
 	register(false)
-	require.Equal(t, main.Name, fileNodeError(t).Name, "a loaded source's row never names it")
+	require.Equal(t, main.Name, fileNodeError(t).Name, "an unpinned source's row never names it")
 }

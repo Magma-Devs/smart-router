@@ -66,7 +66,13 @@ registry is wired (`SharedStickyReason` says why not: with `STICKY_SHARED_STATE=
 only when their `PodID` matches.
 
 - `claimed` — this pod created the claim. Summed across pods it should equal the number of
-  DISTINCT session ids used, because a claim is first-writer-wins fleet-wide.
+  DISTINCT session ids used, because a claim is first-writer-wins fleet-wide. (An id still in
+  use when its claim's lifetime ends, two epochs after it was made, is claimed again.)
+- `lost_race` — this pod's read found no claim, its write found one, and it adopted that claim.
+  That is two pods meeting a new id at the same moment, or a read endpoint that had not yet
+  received a claim the write endpoint already held (a RESP backend with a separate read
+  endpoint). A router older than MAG-4128 also moves it on every request in the last part of a
+  claim's life.
 - `adopted` — this pod routed by a claim it read from the registry: a peer's, or its own after
   dropping its local copy (`invalidated` moves with it then). **Zero here on every pod means the
   feature is wired but never firing.**

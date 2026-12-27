@@ -21,14 +21,14 @@
       "expected_name": "NODE_METHOD_NOT_FOUND"
     },
     {
-      "_comment": "Tatum on Hoodi, eth_call with the pending block tag (MAG-5021): the node serves eth_call, not pending state. A capability answer, not a fault. The message is the one reported; the code is not confirmed, -32000 is assumed.",
+      "_comment": "Tatum on Hoodi, eth_call with the pending block tag (MAG-5021): the node serves eth_call, not pending state. The vendor row is gone (MAG-5248): no row reads it, and the reply's reading takes the unknown as NODE_UNRECOGNIZED_ERROR, retried and not blamed. The message is the one reported; the code is not confirmed, -32000 is assumed.",
       "name": "tatum_hoodi_pending_state_not_supported",
       "chain_family": "EVM",
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "pending state is not supported",
-      "expected_error_code": 2002,
-      "expected_name": "NODE_METHOD_NOT_SUPPORTED"
+      "expected_error_code": 0,
+      "expected_name": "UNKNOWN_ERROR"
     },
     {
       "name": "geth_nonce_too_low",
@@ -148,13 +148,14 @@
       "expected_name": "CHAIN_STATE_PRUNED"
     },
     {
+      "_comment": "A node's -32700 to a request the router sent as valid JSON is the node's failure, not the caller's (MAG-5248 item 4).",
       "name": "geth_parse_error",
       "chain_family": "EVM",
       "transport": "jsonrpc",
       "error_code": -32700,
       "error_message": "Parse error",
-      "expected_error_code": 4001,
-      "expected_name": "USER_PARSE_ERROR"
+      "expected_error_code": 2027,
+      "expected_name": "NODE_PARSE_ERROR"
     },
     {
       "name": "geth_invalid_params",
@@ -175,22 +176,24 @@
       "expected_name": "NODE_INTERNAL_ERROR"
     },
     {
+      "_comment": "A vendor's rate-limit wording decides nothing outside a chain row (MAG-5248 vendor rows): unknown, retried and not held against the provider. A rate limit is read by the 429 status and by a provider's own code and sentence.",
       "name": "geth_rate_limit",
       "chain_family": "EVM",
       "transport": "jsonrpc",
       "error_code": 0,
       "error_message": "rate limit exceeded",
-      "expected_error_code": 2005,
-      "expected_name": "NODE_RATE_LIMITED"
+      "expected_error_code": 0,
+      "expected_name": "UNKNOWN_ERROR"
     },
     {
+      "_comment": "-32000 with no chain row is unknown (MAG-5248 item 2): under a 2xx retried and not blamed, under any other status decided by the status.",
       "name": "geth_server_error",
       "chain_family": "EVM",
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "Server error",
-      "expected_error_code": 2004,
-      "expected_name": "NODE_SERVER_ERROR"
+      "expected_error_code": 0,
+      "expected_name": "UNKNOWN_ERROR"
     },
     {
       "name": "geth_limit_exceeded",

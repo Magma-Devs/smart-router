@@ -4,14 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
 	specutils "github.com/magma-Devs/smart-router/utils/keeper"
 	"github.com/stretchr/testify/require"
 )
@@ -170,6 +174,42 @@ func TestAdmissionFrom_AWarningIsKeptApartFromRefusals(t *testing.T) {
 	require.Empty(t, ProviderAdmission{}.KeepingThrottledFrom(failed).Warnings(), "a check that passed clears it")
 }
 
+// The name a failure of a check was published under, when it is not the check's own
+// (MAG-5729): a check that measures from the head fails as latest-block when the head read
+// failed, while its retry re-runs it by its own name. A check that failed under its own
+// name, passed, or is the whole pass or a dial has none.
+func TestFailedAs_IsTheNameAFailureWasPublishedUnder(t *testing.T) {
+	a, b := common.NodeUrl{Url: "https://a"}, common.NodeUrl{Url: "https://b", Addons: []string{"archive"}}
+	chainID, pruning, archive := baseCollectionOnly("chain-id"), baseCollectionOnly("pruning"), archiveOnBaseCollection()
+	admission, _ := admissionFrom([]nodeUrlOutcome{
+		{url: a, served: a, checks: []checkOutcome{
+			{verification: chainID},
+			{verification: pruning, err: chargedTo(pruning.Name, &VerificationFailure{Check: CheckLatestBlock, Err: errors.New("head read failed")})},
+		}},
+		{url: b, served: b, checks: []checkOutcome{
+			{verification: chainID},
+			{verification: archive, err: chargedTo(archive.Name, errors.New("pruned"))},
+		}},
+	})
+	require.Equal(t, CheckLatestBlock, admission.FailedAs(CheckID{Name: pruning.Name}), "the head read failed: published as latest-block")
+	require.Empty(t, admission.FailedAs(CheckID{Name: archive.Name, Extension: "archive"}), "failed under its own name")
+	require.Empty(t, admission.FailedAs(CheckID{Name: chainID.Name}), "passed")
+	require.Empty(t, admission.FailedAs(CheckID{}), "the whole pass")
+	require.Empty(t, admission.FailedAs(CheckID{Name: CheckConnect}), "a dial")
+	require.Empty(t, ProviderAdmission{}.FailedAs(CheckID{Name: pruning.Name}), "no pass, nothing failed")
+
+	// An inconclusive verdict is never published as a failure: a head read a rate limit
+	// refused leaves the url throttled, and a check the deadline cut off ran nothing.
+	throttled, _ := admissionFrom([]nodeUrlOutcome{
+		{url: a, served: a, checks: []checkOutcome{
+			{verification: chainID, err: errCheckNotRun},
+			{verification: pruning, err: chargedTo(pruning.Name, &VerificationFailure{Check: CheckLatestBlock, Err: fmt.Errorf("latest block unavailable: %w", common.StatusCodeError429)})},
+		}},
+	})
+	require.Empty(t, throttled.FailedAs(CheckID{Name: pruning.Name}), "a rate-limited head read is not published as latest-block")
+	require.Empty(t, throttled.FailedAs(CheckID{Name: chainID.Name}), "a check the deadline cut off")
+}
+
 // What a retry of a pass re-runs (MAG-3950): every check that failed or that a rate
 // limit kept from answering, once, by verification and the add-on and extension its
 // value covers; the dial of a url it could not dial, or did not ask for its hold-off,
@@ -215,4 +255,35 @@ func TestRetries_AreTheChecksThatFailed(t *testing.T) {
 	require.True(t, kept.Ran("enabled"))
 	require.False(t, kept.Ran(archive.Name))
 	require.True(t, kept.Ran(CheckConnect), "a check no verification owns always ran")
+}
+
+// A pass says a url failed its checks, never that it is refused: whether the refusal takes
+// effect is the router's to decide, which keeps a url that served under a grace for its first
+// failed pass and logs the refusal once it takes effect (MAG-5731). The deadline cutting a url's
+// checks off is said so too.
+func TestAdmit_SaysAURLFailedItsChecksNotThatItIsRefused(t *testing.T) {
+	utils.EnableDebugLogBuffer(10000)
+	t.Cleanup(utils.DisableDebugLogBuffer)
+	a, b := common.NodeUrl{Url: "https://a.example"}, common.NodeUrl{Url: "https://b.example"}
+	chainID := baseCollectionOnly("chain-id")
+	admission, _ := admissionFrom([]nodeUrlOutcome{
+		{url: a, served: a, provider: "p", checks: []checkOutcome{{verification: chainID}}},
+		{url: b, served: b, provider: "p", checks: []checkOutcome{{verification: chainID, err: errors.New("0x89")}}},
+	})
+	require.True(t, admission.URLRefused(1))
+	// The ring is the process's, so it also holds lines of goroutines other tests left
+	// running: only lines naming one of this pass's urls count.
+	endpoints := []string{nodeUrlOutcome{url: a, provider: "p"}.logName(), nodeUrlOutcome{url: b, provider: "p"}.logName()}
+	var failed []string
+	for _, raw := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 0) {
+		var line struct{ Message, Endpoint string }
+		if json.Unmarshal(raw, &line) != nil || !slices.Contains(endpoints, line.Endpoint) {
+			continue
+		}
+		require.NotEqual(t, "refusing node url", line.Message)
+		if line.Message == "node url failed its checks" {
+			failed = append(failed, line.Endpoint)
+		}
+	}
+	require.Equal(t, []string{endpoints[1]}, failed)
 }

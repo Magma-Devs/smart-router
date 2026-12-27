@@ -188,15 +188,17 @@ func TestDialedNodeUrls_RootCollectionCheckOnRealSpecs(t *testing.T) {
 	t.Run("AVAX: a bare C-chain url stays, as on main", func(t *testing.T) {
 		// /C/rpc inherits ETH1's eth_subscribe, so an https url never generates it.
 		// The bare url is then the only endpoint C-chain relays reach; dropping it
-		// sent every eth_* call to .../C/rpc/C/avax (MAG-4214 review).
+		// sent every eth_* call to .../C/rpc/C/avax (MAG-4214 review). The url's path
+		// ends in /C/rpc, so the other chains go in its place, under /ext/bc, not
+		// under /ext/bc/C/rpc (MAG-6275).
 		parser := realSpecParser(t, "AVAX", spectypes.APIInterfaceJsonRPC)
 		require.False(t, parser.IsInternalPathEnabled("", spectypes.APIInterfaceJsonRPC, ""), "AVAX serves no root collection")
 		base := "https://avax.example/ext/bc/C/rpc"
 		require.Equal(t, []commonlib.NodeUrl{
 			{Url: base},
-			{Url: base + "/C/avax", InternalPath: "/C/avax"},
-			{Url: base + "/P", InternalPath: "/P"},
-			{Url: base + "/X", InternalPath: "/X"},
+			{Url: "https://avax.example/ext/bc/C/avax", InternalPath: "/C/avax"},
+			{Url: "https://avax.example/ext/bc/P", InternalPath: "/P"},
+			{Url: "https://avax.example/ext/bc/X", InternalPath: "/X"},
 		}, dialedNodeUrls([]commonlib.NodeUrl{{Url: base}}, parser, spectypes.APIInterfaceJsonRPC))
 	})
 
@@ -284,7 +286,7 @@ func TestCreateSmartRouterEndpoint_PathLostAtBootComesBackOnRetry(t *testing.T) 
 	rpsr.reverifyInputs = make(map[string]*chainReverifyInputs)
 	endpoint := &routersession.RPCEndpoint{ChainID: "TONT", ApiInterface: spectypes.APIInterfaceRest, NetworkAddress: "127.0.0.1:0"}
 	metricsManager := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{})
-	logs, err := metrics.NewRPCConsumerLogs(metricsManager, nil, nil)
+	logs, err := metrics.NewRPCLogs(metricsManager, nil, nil)
 	require.NoError(t, err)
 	csProvider := tontProvider(commonlib.NodeUrl{Url: cs.srv.URL})
 	taProvider := tontProvider(commonlib.NodeUrl{Url: ta.srv.URL})
@@ -292,7 +294,7 @@ func TestCreateSmartRouterEndpoint_PathLostAtBootComesBackOnRetry(t *testing.T) 
 	options := &rpcSmartRouterStartOptions{
 		rpcEndpoints:        []*routersession.RPCEndpoint{endpoint},
 		strategy:            provideroptimizer.StrategyBalanced,
-		cmdFlags:            commonlib.ConsumerCmdFlags{StaticSpecPaths: []string{"../chainlib/testdata/ton_internal_paths.json"}},
+		cmdFlags:            commonlib.CmdFlags{StaticSpecPaths: []string{"../chainlib/testdata/ton_internal_paths.json"}},
 		staticProvidersList: []*routersession.RPCStaticProviderEndpoint{csProvider, taProvider},
 	}
 	require.NoError(t, rpsr.CreateSmartRouterEndpoint(ctx, endpoint, make(chan error, 1), &commonlib.SafeSyncMap[string, *provideroptimizer.ProviderOptimizer]{},

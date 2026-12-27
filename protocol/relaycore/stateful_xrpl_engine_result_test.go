@@ -43,7 +43,7 @@ func newStatefulXRPLProcessor(t *testing.T, providers ...string) *RelayProcessor
 	if len(providers) == 0 {
 		providers = []string{xrplGossipNode, xrplApplierNode}
 	}
-	sessions := routersession.ConsumerSessionsMap{}
+	sessions := routersession.SessionsMap{}
 	for _, provider := range providers {
 		sessions[provider] = &routersession.SessionInfo{}
 	}

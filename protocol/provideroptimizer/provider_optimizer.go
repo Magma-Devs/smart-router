@@ -39,9 +39,12 @@ type cacheInf interface {
 	// Clear empties the cache. Used by ResetState to discard future-dated entries
 	// after a debug clock reset so that real-time samples are no longer rejected.
 	Clear()
+	// Wait blocks until every write still in the cache's buffer is applied. Used by
+	// WaitForPendingWrites.
+	Wait()
 }
 
-type consumerOptimizerQoSClientInf interface {
+type optimizerQoSClientInf interface {
 	UpdatePairingListStake(stakeMap map[string]int64, chainId string, epoch uint64)
 }
 
@@ -53,7 +56,7 @@ type ProviderOptimizer struct {
 	wantedNumProvidersInConcurrency uint
 	latestSyncData                  ConcurrentBlockStore
 	stakeCache                      ProviderStakeCache // provider stake amounts used in weighted selection
-	consumerOptimizerQoSClient      consumerOptimizerQoSClientInf
+	optimizerQoSClient              optimizerQoSClientInf
 	chainId                         string
 	upstreamSelector                *UpstreamSelector            // Weighted random selection based on composite QoS scores
 	globalLatencyCalculator         *score.AdaptiveMaxCalculator // Global T-Digest for all providers' latency samples
@@ -260,8 +263,8 @@ func (po *ProviderOptimizer) UpdateWeights(weights map[string]int64, epoch uint6
 	po.stakeCache.UpdateStakes(weights)
 
 	// Update the stake map for metrics
-	if po.consumerOptimizerQoSClient != nil {
-		po.consumerOptimizerQoSClient.UpdatePairingListStake(weights, po.chainId, epoch)
+	if po.optimizerQoSClient != nil {
+		po.optimizerQoSClient.UpdatePairingListStake(weights, po.chainId, epoch)
 	}
 }
 
@@ -910,7 +913,7 @@ func (po *ProviderOptimizer) getRelayStatsTimeDiff(providerAddress string, sampl
 	return time.Since(medianTime)
 }
 
-func NewProviderOptimizer(strategy Strategy, averageBlockTIme time.Duration, wantedNumProvidersInConcurrency uint, consumerOptimizerQoSClient consumerOptimizerQoSClientInf, chainId string) *ProviderOptimizer {
+func NewProviderOptimizer(strategy Strategy, averageBlockTIme time.Duration, wantedNumProvidersInConcurrency uint, optimizerQoSClient optimizerQoSClientInf, chainId string) *ProviderOptimizer {
 	cache, err := ristretto.NewCache(&ristretto.Config[string, any]{NumCounters: CacheNumCounters, MaxCost: CacheMaxCost, BufferItems: 64, IgnoreInternalCost: true})
 	if err != nil {
 		utils.FormatFatal("failed setting up cache for queries", err)
@@ -951,7 +954,7 @@ func NewProviderOptimizer(strategy Strategy, averageBlockTIme time.Duration, wan
 		providerRelayStats:              newRelayTimeWindows(),
 		wantedNumProvidersInConcurrency: wantedNumProvidersInConcurrency,
 		stakeCache:                      NewProviderStakeCache(),
-		consumerOptimizerQoSClient:      consumerOptimizerQoSClient,
+		optimizerQoSClient:              optimizerQoSClient,
 		chainId:                         chainId,
 		upstreamSelector:                upstreamSelector,
 		globalLatencyCalculator:         globalLatencyCalculator,
@@ -1026,6 +1029,17 @@ func (po *ProviderOptimizer) GetUpstreamSelectorConfig() UpstreamSelectorConfig 
 		return po.upstreamSelector.GetConfig()
 	}
 	return UpstreamSelectorConfig{}
+}
+
+// WaitForPendingWrites blocks until every score write the cache has accepted so far can be read
+// back. The scores live in a ristretto cache, which applies a provider's first write
+// asynchronously, so a read straight after it can still see the defaults (a later write to the same
+// provider is applied in place). No wait brings back a first write the cache did not keep: one it
+// dropped because its write buffer was full, or one its admission policy refused because the cache
+// was full. For tests that need each sample to build on the one before; production code does not
+// call it.
+func (po *ProviderOptimizer) WaitForPendingWrites() {
+	po.providersStorage.Wait()
 }
 
 // SetDeterministicSeed sets a deterministic seed for the weighted selector

@@ -18,6 +18,11 @@ import (
 // it parses exactly what the listener handed over the same way, keeps the protocol message and
 // answers with an empty body instead of relaying upstream. manager, when set, serves the
 // listener's gRPC streams. SendParsedRelay is not used.
+//
+// chainlib's recordingRelaySender is the other RelaySender fake, kept on purpose: it is a _test.go
+// type in chainlib, so this package cannot reach it. This fake exists to run rpcss.ParseRelay on a
+// server built with unexported fields (chainParser, listenEndpoint), which only this package's
+// tests can set, and chainlib's own tests cannot import this package, which imports chainlib.
 type routerRelaySender struct {
 	rpcss   *RPCSmartRouterServer
 	parse   func(req string) (chainlib.ProtocolMessage, error)
@@ -30,11 +35,17 @@ type routerRelaySender struct {
 
 var errRelayPathNotUsed = errors.New("not used")
 
-func (s *routerRelaySender) SendRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, analytics *metrics.RelayMetrics, metadataValues []pairingtypes.Metadata) (*common.RelayResult, error) {
+// The fake fails to build here, not at some listener test, when either interface changes.
+var (
+	_ chainlib.RelaySender              = (*routerRelaySender)(nil)
+	_ chainlib.GRPCSubscriptionProvider = (*routerRelaySender)(nil)
+)
+
+func (s *routerRelaySender) SendRelay(ctx context.Context, url, req, connectionType, dappID, clientIp string, analytics *metrics.RelayMetrics, metadataValues []pairingtypes.Metadata) (*common.RelayResult, error) {
 	if !s.keep {
 		return nil, errRelayPathNotUsed
 	}
-	protocolMessage, err := s.ParseRelay(ctx, url, req, connectionType, dappID, consumerIp, metadataValues)
+	protocolMessage, err := s.ParseRelay(ctx, url, req, connectionType, dappID, clientIp, metadataValues)
 	if err != nil {
 		return nil, err
 	}
@@ -44,11 +55,11 @@ func (s *routerRelaySender) SendRelay(ctx context.Context, url, req, connectionT
 	return &common.RelayResult{Reply: &pairingtypes.RelayReply{Data: []byte{}}}, nil
 }
 
-func (s *routerRelaySender) ParseRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, metadataValues []pairingtypes.Metadata) (chainlib.ProtocolMessage, error) {
+func (s *routerRelaySender) ParseRelay(ctx context.Context, url, req, connectionType, dappID, clientIp string, metadataValues []pairingtypes.Metadata) (chainlib.ProtocolMessage, error) {
 	if s.parse != nil {
 		return s.parse(req)
 	}
-	return s.rpcss.ParseRelay(ctx, url, req, connectionType, dappID, consumerIp, metadataValues)
+	return s.rpcss.ParseRelay(ctx, url, req, connectionType, dappID, clientIp, metadataValues)
 }
 
 func (s *routerRelaySender) SendParsedRelay(context.Context, *metrics.RelayMetrics, chainlib.ProtocolMessage) (*common.RelayResult, error) {
