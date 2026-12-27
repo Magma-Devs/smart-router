@@ -5,9 +5,11 @@ package endpointstate
 // polls run through a REAL tracker (the poll_now_test harness).
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,6 +18,8 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,12 +38,26 @@ func TestResolveParkConfig(t *testing.T) {
 		{"a negative heartbeat takes the default", time.Hour, -1, time.Hour, DefaultParkPollInterval},
 		{"a heartbeat faster than the cadence is raised to it", time.Hour, time.Second, time.Hour, flat},
 		{"both kept", time.Hour, 2 * time.Minute, time.Hour, 2 * time.Minute},
+		{"a long heartbeat is kept", time.Hour, 15 * time.Minute, time.Hour, 15 * time.Minute},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			after, interval := resolveParkConfig(tc.after, tc.interval, flat, "ETH1", spectypes.APIInterfaceJsonRPC)
 			require.Equal(t, tc.wantAfter, after)
 			require.Equal(t, tc.wantInterval, interval)
 		})
+	}
+}
+
+// TestResolveParkConfig_WarnsOnALongHeartbeat: an alert on a block that stands still for 10 minutes
+// stays quiet up to 8m between heartbeats, and the router says so over that.
+func TestResolveParkConfig_WarnsOnALongHeartbeat(t *testing.T) {
+	const words = "stands still for 10 minutes"
+	for interval, warns := range map[time.Duration]bool{0: false, 8 * time.Minute: false, 8*time.Minute + time.Second: true} {
+		var log bytes.Buffer
+		restore := utils.SetStdLogger(zerolog.New(&log))
+		resolveParkConfig(time.Hour, interval, 30*time.Second, "ETH1", spectypes.APIInterfaceJsonRPC)
+		restore()
+		require.Equal(t, warns, strings.Contains(log.String(), words), "%s: %s", interval, log.String())
 	}
 }
 
@@ -53,6 +71,7 @@ func TestPlanParking(t *testing.T) {
 		return u
 	}
 	silent := func(u parkURL) parkURL { u.votes = false; return u }
+	slow := func(u parkURL) parkURL { u.slow = true; return u }
 	at := func(u parkURL, url string) parkURL { u.url = url; return u }
 	for _, tc := range []struct {
 		name string
@@ -68,6 +87,8 @@ func TestPlanParking(t *testing.T) {
 		{"a backup that does not answer is not parked, and is no comparison", []parkURL{primary("p1"), silent(backup("b1")), backup("b2"), backup("b3")}, []string{"http://b3"}},
 		{"two urls of one provider are one provider", []parkURL{primary("p1"), at(primary("p1"), "wss://p1"), backup("b1"), backup("b2")}, []string{"http://b2"}},
 		{"the backup kept keeps one url", []parkURL{primary("p1"), backup("b1"), at(backup("b1"), "wss://b1"), backup("b2")}, []string{"http://b2", "wss://b1"}},
+		{"a slow WebSocket url does not keep the vote of a primary that stopped answering", []parkURL{silent(primary("p1")), slow(at(primary("p1"), "wss://p1")), backup("b1"), backup("b2"), backup("b3")}, []string{"http://b3"}},
+		{"the backup kept is kept by the url that votes, whichever sorts first", []parkURL{primary("p1"), backup("b1"), slow(at(backup("b1"), "a-wss://b1")), backup("b2")}, []string{"a-wss://b1", "http://b2"}},
 		{"nothing configured", nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -209,6 +230,85 @@ func TestParking_FailingBackupIsNotParked(t *testing.T) {
 	require.NoError(t, err)
 	c.plan(t, time.Now())
 	require.Equal(t, []string{"b2", "b3"}, c.parked(t))
+}
+
+// freeze gives a provider a head that last went up long before its next answer, which repeats it.
+func (c *parkChain) freeze(t *testing.T, provider string) {
+	t.Helper()
+	url := c.url(t, provider)
+	gen, ok := c.ObservationGeneration(url)
+	require.True(t, ok)
+	block := c.conns[provider].block.Add(1)
+	c.RecordRelayObservation(url, gen, block, time.Now().Add(-c.StallGrace()-time.Second))
+	c.poll(t, provider)
+}
+
+func (c *parkChain) poll(t *testing.T, provider string) {
+	t.Helper()
+	_, _, err := c.PollNow(t.Context(), c.url(t, provider))
+	require.NoError(t, err)
+}
+
+// TestUpdateParking_AStillHeadIsNoVoter: a provider that answers but whose head stands still cannot
+// show that the chain moved, so it does not count as one of the two polled. When both freeze together
+// two parked backups come back, and once the heads move again they are parked again.
+func TestUpdateParking_AStillHeadIsNoVoter(t *testing.T) {
+	c := newParkChain(t, time.Minute, 0)
+	c.quiet(t)
+	require.Equal(t, []string{"b2", "b3"}, c.parked(t))
+
+	c.freeze(t, "p1")
+	c.plan(t, time.Now())
+	require.Equal(t, []string{"b3"}, c.parked(t), "b2 is polled in place of the primary")
+
+	c.freeze(t, "b1")
+	c.plan(t, time.Now())
+	require.Empty(t, c.parked(t), "b2 and b3 in place of both")
+
+	for _, provider := range []string{"p1", "b1"} {
+		c.conns[provider].block.Add(1)
+		c.poll(t, provider)
+	}
+	c.plan(t, time.Now())
+	require.Equal(t, []string{"b2", "b3"}, c.parked(t))
+}
+
+// TestUpdateParking_ParkedBackupHeads: a parked backup's head stands still because nobody asks it,
+// which says nothing about its node, until a heartbeat it answers with the same block.
+func TestUpdateParking_ParkedBackupHeads(t *testing.T) {
+	c := newParkChain(t, time.Minute, 0)
+	c.quiet(t)
+	url := c.url(t, "b3")
+	require.True(t, c.parkGate(url, time.Now(), 0))
+	c.plan(t, time.Now().Add(100*c.StallGrace()))
+	require.Contains(t, c.parked(t), "b3", "nobody asked it")
+
+	c.freeze(t, "b3")
+	require.True(t, c.parkGate(url, time.Now(), 0), "still parked by the last plan, and past its heartbeat")
+	c.plan(t, time.Now())
+	require.Equal(t, []string{"b2"}, c.parked(t), "polled at the normal cadence, where the head-stall rule judges it")
+}
+
+// TestUpdateParking_ASlowWebSocketURLIsNoVoter: the plan asks the monitor which urls are polled
+// slowly. The primary's HTTP url stops answering while its WebSocket url goes on.
+func TestUpdateParking_ASlowWebSocketURLIsNoVoter(t *testing.T) {
+	c := newParkChain(t, time.Minute, 0)
+	c.quiet(t)
+	c.conns["p1"].fail.Store(true)
+	_, _, err := c.PollNow(t.Context(), c.url(t, "p1"))
+	require.Error(t, err)
+	// b1's url stands in for the primary's WebSocket url.
+	candidates := []ParkCandidate{
+		{URL: c.url(t, "p1"), Provider: "p1", Usable: true},
+		{URL: c.url(t, "b1"), Provider: "p1", Usable: true},
+		{URL: c.url(t, "b2"), Provider: "b2", Backup: true, Usable: true},
+		{URL: c.url(t, "b3"), Provider: "b3", Backup: true, Usable: true},
+	}
+	c.UpdateParking(candidates, time.Now())
+	require.Equal(t, []string{"b3"}, c.parked(t), "a url that votes stands for the primary")
+	c.slowPolled.Store(&map[string]struct{}{c.url(t, "b1"): {}})
+	c.UpdateParking(candidates, time.Now())
+	require.Empty(t, c.parked(t), "a slow one does not")
 }
 
 func TestParkGate(t *testing.T) {

@@ -170,6 +170,17 @@ func (rpcss *RPCSmartRouterServer) notJudgedByProbe(url string) bool {
 	return monitor.IsSlowPolled(url) || monitor.ReadingPredatesPark(url)
 }
 
+// currentEndpointBlock is the url's own latest block, for a reply that carries none: 0, unknown, when
+// the router has none or the one it has predates polls that parking skipped. That is asked first, so
+// that a poll landing in between leaves a current block and never an old one taken for current.
+func (rpcss *RPCSmartRouterServer) currentEndpointBlock(url string) int64 {
+	if rpcss.endpointChainTrackerManager.ReadingPredatesPark(url) {
+		return 0
+	}
+	obs, _ := rpcss.endpointChainTrackerManager.GetObservation(url)
+	return obs.LatestBlock
+}
+
 // headStallObservation is GetObservation for the head-stall step. A url whose reading predates
 // skipped polls loses the stamp of how long its block has stood still, and the step judges no url
 // without one: its block stands still because nobody asked. Its highest block still counts, to release

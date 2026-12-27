@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/endpointstate"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/probing"
+	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -78,6 +80,22 @@ const (
 	parkWrite      = `{"jsonrpc":"2.0","id":77,"method":"eth_sendRawTransaction","params":["0xf86c0185046110360082520894000000000000000000000000000000000000000187038d7ea4c680008025a00000000000000000000000000000000000000000000000000000000000000001a00000000000000000000000000000000000000000000000000000000000000001"]}`
 )
 
+// syncSpy is an optimizer that keeps the block each served relay was scored by.
+type syncSpy struct {
+	routersession.ProviderOptimizer
+	served chan servedSync
+}
+
+type servedSync struct {
+	provider string
+	block    uint64
+}
+
+func (s *syncSpy) AppendRelayDataConsensus(provider string, latency time.Duration, cu, syncBlock uint64, syncRef provideroptimizer.SyncReference) {
+	s.served <- servedSync{provider, syncBlock}
+	s.ProviderOptimizer.AppendRelayDataConsensus(provider, latency, cu, syncBlock, syncRef)
+}
+
 // parkFixture is a running router: upstream-1 is the primary, and the backups are upstream-2, which a
 // plan keeps polled, and upstream-3 on.
 type parkFixture struct {
@@ -86,22 +104,36 @@ type parkFixture struct {
 	nodes     []*parkNode
 	endpoints []*routersession.Endpoint
 	registry  *prometheus.Registry
+	primaries int
+	sync      *syncSpy
 	send      func() failedReplyClientRead
 }
 
 func startParkFixture(t *testing.T, body string, headers map[string]string, parkAfter time.Duration, backups int) *parkFixture {
 	t.Helper()
+	return startParkFixtureTiers(t, body, headers, parkAfter, 1, backups)
+}
+
+// startParkFixtureTiers is startParkFixture with several primaries. The backups are numbered after
+// them, and with two or more primaries a plan keeps none polled.
+func startParkFixtureTiers(t *testing.T, body string, headers map[string]string, parkAfter time.Duration, primaries, backups int) *parkFixture {
+	t.Helper()
 	rand.InitRandomSeed()
 	const blockTime = 100 * time.Millisecond
-	f := &parkFixture{registry: prometheus.NewRegistry()}
-	urls := make([]string, 0, backups+1)
-	for range backups + 1 {
+	f := &parkFixture{registry: prometheus.NewRegistry(), primaries: primaries}
+	urls := make([]string, 0, primaries+backups)
+	for range primaries + backups {
 		node := newParkNode(t, 1000)
 		f.nodes = append(f.nodes, node)
 		urls = append(urls, node.url)
 	}
 	iface := jsonRPCReadInterface()
 	iface.body, iface.headers = body, headers
+	f.sync = &syncSpy{
+		ProviderOptimizer: provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, 1, nil, iface.chainID),
+		served:            make(chan servedSync, 64),
+	}
+	iface.optimizer = f.sync
 	iface.configure = func(server *RPCSmartRouterServer) {
 		server.smartRouterEndpointMetrics = metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{Registry: f.registry})
 		server.chainState = chainstate.New(iface.chainID, chainstate.DefaultConfig(blockTime))
@@ -112,12 +144,15 @@ func startParkFixture(t *testing.T, body string, headers map[string]string, park
 		})
 		t.Cleanup(f.monitor.Stop)
 		server.endpointChainTrackerManager = f.monitor
+		if f.monitor.ParkingEnabled() {
+			server.sessionManager.SetTipNotCurrent(f.monitor.ReadingPredatesPark)
+		}
 		for _, ep := range server.sessionManager.GetAllDirectRPCEndpoints() {
 			_, err := f.monitor.GetOrCreateTracker(ep.ProviderAddress, ep.Endpoint, ep.DirectConnection)
 			require.NoError(t, err)
 		}
 	}
-	f.send, f.endpoints, f.server = startFailedReplyRouterWithServer(t, iface, urls[:1], urls[1:])
+	f.send, f.endpoints, f.server = startFailedReplyRouterWithServer(t, iface, urls[:primaries], urls[primaries:])
 	require.Eventually(t, func() bool {
 		for _, node := range f.nodes {
 			if state, _, _ := f.monitor.GetTrackerState(node.url); state != endpointstate.EndpointChainTrackerPolling {
@@ -134,7 +169,7 @@ func startParkFixture(t *testing.T, body string, headers map[string]string, park
 func (f *parkFixture) park(t *testing.T) {
 	t.Helper()
 	now := time.Now()
-	for i := 1; i < len(f.nodes); i++ {
+	for i := f.primaries; i < len(f.nodes); i++ {
 		f.monitor.NoteProviderUse(fmt.Sprintf("upstream-%d", i+1), now.Add(-2*parkTestWindow))
 	}
 	f.server.runProbeCycle(nil, probing.DefaultVerdictConfig(100*time.Millisecond)) // plans parking
@@ -208,6 +243,25 @@ func (f *parkFixture) checks(t *testing.T, result string) float64 {
 	return f.metric(t, "rpc_endpoint_parked_checks_total", map[string]string{"endpoint_id": "upstream-3", "result": result})
 }
 
+// requireServedWith asserts which block the reply upstream-3 served was scored by and told the client,
+// 0 for neither. A write is not scored: its api is a hanging one.
+func (f *parkFixture) requireServedWith(t *testing.T, read failedReplyClientRead, scored bool, block int64) {
+	t.Helper()
+	if scored {
+		select {
+		case got := <-f.sync.served:
+			require.Equal(t, servedSync{"upstream-3", uint64(block)}, got)
+		case <-time.After(5 * time.Second):
+			t.Fatal("the relay was not scored")
+		}
+	}
+	header := ""
+	if block > 0 {
+		header = strconv.FormatInt(block, 10)
+	}
+	require.Equal(t, header, read.header.Get(common.PROVIDER_LATEST_BLOCK_HEADER_NAME))
+}
+
 // failAllBut makes every node fail its relays except one. Their polls keep answering.
 func (f *parkFixture) failAllBut(healthy int) {
 	for i, node := range f.nodes {
@@ -217,7 +271,8 @@ func (f *parkFixture) failAllBut(healthy int) {
 
 // TestParkedBackup_ServesTheFirstRequest: the primary and the polled backup fail, and the parked one
 // is asked for the first time in hours. Its stored block is 200 behind the tip, so without the check
-// the lag check would pass it over and the client would get an error.
+// the lag check would pass it over and the client would get an error. The reply carries no block of
+// its own: it is scored by the block the check read, and by none when the check read none.
 func TestParkedBackup_ServesTheFirstRequest(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -259,6 +314,11 @@ func TestParkedBackup_ServesTheFirstRequest(t *testing.T) {
 			require.GreaterOrEqual(t, elapsed, tc.min)
 			require.Less(t, elapsed, tc.max)
 			require.Equal(t, 1.0, f.checks(t, tc.result))
+			scoredBy := int64(0)
+			if tc.result == metrics.ParkedCheckAnswered {
+				scoredBy = tc.latest
+			}
+			f.requireServedWith(t, read, tc.body == parkRead, scoredBy)
 			if tc.latest > 0 {
 				require.Equal(t, tc.latest, f.latest(parked))
 			}
@@ -306,6 +366,7 @@ func TestParkedBackup_RoutersOwnRequestsDoNotUnpark(t *testing.T) {
 	read := f.send()
 	require.Equal(t, http.StatusOK, read.status, read.body)
 	require.Equal(t, int64(1), f.nodes[2].relays.Load())
+	f.requireServedWith(t, read, true, 0)
 	require.Equal(t, polls, f.nodes[2].polls.Load())
 	require.True(t, f.monitor.IsParked(f.nodes[2].url, time.Now()))
 	require.Zero(t, f.metric(t, "rpc_endpoint_parked_checks_total", nil))
@@ -347,6 +408,94 @@ func TestParking_FrozenPrimaryIsStillFound(t *testing.T) {
 	read := f.send()
 	require.Equal(t, http.StatusOK, read.status, read.body)
 	require.Zero(t, f.nodes[0].relays.Load(), "the frozen primary is passed over")
+}
+
+// TestParking_BothPolledProvidersFreeze: the two polled providers freeze together while every other
+// backup is parked, so no polled url shows that the chain moved. Once their heads have stood still for
+// the head-stall grace the parked backups are polled again, well before their heartbeat: the tip moves
+// on and a read goes to a backup. With one backup left to bring back, the frozen pair is a majority.
+func TestParking_BothPolledProvidersFreeze(t *testing.T) {
+	const frozen, head = 1201, 1501
+	for _, tiers := range []struct{ primaries, backups int }{{2, 2}, {1, 3}, {2, 1}, {1, 2}} {
+		t.Run(fmt.Sprintf("%d primaries, %d backups", tiers.primaries, tiers.backups), func(t *testing.T) {
+			t.Parallel()
+			f := startParkFixtureTiers(t, parkRead, nil, parkTestWindow, tiers.primaries, tiers.backups)
+			f.park(t)
+			for _, node := range f.nodes[2:] {
+				node.block.Store(head)
+			}
+			// The pair's head last went up longer ago than the grace.
+			for _, node := range f.nodes[:2] {
+				gen, ok := f.monitor.ObservationGeneration(node.url)
+				require.True(t, ok)
+				node.block.Store(frozen)
+				f.monitor.RecordRelayObservation(node.url, gen, frozen, time.Now().Add(-f.monitor.StallGrace()-time.Second))
+			}
+			f.awaitTip(t, frozen)
+			cycle := func() {
+				f.server.runProbeCycle(nil, probing.DefaultVerdictConfig(100*time.Millisecond))
+				f.server.recomputeChainStateConsensus()
+			}
+			require.Eventually(t, func() bool {
+				cycle()
+				tip, ok := f.server.chainState.GetLatestBlock()
+				return ok && tip == head
+			}, 30*time.Second, 50*time.Millisecond, "the parked backups show that the chain moved")
+
+			read := f.send()
+			require.Equal(t, http.StatusOK, read.status, read.body)
+			require.Zero(t, f.nodes[0].relays.Load()+f.nodes[1].relays.Load(), "the frozen pair is passed over")
+			require.Eventually(t, func() bool {
+				cycle()
+				return !f.endpoints[0].IsUsable() && !f.endpoints[1].IsUsable()
+			}, 30*time.Second, 50*time.Millisecond, "and taken out by the head-stall rule")
+		})
+	}
+}
+
+// TestParking_FrozenPairIsFoundInsideTheOutlierLimit: when a parked backup is polled again beside a
+// frozen pair, the chain has to be no further ahead than the outlier guard lets one answer move the
+// tip, or a pair that outvotes a single backup holds the tip. One heartbeat would be too late on a fast
+// chain. The margin is for the default probe interval and a block time as the spec declares it.
+func TestParking_FrozenPairIsFoundInsideTheOutlierLimit(t *testing.T) {
+	for _, blockTime := range []time.Duration{
+		100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond, time.Second, 2 * time.Second,
+		12 * time.Second, time.Minute, 10 * time.Minute,
+	} {
+		monitor := endpointstate.NewEndpointMonitor(t.Context(), endpointstate.EndpointChainTrackerConfig{
+			ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC, AverageBlockTime: blockTime, BlocksToSave: 1,
+			ParkBackupsAfter: parkTestWindow,
+		})
+		t.Cleanup(monitor.Stop)
+		// The pair's last own poll can be a run of skipped polls old, and the backup answers one poll later.
+		found := monitor.StallGrace() + monitor.WorstCaseGapBetweenPolls() + defaultProbeCadence + monitor.PollInterval()
+		require.Less(t, int64(found/blockTime), chainstate.DefaultConfig(blockTime).OutlierThreshold, "%s blocks", blockTime)
+	}
+}
+
+// TestParking_StuckParkedBackupLeavesAtItsHeartbeat: a parked backup whose node is stuck is in
+// rotation until a heartbeat answers with the block from before. That brings it back to the normal
+// cadence, where the head-stall rule takes it out.
+func TestParking_StuckParkedBackupLeavesAtItsHeartbeat(t *testing.T) {
+	t.Parallel()
+	f := startParkFixture(t, parkRead, nil, parkTestWindow, 2)
+	f.park(t)
+	stuck, endpoint := f.nodes[2], f.endpoints[2]
+	stuck.block.Store(1001)
+	gen, ok := f.monitor.ObservationGeneration(stuck.url)
+	require.True(t, ok)
+	// Its head last went up just under the grace before its last poll: the heartbeat is past it.
+	obs, _ := f.monitor.GetObservation(stuck.url)
+	f.monitor.RecordRelayObservation(stuck.url, gen, 1001, obs.LastSuccessfulPoll.Add(-f.monitor.StallGrace()+time.Millisecond))
+	cycle := func() { f.server.runProbeCycle(nil, probing.DefaultVerdictConfig(100*time.Millisecond)) }
+	cycle()
+	require.True(t, f.monitor.IsParked(stuck.url, time.Now()), "nothing says that its node is stuck")
+	require.True(t, endpoint.IsUsable())
+
+	_, _, err := f.monitor.PollNow(t.Context(), stuck.url) // the heartbeat
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { cycle(); return !endpoint.IsUsable() }, 30*time.Second, 50*time.Millisecond)
+	require.False(t, f.monitor.IsParked(stuck.url, time.Now()))
 }
 
 // TestParking_ProbeLeavesParkedBackupsAlone: the probe neither scores a parked backup down nor marks

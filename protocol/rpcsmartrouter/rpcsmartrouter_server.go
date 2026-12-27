@@ -4977,9 +4977,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 					// the tracker atomic can lag the latest relay-harvested block (or still be 0 on a
 					// purely relay-fed endpoint). The observation store is updated on every harvest, so
 					// it is the honest, freshest per-endpoint value.
-					if obsv, ok := rpcss.endpointChainTrackerManager.GetObservation(targetEndpoint.NetworkAddress); ok {
-						latestBlock = obsv.LatestBlock
-					}
+					latestBlock = rpcss.currentEndpointBlock(targetEndpoint.NetworkAddress)
 					if latestBlock > 0 && localRelayResult.Reply != nil {
 						localRelayResult.Reply.LatestBlock = latestBlock
 					}
@@ -5352,10 +5350,10 @@ func (rpcss *RPCSmartRouterServer) endpointSyncGap(endpointURL, endpointAddress 
 	if tip, ok := rpcss.chainState.GetLatestBlock(); ok {
 		reference = tip
 	}
-	endpointLatest := rpcss.endpointTipBlock(endpointURL)
 	if rpcss.endpointChainTrackerManager.ReadingPredatesPark(endpointURL) {
 		return 0 // no current block to measure (MAG-4275)
 	}
+	endpointLatest := rpcss.endpointTipBlock(endpointURL)
 	syncGap := syncGapAgainstReference(reference, endpointLatest, rpcss.chainState.ConsensusBucketWidth())
 	if reference > 0 && endpointLatest > 0 {
 		utils.FormatDebug("calculated sync gap",

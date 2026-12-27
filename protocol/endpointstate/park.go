@@ -23,12 +23,14 @@ import (
 //
 // Three rules keep parking invisible to callers:
 //
-//   - Two providers stay polled (planParking). A primary that lags or freezes is found only by
-//     comparing it with another url, so a chain with one healthy primary keeps one backup polled.
+//   - Two providers whose head moves stay polled (planParking). A primary that lags or freezes is
+//     found only by comparing it with another url, so a chain with one healthy primary keeps one
+//     backup polled, and two polled providers that freeze together bring two more back.
 //   - A skipped poll is never evidence. While a url's newest reading was taken before polls that
 //     parking skipped (ReadingPredatesPark), nothing may judge the url by that reading: not the lag
 //     check, the probe's score, the head-stall rule or the sync score.
-//   - A backup that fails a poll is not parked, so its recovery is noticed at the normal cadence.
+//   - A backup that fails a poll, or answers its heartbeat with a head that stood still, is not
+//     parked: it is polled at the normal cadence until it is well, or the head-stall rule takes it out.
 //
 // The state is per pod, like idle mode's. A url is polled slowly only once every pod has parked it.
 
@@ -43,8 +45,16 @@ const ParkPollIntervalFlagName = "chain-tracker-park-poll-interval"
 // it cannot be turned off: a backup that dies unused has to be noticed before it is needed.
 const DefaultParkPollInterval = 5 * time.Minute
 
+// parkPollIntervalLimit is the longest heartbeat that keeps an alert on a provider standing still
+// quiet: one that fires once a block has not moved for 10 minutes, a 5m window and a 5m hold. A poll
+// goes out up to a tracker interval after the heartbeat is due, a minute at most, and the rest is
+// margin for the scrape. Over it the router warns and does not cap: the alert is the operator's.
+const parkPollIntervalLimit = 8 * time.Minute
+
 // minParkVoters is how many providers stay polled on a chain: the fewest that can show one of them
-// is behind.
+// is behind. They are also the whole electorate for the chain's height. Two that agree on a wrong
+// block are a majority, and the parked backups that would have outvoted or tied them are not asked
+// (docs/PARKED-BACKUPS.md, Limits).
 const minParkVoters = 2
 
 // parkFailedPollsToJudge is how many polls in a row must fail before a parked backup is judged on
@@ -78,6 +88,14 @@ func resolveParkConfig(parkAfter, parkPollInterval, flatPollInterval time.Durati
 	if parkPollInterval == 0 {
 		parkPollInterval = DefaultParkPollInterval
 	}
+	if parkPollInterval > parkPollIntervalLimit {
+		utils.FormatWarning("--"+ParkPollIntervalFlagName+" is long enough for an alert on a provider whose block stands still for 10 minutes to fire on every parked backup", nil,
+			utils.LogAttr("provided", parkPollInterval),
+			utils.LogAttr("limit", parkPollIntervalLimit),
+			utils.LogAttr("chainID", chainID),
+			utils.LogAttr("apiInterface", apiInterface),
+		)
+	}
 	return parkAfter, max(parkPollInterval, chaintracker.HealthyPollInterval(flatPollInterval))
 }
 
@@ -96,16 +114,19 @@ type parkURL struct {
 	url    string
 	owners []string // provider names, sorted, unique
 	// votes is whether the url's polls are evidence about the chain's head: in rotation, tracked,
-	// has answered with a block, and its last poll did not fail.
+	// has answered with a block, its last poll did not fail, and its head moves (headStoodStill).
 	votes bool
+	// slow is a WebSocket url polled slowly beside the url that reads its provider's head
+	// (IsSlowPolled). The consensus leaves it out, so it does not keep its provider's vote.
+	slow bool
 	// quietBackup is whether every provider that lists the url lists it as a backup and has gone
 	// unused for the window.
 	quietBackup bool
 }
 
-// planParking picks the urls to park: every voting quiet backup, except the ones needed to keep
-// minParkVoters providers polled. The backups kept are the first by provider name and url, so every
-// pod keeps the same ones and the fleet gate shares their polls.
+// planParking picks the urls to park: every quiet backup whose polls are evidence, except the ones
+// needed to keep minParkVoters providers polled. The backups kept are the first by provider name and
+// url, so every pod keeps the same ones and the fleet gate shares their polls.
 func planParking(urls []parkURL) map[string]struct{} {
 	polled := make(map[string]struct{}) // voters that stay polled, by first owner: one per provider
 	var parkable []parkURL
@@ -117,7 +138,9 @@ func planParking(urls []parkURL) map[string]struct{} {
 			parkable = append(parkable, u)
 			continue
 		}
-		polled[u.owners[0]] = struct{}{}
+		if !u.slow {
+			polled[u.owners[0]] = struct{}{}
+		}
 	}
 	sort.Slice(parkable, func(i, j int) bool {
 		if parkable[i].owners[0] != parkable[j].owners[0] {
@@ -127,7 +150,7 @@ func planParking(urls []parkURL) map[string]struct{} {
 	})
 	parked := make(map[string]struct{}, len(parkable))
 	for _, u := range parkable {
-		if _, counted := polled[u.owners[0]]; !counted && len(polled) < minParkVoters {
+		if _, counted := polled[u.owners[0]]; !counted && !u.slow && len(polled) < minParkVoters {
 			polled[u.owners[0]] = struct{}{}
 			continue
 		}
@@ -202,6 +225,21 @@ func (m *EndpointMonitor) providerQuiet(provider string, now time.Time) bool {
 	return now.Sub(time.Unix(0, stamp.Load())) > m.park.after
 }
 
+// headStoodStill reports whether a url's last answered poll came StallGrace or more after its highest
+// block last went up. That is the clock of the head-stall rule, without the chain tip above the url
+// that the rule also needs: when every polled url freezes together, only a parked one can raise the tip.
+//
+// It must do so before the chain is OutlierThreshold blocks ahead. Past that distance a parked
+// backup's answer reads as an outlier. Two frozen urls that outvote the one backup left to bring back
+// are a majority, which ChainState never overrules (MAG-4632): they hold the tip and are never marked.
+// Against two backups it is a tie, and the tip follows the backups after about 30 s more.
+//
+// It is counted up to the last answer and not up to now, so a parked backup, or a url whose polls
+// other pods make, never stands still because nobody asked it.
+func (m *EndpointMonitor) headStoodStill(obs EndpointObservation) bool {
+	return obs.LastSuccessfulPoll.Sub(obs.HighestBlockSince) >= m.StallGrace()
+}
+
 // UpdateParking plans parking again from the chain's current endpoints. The probe loop calls it once
 // per cycle, after it has settled which endpoints are in rotation.
 func (m *EndpointMonitor) UpdateParking(candidates []ParkCandidate, now time.Time) {
@@ -235,7 +273,8 @@ func (m *EndpointMonitor) UpdateParking(candidates []ParkCandidate, now time.Tim
 		}
 		_, tracked := m.GetTracker(url)
 		obs, _ := m.GetObservation(url)
-		u.votes = u.votes && tracked && obs.LatestBlock > 0 && obs.ConsecutivePollFailures == 0
+		u.votes = u.votes && tracked && obs.LatestBlock > 0 && obs.ConsecutivePollFailures == 0 && !m.headStoodStill(obs)
+		u.slow = m.IsSlowPolled(url)
 		owners[url] = u.owners
 		urls = append(urls, *u)
 	}

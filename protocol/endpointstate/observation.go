@@ -218,7 +218,6 @@ func (m *EndpointMonitor) recordPollObservation(endpointURL string, gen uint64, 
 		o.LastPollError = ""
 		o.ConsecutivePollFailures = 0
 		answeredBlock = block // the url answered; the tip store's verdict below is a separate question
-		m.noteReading(endpointURL)
 		// Stall evidence: an answer that does not go above the highest block seen is one more
 		// cycle without moving; a new highest block resets the count.
 		o.noteAnsweredBlockLocked(block, at, true)
@@ -239,6 +238,7 @@ func (m *EndpointMonitor) recordPollObservation(endpointURL string, gen uint64, 
 				publishBlock = block
 			}
 		}
+		m.noteReading(endpointURL)
 	} else {
 		if err != nil {
 			o.LastPollError = err.Error()
@@ -307,7 +307,7 @@ func (m *EndpointMonitor) RecordRelayObservation(endpointURL string, gen uint64,
 		return false
 	}
 	answeredBlock = block
-	m.noteReading(endpointURL)
+	defer m.noteReading(endpointURL) // once the store below has the block
 
 	// Register the endpoint in the observation map (if a relay is the first thing we ever
 	// see for it) so SnapshotObservations — which iterates the map — includes a relay-only
