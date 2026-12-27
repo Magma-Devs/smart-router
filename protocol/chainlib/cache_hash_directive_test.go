@@ -38,7 +38,9 @@ func TestHashCacheRequest_RequestedExtensions(t *testing.T) {
 		{name: "a name the parser dropped", header: "a1", want: ""},
 		{name: "a dropped name beside a taken one", header: "a1,archive", taken: archive, want: "archive"},
 		{name: "a dropped name on a request the router sent to archive", header: "a1", taken: archive, want: ""},
-		{name: "a spelling the parser dropped", header: "Archive", want: ""},
+		{name: "archive in capitals, with spaces", header: " Archive , a1", taken: archive, want: "archive"},
+		{name: "no extensions", header: " None", want: "none"},
+		{name: "no extensions beside a taken one", header: "none,archive", taken: archive, want: "archive"},
 		{name: "a header that names nothing", header: " , ", want: ""},
 	}
 	for _, tc := range cases {
