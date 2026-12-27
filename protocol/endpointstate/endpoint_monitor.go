@@ -150,12 +150,12 @@ type EndpointMonitor struct {
 	averageBlockTime time.Duration
 	// flatPollInterval is the FIXED dedicated-poll cadence handed to every tracker this
 	// monitor creates (chaintracker.ChainTrackerConfig.FlatPollInterval):
-	// averageBlockTime/divisor, resolved ONCE at construction from the operator's
-	// PollIntervalDivisor. See poll_cadence.go for the knob and the bounds on it.
+	// averageBlockTime/divisor, never under MinPollInterval, resolved ONCE at construction from
+	// the operator's PollIntervalDivisor. See poll_cadence.go for the knob and the bounds on it.
 	flatPollInterval time.Duration
 	// stallCycles is how many tracker cycles without a new highest block mark an endpoint
-	// head-stalled (MAG-3986). Computed once at construction from the same validated divisor that
-	// produced flatPollInterval (stallCyclesFor), so it is never re-derived from the rounded interval.
+	// head-stalled (MAG-3986). Computed once at construction from the same block time and validated
+	// divisor that produced flatPollInterval (stallCyclesFor), never from the rounded interval.
 	stallCycles int
 	// tipStaleAfter is the per-endpoint tip staleness horizon (T4/C-D): the shared
 	// chainstate.StalenessWindow, derived once and passed to every endpointtip.Store.Set to
@@ -393,7 +393,7 @@ func NewEndpointMonitor(ctx context.Context, config EndpointChainTrackerConfig) 
 		apiInterface:      config.ApiInterface,
 		averageBlockTime:  avgBlockTime,
 		flatPollInterval:  flatPollInterval,
-		stallCycles:       stallCyclesFor(pollDivisor),
+		stallCycles:       stallCyclesFor(avgBlockTime, pollDivisor),
 		tipStaleAfter:     chainstate.StalenessWindow(avgBlockTime),
 		blocksToSave:      blocksToSave,
 		retryMinDelay:     defaultTrackerStartRetryMin,
