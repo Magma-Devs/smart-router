@@ -25,9 +25,10 @@ var errNoInflateLimit = errors.New("inflating gzip: no limit above zero")
 var gzipReaders sync.Pool
 
 // maxInflatedReplyBytes bounds what the router inflates of a node's reply in a lone gzip under a
-// status below 400: 512 MiB, common.GRPCMaxCallRecvMsgSize, the size the router takes of any gRPC
-// message, so one figure covers every interface. A reply under a status of 400 or more is inflated
-// within maxDecodedBodyBytes instead (readFailedGzipReply).
+// status below 400: 512 MiB, common.GRPCMaxCallRecvMsgSize, the size the router takes of a gRPC
+// message unless the url sets its own (GrpcConfig.MaxReceiveMessageSize), so every interface has one
+// default. A reply under a status of 400 or more is inflated within maxDecodedBodyBytes instead
+// (readFailedGzipReply).
 const maxInflatedReplyBytes = common.GRPCMaxCallRecvMsgSize
 
 // inflatedReplyBoundOverride, when not zero, replaces maxInflatedReplyBytes for every read
@@ -68,7 +69,8 @@ func SwapInflatedReplyBoundForTest(bound int) (restore func()) {
 //
 // A reply under a status below 400 is inflated within maxInflatedReplyBytes (512 MiB).
 // One that does not inflate within it is not read, as a stream that does not inflate is
-// not: the relay ranks it as no answer, and another provider is asked.
+// not: the relay ranks it as no answer, and another provider is asked. A write's copy so
+// answered may have run.
 //
 // A failed reply (a status of 400 or more) is inflated within maxDecodedBodyBytes, as
 // a node's failed answer in any other coding is decoded (decodeContentCodings,

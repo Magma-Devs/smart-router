@@ -5,11 +5,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -117,6 +121,7 @@ func TestAGzipReplyBelow400_IsInflatedWithinTheBound(t *testing.T) {
 
 		t.Run(fmt.Sprintf("%s, one byte past the bound, is not read and the backup answers", iface.name), func(t *testing.T) {
 			withFreshRelayHoldoff(t)
+			relayEnds := captureRelayEnds(t)
 			pastTheBound := answer.padded(gzipReplyBoundForTest + 1)
 			require.Len(t, pastTheBound, gzipReplyBoundForTest+1)
 			var primaryAsked, backupAsked atomic.Int32
@@ -130,6 +135,13 @@ func TestAGzipReplyBelow400_IsInflatedWithinTheBound(t *testing.T) {
 			require.Empty(t, read.header.Values("Content-Encoding"))
 			require.EqualValues(t, 1, primaryAsked.Load(), "the primary is asked first")
 			require.EqualValues(t, 1, backupAsked.Load(), "the backup is asked")
+			require.Eventually(t, func() bool { return len(relayEnds()) > 0 }, 5*time.Second, 10*time.Millisecond)
+			require.Equal(t, attemptOutcomeTransportError, relayEndAttemptOutcome(t, relayEnds(), "upstream-1"),
+				"relay_end files the primary's attempt as one no reply came back from")
+			guid, err := strconv.ParseUint(read.guid, 10, 64)
+			require.NoError(t, err)
+			_, attempts := relayEndAttemptCodes(t, relayEnds, guid)
+			require.Equal(t, relayEndAttemptCode{ErrorCode: "UNKNOWN_ERROR", Retryable: true}, attempts[0])
 		})
 
 		t.Run(fmt.Sprintf("%s, past the bound on the only provider, gets the router's own error", iface.name), func(t *testing.T) {
@@ -150,6 +162,59 @@ func TestAGzipReplyBelow400_IsInflatedWithinTheBound(t *testing.T) {
 			}
 			require.Equal(t, http.StatusBadGateway, read.status, read.body)
 			require.NotEmpty(t, routerErrorMessage(t, iface, read.body), read.body)
+		})
+	}
+}
+
+// A write that every node accepted, in a gzip that inflates past the bound, has no answer the router
+// can read, so a copy may have run: the client gets the router's unknown outcome, with
+// Router-Write-Outcome: unknown, on every HTTP interface, never the 502 a read gets, and no part of
+// the reply. The same acceptance at the bound is read, and is no unknown outcome.
+func TestAWriteReplyPastTheGzipBound_IsAnUnknownOutcome(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	t.Cleanup(routersession.SwapInflatedReplyBoundForTest(gzipReplyBoundForTest))
+	graphQLWrite := failedReplyInterface{
+		name: "graphql", chainID: "SUI", apiInterface: spectypes.APIInterfaceGraphQL, parser: suiGraphQLWriteParser,
+		method: http.MethodPost, path: "/", graphQLShape: true,
+		body: `{"query":"mutation { executeTransaction(transactionDataBcs: \"x\", signatures: [\"y\"]) { digest } }"}`,
+	}
+	for _, write := range []struct {
+		iface          failedReplyInterface
+		prefix, suffix string // the node's acceptance, around its padding
+		unknownStatus  int
+	}{
+		{evmWrite, `{"jsonrpc":"2.0","id":77,"result":"0xabc","pad":"`, `"}`, http.StatusOK},
+		{tendermintPostWrite, `{"jsonrpc":"2.0","id":77,"result":{"code":0,"data":"","log":"","hash":"ABC","pad":"`, `"}}`, http.StatusOK},
+		{restWrite, `{"tx_response":{"code":0,"txhash":"ABC","pad":"`, `"}}`, http.StatusInternalServerError},
+		{graphQLWrite, `{"data":{"executeTransaction":{"digest":"D1"}},"extensions":{"pad":"`, `"}}`, http.StatusOK},
+	} {
+		write.iface.headers = map[string]string{"Accept-Encoding": "identity"}
+		send := func(t *testing.T, size int) failedReplyClientRead {
+			withFreshRelayHoldoff(t)
+			acceptance := write.prefix + strings.Repeat("a", size-len(write.prefix)-len(write.suffix)) + write.suffix
+			var a, b atomic.Int32
+			read := startFailedReplyRouter(t, write.iface,
+				gzipUpstream(t, acceptance, true, &a), gzipUpstream(t, acceptance, true, &b))()
+			require.NotZero(t, a.Load()+b.Load())
+			require.Empty(t, read.header.Values("Content-Encoding"))
+			return read
+		}
+
+		t.Run(write.iface.name+", at the bound, is read", func(t *testing.T) {
+			read := send(t, gzipReplyBoundForTest)
+			require.Equal(t, http.StatusOK, read.status)
+			require.NotEqual(t, writeOutcomeUnknown, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			require.Contains(t, read.body, strings.Repeat("a", 64), "the node's acceptance is served")
+		})
+
+		t.Run(write.iface.name+", one byte past the bound, is an unknown outcome", func(t *testing.T) {
+			read := send(t, gzipReplyBoundForTest+1)
+			require.Equal(t, writeOutcomeUnknown, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			require.Equal(t, write.unknownStatus, read.status)
+			require.NotContains(t, read.body, strings.Repeat("a", 64), "no part of the reply is served")
 		})
 	}
 }
