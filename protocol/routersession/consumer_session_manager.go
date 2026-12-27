@@ -5014,8 +5014,8 @@ func (csm *ConsumerSessionManager) checkAndUnblockHealthyReBlockedProviders(ctx 
 		//
 		// The report state comes from the CARRIED BLOCK RECORD, not from csm.reportedProviders.
 		// The live register cannot answer this question at an epoch transition: UpdateAllProviders
-		// calls reportedProviders.Reset() in its body, while this pass runs from a defer that
-		// sleeps first — so the register is always already empty by the time we get here. Reading
+		// calls reportedProviders.Reset() in its body, before it starts the goroutine this pass
+		// runs in — so a report made before the update is gone by the time we get here. Reading
 		// it made every non-backup look unreported, sent all of them down the immediate-unblock
 		// branch, and left this else-branch unreachable for regular providers. The whole point of
 		// re-blocking them ("prevents known-bad providers from getting a clean slate") was undone
