@@ -43,7 +43,12 @@ func stuckSince(block int64, cycles int, since time.Time) endpointstate.Endpoint
 }
 
 type stallHarness struct {
-	obs       stallObs
+	obs stallObs
+	// tip is the chain tip the step is given, and every test says which: the step marks a url only
+	// below the tip (MAG-4632), so a test that left it to the harness would not say what it tests.
+	// noTip gives the step no tip (0), as when ChainState's tip is stale or not checked yet.
+	tip       int64
+	noTip     bool
 	state     headStallState
 	recovered []string
 	grace     time.Duration
@@ -66,9 +71,34 @@ func (h *stallHarness) stepIdle(t *testing.T, now time.Time, endpoints ...*route
 
 func (h *stallHarness) run(t *testing.T, now time.Time, addPaused bool, endpoints ...*routersession.EndpointWithDirectConnection) headStallResult {
 	t.Helper()
-	return runHeadStallStep(endpoints, h.obs.get, stallN, h.grace, now, addPaused,
+	tip := h.tip
+	switch {
+	case h.noTip:
+		tip = 0
+	case tip == 0:
+		t.Fatal("the test must say which chain tip the step is given: set h.tip, or h.noTip for a step with none")
+	}
+	return runHeadStallStep(endpoints, h.obs.get, tip, stallN, h.grace, now, addPaused,
 		func(p string) { h.recovered = append(h.recovered, p) },
 		&h.state, nil)
+}
+
+// checkedChainTip is a ChainState whose tip is block, fresh and checked: two urls agree on it, so a
+// majority has confirmed it. A tip a single answer set is provisional, and the head-stall step marks
+// nothing on it (MAG-4632).
+func checkedChainTip(t *testing.T, averageBlockTime time.Duration, block int64) *chainstate.ChainState {
+	t.Helper()
+	cs := chainstate.New("ETH1", chainstate.DefaultConfig(averageBlockTime))
+	cs.SetLatestBlock(block)
+	now := time.Now()
+	cs.Recompute([]chainstate.BlockObservation{
+		{URL: "https://a", Block: block, ObservedAt: now},
+		{URL: "https://b", Block: block, ObservedAt: now},
+	})
+	tip, ok := cs.GetCheckedLatestBlock()
+	require.True(t, ok)
+	require.Equal(t, block, tip)
+	return cs
 }
 
 func backupEp(url, provider string) *routersession.EndpointWithDirectConnection {
@@ -89,6 +119,7 @@ var stallNow = time.Unix(1_900_000_000, 0)
 // not N-1, and its repeat votes are now refused.
 func TestHeadStall_PrimaryOutAtN_BackupTakesOver(t *testing.T) {
 	h := newStallHarness()
+	h.tip = 5000 // the backup is on the chain's head
 	primary := ep("https://primary", "customer-node", true)
 	backup := backupEp("https://chainstack", "chainstack")
 	h.obs["https://chainstack"] = stuckAt(5000, 0)
@@ -116,6 +147,7 @@ func TestHeadStall_PrimaryOutAtN_BackupTakesOver(t *testing.T) {
 // list (H1).
 func TestHeadStall_RemovedOnlyAboveStuckBlock(t *testing.T) {
 	h := newStallHarness()
+	h.tip = 5000
 	primary := ep("https://primary", "customer-node", true)
 	backup := backupEp("https://chainstack", "chainstack")
 	h.obs["https://chainstack"] = stuckAt(5000, 0)
@@ -140,6 +172,7 @@ func TestHeadStall_RemovedOnlyAboveStuckBlock(t *testing.T) {
 // is not judged at all — see TestHeadStall_QuietChainMarksNothing.
 func TestHeadStall_NeverEmptyKeepsTheLastUsable(t *testing.T) {
 	h := newStallHarness()
+	h.tip = 1000 // the only url is at the tip
 	only := ep("https://only", "solo", true)
 	h.obs["https://only"] = stuckAt(1000, stallN)
 	require.Equal(t, headStallResult{}, h.step(t, stallNow, only), "nothing is ahead, so there is no stall to keep")
@@ -148,6 +181,7 @@ func TestHeadStall_NeverEmptyKeepsTheLastUsable(t *testing.T) {
 	// Primary stuck, and the backup — which shows the chain moved — already disabled for node errors:
 	// the primary is the last usable endpoint, so it stays.
 	h2 := newStallHarness()
+	h2.tip = 5000 // the disabled backup still answers the chain's head
 	primary := ep("https://primary", "p", true)
 	deadBackup := backupEp("https://backup", "b")
 	deadBackup.Endpoint.Enabled = false
@@ -163,6 +197,7 @@ func TestHeadStall_NeverEmptyKeepsTheLastUsable(t *testing.T) {
 // of rotation for nothing.
 func TestHeadStall_QuietChainMarksNothing(t *testing.T) {
 	h := newStallHarness()
+	h.tip = 1000 // the chain is quiet: the tip is the block every url answers
 	a := ep("https://a", "vendor-a", true)
 	b := ep("https://b", "vendor-b", true)
 	c := backupEp("https://c", "vendor-c")
@@ -176,6 +211,7 @@ func TestHeadStall_QuietChainMarksNothing(t *testing.T) {
 
 	// The chain moves again and only b follows: a and c are now behind and go out.
 	h.obs["https://b"] = stuckAt(1001, 0)
+	h.tip = 1001
 	require.Equal(t, headStallResult{added: 2}, h.step(t, stallNow.Add(5*time.Second), a, b, c))
 	require.True(t, stalled(t, a))
 	require.False(t, stalled(t, b))
@@ -186,6 +222,7 @@ func TestHeadStall_QuietChainMarksNothing(t *testing.T) {
 // trips never-empty — and it stays held after the event reason clears.
 func TestHeadStall_EventDisabledEndpointCanAlsoStall(t *testing.T) {
 	h := newStallHarness()
+	h.tip = 5000
 	primary := ep("https://primary", "p", false) // disabled for node-error
 	backup := backupEp("https://backup", "b")
 	h.obs["https://primary"] = stuckAt(1000, stallN)
@@ -202,6 +239,7 @@ func TestHeadStall_EventDisabledEndpointCanAlsoStall(t *testing.T) {
 // keeps it rather than re-adding the reason.
 func TestHeadStall_ReleasesHighestStuckBlockWhenPoolEmpties(t *testing.T) {
 	h := newStallHarness()
+	h.tip = 9000
 	a := ep("https://a", "pa", true)
 	b := ep("https://b", "pb", true)
 	c := backupEp("https://c", "pc")
@@ -229,6 +267,7 @@ func TestHeadStall_ReleasesHighestStuckBlockWhenPoolEmpties(t *testing.T) {
 
 func TestHeadStall_ReleaseTieGoesToMostRecent(t *testing.T) {
 	h := newStallHarness()
+	h.tip = 9000
 	a := ep("https://a", "pa", true)
 	b := ep("https://b", "pb", true)
 	keep := ep("https://keep", "pk", true)
@@ -249,6 +288,7 @@ func TestHeadStall_ReleaseTieGoesToMostRecent(t *testing.T) {
 // endpoint, or never-empty would let the last real endpoint go.
 func TestHeadStall_DuplicatePointerCountedOnce(t *testing.T) {
 	h := newStallHarness()
+	h.tip = 5000
 	both := ep("https://both", "dual", true)
 	dupe := &routersession.EndpointWithDirectConnection{Endpoint: both.Endpoint, ProviderAddress: "dual", Backup: true}
 	dead := ep("https://ahead", "other", false) // shows the chain moved, but cannot serve
@@ -263,6 +303,7 @@ func TestHeadStall_DuplicatePointerCountedOnce(t *testing.T) {
 // endpoints took the archive entry out and left archive/trace requests with nowhere to go.
 func TestHeadStall_ArchiveURLListedTwiceIsOneNode(t *testing.T) {
 	h := newStallHarness()
+	h.tip = 5000
 	archive := ep("https://node", "solo", true)
 	plain := ep("https://node", "solo", true)
 	dead := backupEp("https://backup", "backup") // shows the chain moved, but is disabled
@@ -279,6 +320,7 @@ func TestHeadStall_ArchiveURLListedTwiceIsOneNode(t *testing.T) {
 // With a second node, the stuck url goes out whole — both of its entries — and comes back whole.
 func TestHeadStall_ArchiveURLListedTwiceGoesOutAndBackTogether(t *testing.T) {
 	h := newStallHarness()
+	h.tip = 5000
 	stuckArchive := ep("https://a", "vendor", true)
 	stuckPlain := ep("https://a", "vendor", true)
 	freshArchive := ep("https://b", "vendor", true)
@@ -300,6 +342,7 @@ func TestHeadStall_ArchiveURLListedTwiceGoesOutAndBackTogether(t *testing.T) {
 	require.False(t, stalled(t, freshPlain))
 
 	h.obs["https://a"] = stuckAt(5001, 0)
+	h.tip = 5001
 	require.Equal(t, headStallResult{removed: 1, added: 1}, h.step(t, stallNow.Add(10*time.Second), all...))
 	require.False(t, stalled(t, stuckArchive))
 	require.False(t, stalled(t, stuckPlain))
@@ -360,6 +403,7 @@ func TestHeadStall_WebsocketURLDoesNotSatisfyNeverEmpty(t *testing.T) {
 	require.False(t, wss.Endpoint.ServesDirectRelays())
 
 	h := newStallHarness()
+	h.tip = 1005 // the wss url votes on the tip like any other
 	h.obs["https://node"] = stuckAt(1000, stallN)
 	h.obs["wss://node"] = stuckAt(1005, 0) // a moving wss url still shows the chain moved
 	require.Equal(t, headStallResult{kept: 1}, h.step(t, stallNow, https, wss))
@@ -384,13 +428,9 @@ func TestConsensusObservations_ExcludesStalledURLs(t *testing.T) {
 	require.Len(t, consensusObservations(snap, nil), 3, "with nothing stalled every known block votes")
 }
 
-// The Plasma lock, replayed against a real ChainState (PLASMAT, 2026-09-25). Tatum froze at N
-// and kept repeating it; Chainstack climbed but its blocks were more than OutlierThreshold above the
-// fresh tip, so they were rejected as lies while Tatum's repeats kept the tip fresh — for 70 minutes.
-// Once Tatum is head-stalled its repeats stop voting, the tip goes stale after TTL, and the stale tip
-// adopts Chainstack's real block.
-func TestOnTipObservation_StalledRepeatsNoLongerPinTheTip(t *testing.T) {
-	const n = int64(34489455)
+// plasmaChainState is the ChainState of the Plasma lock tests, on a clock the test moves: an outlier
+// limit of 512 blocks, and 10 s for both the freshness window and the TTL.
+func plasmaChainState() (*chainstate.ChainState, *manualClock) {
 	clk := &manualClock{t: time.Unix(1_758_784_000, 0)}
 	cs := chainstate.NewWithClock("PLASMAT", chainstate.Config{
 		BucketWidth:      5,
@@ -398,6 +438,17 @@ func TestOnTipObservation_StalledRepeatsNoLongerPinTheTip(t *testing.T) {
 		StalenessWindow:  10 * time.Second,
 		TTL:              10 * time.Second,
 	}, clk.now)
+	return cs, clk
+}
+
+// The Plasma lock, replayed against a real ChainState (PLASMAT, 2026-09-25). Tatum froze at N
+// and kept repeating it; Chainstack climbed but its blocks were more than OutlierThreshold above the
+// fresh tip, so they were rejected as lies while Tatum's repeats kept the tip fresh — for 70 minutes.
+// Once Tatum is head-stalled its repeats stop voting, the tip goes stale after TTL, and the stale tip
+// adopts Chainstack's real block.
+func TestOnTipObservation_StalledRepeatsNoLongerPinTheTip(t *testing.T) {
+	const n = int64(34489455)
+	cs, clk := plasmaChainState()
 	rpcss := &RPCSmartRouterServer{chainState: cs}
 	const tatum, chainstack = "https://tatum", "https://chainstack"
 
@@ -486,6 +537,7 @@ func TestResetEndpointHealth_ClearsHeadStalled(t *testing.T) {
 // set must follow the endpoints, or the rebuilt url's repeat tip votes would be refused for ever.
 func TestHeadStall_StalledSetFollowsRebuiltEndpoints(t *testing.T) {
 	h := newStallHarness()
+	h.tip = 9000
 	old := ep("https://primary", "p", true)
 	other := ep("https://other", "o", true)
 	h.obs["https://primary"] = stuckAt(1000, stallN)
@@ -510,6 +562,7 @@ const btcGrace = 60 * time.Minute
 // block is ahead of the others for a few seconds. Nobody is stuck, and nobody is marked.
 func TestHeadStall_SlowChain_NewBlockMarksNobody(t *testing.T) {
 	h := newStallHarness()
+	h.tip = 975562 // c reported the new block, and the tip took it
 	h.grace = btcGrace
 	a := ep("https://a", "vendor-a", true)
 	b := ep("https://b", "vendor-b", true)
@@ -528,6 +581,7 @@ func TestHeadStall_SlowChain_NewBlockMarksNobody(t *testing.T) {
 // A slow chain's real stall is still caught, at the grace and not before.
 func TestHeadStall_SlowChain_RealStallMarkedAtTheGrace(t *testing.T) {
 	h := newStallHarness()
+	h.tip = 975571
 	h.grace = btcGrace
 	stuck := ep("https://stuck", "vendor-a", true)
 	moving := ep("https://moving", "vendor-b", true)
@@ -548,6 +602,7 @@ func TestHeadStall_SlowChain_RealStallMarkedAtTheGrace(t *testing.T) {
 // the others. Nobody is marked, at either block.
 func TestHeadStall_SlowChain_BurstAfterALongGapMarksNobody(t *testing.T) {
 	h := newStallHarness()
+	h.tip = 161823
 	h.grace = btcGrace
 	a := ep("https://a", "vendor-a", true)
 	b := ep("https://b", "vendor-b", true)
@@ -561,6 +616,7 @@ func TestHeadStall_SlowChain_BurstAfterALongGapMarksNobody(t *testing.T) {
 	require.Equal(t, headStallResult{}, h.step(t, stallNow, a, b, c))
 
 	h.obs["https://a"] = stuckSince(161824, 0, stallNow.Add(10*time.Second))
+	h.tip = 161824
 	require.Equal(t, headStallResult{}, h.step(t, stallNow.Add(10*time.Second), a, b, c))
 	require.False(t, stalled(t, b))
 	require.False(t, stalled(t, c))
@@ -570,6 +626,7 @@ func TestHeadStall_SlowChain_BurstAfterALongGapMarksNobody(t *testing.T) {
 // 19 seconds before it jumps forward. Past N cycles and behind, but inside the 30 s floor: not marked.
 func TestHeadStall_FastChain_ShortFreezeNotMarked(t *testing.T) {
 	h := newStallHarness()
+	h.tip = 5045
 	frozen := backupEp("https://frozen", "backup")
 	moving := ep("https://moving", "primary", true)
 	h.obs["https://frozen"] = stuckSince(5000, stallN*2, stallNow)
@@ -582,6 +639,7 @@ func TestHeadStall_FastChain_ShortFreezeNotMarked(t *testing.T) {
 // The same node frozen for the whole 30 seconds is marked.
 func TestHeadStall_FastChain_RealStallMarkedAtThirtySeconds(t *testing.T) {
 	h := newStallHarness()
+	h.tip = 5075
 	frozen := backupEp("https://frozen", "backup")
 	moving := ep("https://moving", "primary", true)
 	h.obs["https://frozen"] = stuckSince(5000, stallN*2, stallNow)
@@ -596,6 +654,7 @@ func TestHeadStall_FastChain_RealStallMarkedAtThirtySeconds(t *testing.T) {
 // not judged.
 func TestHeadStall_TimeWithoutNCyclesNotMarked(t *testing.T) {
 	h := newStallHarness()
+	h.tip = 5000
 	quiet := ep("https://quiet", "vendor-a", true)
 	moving := ep("https://moving", "vendor-b", true)
 	h.obs["https://quiet"] = stuckSince(1000, stallN-1, stallNow.Add(-24*time.Hour))
@@ -608,6 +667,7 @@ func TestHeadStall_TimeWithoutNCyclesNotMarked(t *testing.T) {
 // A url with no time for its highest block is not judged, whatever its counter says.
 func TestHeadStall_NoTimeForTheHighestBlockNotMarked(t *testing.T) {
 	h := newStallHarness()
+	h.tip = 5000
 	unknown := ep("https://unknown", "vendor-a", true)
 	moving := ep("https://moving", "vendor-b", true)
 	h.obs["https://unknown"] = stuckSince(1000, stallN, time.Time{})
@@ -621,6 +681,7 @@ func TestHeadStall_NoTimeForTheHighestBlockNotMarked(t *testing.T) {
 // a candidate. The kept log and counter are for a url that would have gone out.
 func TestHeadStall_InsideTheGraceIsNotKeptByNeverEmpty(t *testing.T) {
 	h := newStallHarness()
+	h.tip = 5000
 	primary := ep("https://primary", "p", true)
 	deadBackup := backupEp("https://backup", "b")
 	deadBackup.Endpoint.Enabled = false
@@ -636,6 +697,7 @@ func TestHeadStall_InsideTheGraceIsNotKeptByNeverEmpty(t *testing.T) {
 // and its provider returns to the valid list, instead of waiting for the next client request.
 func TestHeadStall_Idle_RecoveredURLComesBackWithoutAWake(t *testing.T) {
 	h := newStallHarness()
+	h.tip = 5060
 	primary := ep("https://primary", "vendor-primary", true)
 	backup := backupEp("https://backup", "vendor-backup")
 	h.obs["https://backup"] = stuckAt(5060, 0)
@@ -647,8 +709,9 @@ func TestHeadStall_Idle_RecoveredURLComesBackWithoutAWake(t *testing.T) {
 	require.Equal(t, headStallResult{}, h.stepIdle(t, stallNow.Add(5*time.Second), primary, backup))
 	require.True(t, stalled(t, primary))
 
-	// The heartbeat polls it: it answers above the block it was stuck on.
+	// The heartbeat polls it: it answers above the block it was stuck on, and the tip takes its block.
 	h.obs["https://primary"] = stuckAt(5090, 0)
+	h.tip = 5090
 	require.Equal(t, headStallResult{removed: 1}, h.stepIdle(t, stallNow.Add(5*time.Minute), primary, backup))
 	require.False(t, stalled(t, primary))
 	require.True(t, primary.Endpoint.IsUsable())
@@ -661,6 +724,7 @@ func TestHeadStall_Idle_RecoveredURLComesBackWithoutAWake(t *testing.T) {
 // first. A url that moved and is not behind comes back.
 func TestHeadStall_Idle_AURLThatFrozeAgainBehindTheTipStaysOut(t *testing.T) {
 	h := newStallHarness()
+	h.tip = 1100
 	a := ep("https://a", "vendor-a", true)
 	b := backupEp("https://b", "vendor-b")
 	h.obs["https://a"] = stuckAt(1000, stallN)
@@ -683,6 +747,7 @@ func TestHeadStall_Idle_AURLThatFrozeAgainBehindTheTipStaysOut(t *testing.T) {
 // it yet keeps its place. The same evidence marks it on the first cycle after the wake.
 func TestHeadStall_Idle_AddsNothing(t *testing.T) {
 	h := newStallHarness()
+	h.tip = 1100
 	a := ep("https://a", "vendor-a", true)
 	b := backupEp("https://b", "vendor-b")
 	h.obs["https://a"] = stuckAt(1000, stallN)
@@ -699,6 +764,7 @@ func TestHeadStall_Idle_AddsNothing(t *testing.T) {
 // each url's last heartbeat. It resumes with add on the first cycle after the wake.
 func TestHeadStall_Idle_NeverEmptyWaitsForTheWake(t *testing.T) {
 	h := newStallHarness()
+	h.tip = 9000
 	a := ep("https://a", "pa", true)
 	c := backupEp("https://c", "pc")
 	h.obs["https://a"] = stuckAt(1000, stallN)
@@ -716,9 +782,15 @@ func TestHeadStall_Idle_NeverEmptyWaitsForTheWake(t *testing.T) {
 // A url verification holds out of rotation is no evidence the chain moved (MAG-5134), as its block
 // is no vote on the chain tip: on a quiet chain, a held url answering a higher block takes no
 // admitted url out. An admitted url ahead does, and so does a url one entry of which is admitted.
+//
+// The step reads the chain tip (MAG-4632), and the tip is where a held url's block is left out
+// (unverifiedVoter; TestTipVotes_AHeldURLDoesNotVote and TestTipVotes_AURLWithAnEntryWhoseChecksRanVotes
+// hold that half). So each case gives the step the tip that rule leaves: the admitted urls' block
+// when only a held url is ahead, the block ahead when an admitted entry answered it.
 func TestHeadStall_AHeldURLsBlockIsNoEvidenceTheChainMoved(t *testing.T) {
-	run := func(ahead ...*routersession.EndpointWithDirectConnection) (aOut, bOut bool) {
+	run := func(tip int64, ahead ...*routersession.EndpointWithDirectConnection) (aOut, bOut bool) {
 		h := newStallHarness()
+		h.tip = tip
 		a := ep("grpc://a:9090", "provider-a", true)
 		b := ep("grpc://b:9090", "provider-b", true)
 		h.obs["grpc://a:9090"] = stuckAt(1000, stallN)
@@ -735,12 +807,247 @@ func TestHeadStall_AHeldURLsBlockIsNoEvidenceTheChainMoved(t *testing.T) {
 		return e
 	}
 
-	aOut, bOut := run(held("grpc://c:9090"))
+	aOut, bOut := run(1000, held("grpc://c:9090"))
 	require.False(t, aOut || bOut, "a held url ahead takes no admitted url out")
 
-	aOut, bOut = run(ep("grpc://c:9090", "provider-c", true))
+	aOut, bOut = run(5000, ep("grpc://c:9090", "provider-c", true))
 	require.True(t, aOut && bOut, "control: an admitted url ahead does")
 
-	aOut, bOut = run(held("grpc://c:9090"), ep("grpc://c:9090", "provider-c", true))
+	aOut, bOut = run(5000, held("grpc://c:9090"), ep("grpc://c:9090", "provider-c", true))
 	require.True(t, aOut && bOut, "a url with an admitted entry is admitted")
+}
+
+// MAG-4632 — the bar is the chain tip, not the highest block a url has ever answered.
+
+// One url answered a block far above the chain once. The tip refused it (ChainState's outlier guard)
+// and stays on the real chain, so on a quiet chain the honest urls are level with the tip and none is
+// marked. Before, that one answer was the bar until the chain passed it, and every honest url went
+// out each time the chain was quiet for the grace.
+//
+// This covers an answer the tip refuses. An answer close enough for the tip to take it (inside the
+// outlier limit) moves the tip itself, and the honest urls below it are still marked until the chain
+// passes it: this step trusts the tip.
+func TestHeadStall_OneTooHighAnswerMarksNoHonestURL(t *testing.T) {
+	h := newStallHarness()
+	h.tip = 1000
+	a := ep("https://a", "vendor-a", true)
+	b := ep("https://b", "vendor-b", true)
+	liar := ep("https://liar", "vendor-liar", true)
+	h.obs["https://a"] = stuckAt(1000, stallN)
+	h.obs["https://b"] = stuckAt(1000, stallN)
+	h.obs["https://liar"] = stuckAt(6_200_000_000, stallN)
+
+	require.Equal(t, headStallResult{}, h.step(t, stallNow, a, b, liar))
+	require.False(t, stalled(t, a))
+	require.False(t, stalled(t, b))
+	require.False(t, stalled(t, liar))
+}
+
+// The too-high answer does not hide a real stall either: a url the tip has moved past is still marked.
+func TestHeadStall_RealStallStillMarkedBesideATooHighAnswer(t *testing.T) {
+	h := newStallHarness()
+	h.tip = 1100
+	a := ep("https://a", "vendor-a", true)
+	b := ep("https://b", "vendor-b", true)
+	liar := ep("https://liar", "vendor-liar", true)
+	h.obs["https://a"] = stuckAt(1000, stallN)
+	h.obs["https://b"] = stuckAt(1100, 0)
+	h.obs["https://liar"] = stuckAt(6_200_000_000, stallN)
+
+	require.Equal(t, headStallResult{added: 1}, h.step(t, stallNow, a, b, liar))
+	require.True(t, stalled(t, a))
+	require.False(t, stalled(t, b))
+	require.False(t, stalled(t, liar), "a url above the tip is not behind it")
+}
+
+// With no fresh tip there is no proof the chain is ahead of anyone, so nothing is marked, however far
+// apart the urls are. A url already out is still released by its own block going up.
+func TestHeadStall_NoFreshTipMarksNothing(t *testing.T) {
+	h := newStallHarness()
+	h.tip = 1100
+	a := ep("https://a", "vendor-a", true)
+	b := backupEp("https://b", "vendor-b")
+	h.obs["https://a"] = stuckAt(1000, stallN)
+	h.obs["https://b"] = stuckAt(1100, 0)
+	require.Equal(t, headStallResult{added: 1}, h.step(t, stallNow, a, b))
+
+	h.noTip = true
+	c := ep("https://c", "vendor-c", true)
+	h.obs["https://c"] = stuckAt(900, stallN)
+	require.Equal(t, headStallResult{}, h.step(t, stallNow.Add(5*time.Second), a, b, c))
+	require.True(t, stalled(t, a), "a missing tip releases nothing")
+	require.False(t, stalled(t, c))
+
+	h.obs["https://a"] = stuckAt(1001, 1)
+	require.Equal(t, headStallResult{removed: 1}, h.step(t, stallNow.Add(10*time.Second), a, b, c))
+	require.False(t, stalled(t, a))
+}
+
+// The step that adds reads the tip only when it is fresh and checked. The step that only removes
+// (idle or waking) reads the last accepted tip, fresh or not, checked or not: idle heartbeats can be
+// further apart than the freshness window, and without a tip a url that moved once and froze again
+// behind it would come back.
+func TestHeadStallChainTip_FreshAndCheckedWhileAdding_LastAcceptedWhilePaused(t *testing.T) {
+	cs := chainstate.New("ETH1", chainstate.DefaultConfig(12*time.Second))
+	rpcss := &RPCSmartRouterServer{chainState: cs}
+	require.Zero(t, rpcss.headStallChainTip(false), "no tip yet")
+	require.Zero(t, rpcss.headStallChainTip(true), "no tip yet")
+
+	// The first answer of a pod: nothing checked it.
+	cs.SetLatestBlock(1100)
+	tip, fresh := cs.GetLatestBlock()
+	require.True(t, fresh)
+	require.Equal(t, int64(1100), tip, "every other reader has the tip")
+	require.Zero(t, rpcss.headStallChainTip(false), "a tip nothing has checked marks nothing")
+	require.Equal(t, int64(1100), rpcss.headStallChainTip(true))
+
+	// Two urls agree on it: a majority has checked it.
+	now := time.Now()
+	cs.Recompute([]chainstate.BlockObservation{
+		{URL: "https://a", Block: 1100, ObservedAt: now},
+		{URL: "https://b", Block: 1100, ObservedAt: now},
+	})
+	require.Equal(t, int64(1100), rpcss.headStallChainTip(false))
+	require.Equal(t, int64(1100), rpcss.headStallChainTip(true))
+
+	// An hour with nothing confirming it: far past the 120 s freshness window.
+	cs.SetDebugClockOffset(time.Hour)
+	require.Zero(t, rpcss.headStallChainTip(false), "a tip that is not fresh marks nothing")
+	require.Equal(t, int64(1100), rpcss.headStallChainTip(true), "the idle step still knows where the chain was")
+
+	require.Zero(t, (&RPCSmartRouterServer{}).headStallChainTip(true), "no ChainState wired")
+}
+
+// stallPod is two urls of one interface fed to a real ChainState the way the router feeds them, for
+// the tests of the tip as the head-stall bar: each second both urls answer (the monitor's two hooks,
+// which drop a head-stalled url's repeats), the consensus loop ticks on every url that still votes,
+// and the head-stall step runs on the tip the server gives it.
+type stallPod struct {
+	t     *testing.T
+	clk   *manualClock
+	rpcss *RPCSmartRouterServer
+	eps   []*routersession.EndpointWithDirectConnection
+	obs   stallObs
+	last  map[string]int64
+}
+
+func newStallPod(t *testing.T, urls ...string) *stallPod {
+	t.Helper()
+	cs, clk := plasmaChainState()
+	p := &stallPod{t: t, clk: clk, rpcss: &RPCSmartRouterServer{chainState: cs}, obs: stallObs{}, last: map[string]int64{}}
+	for _, url := range urls {
+		p.eps = append(p.eps, ep(url, "vendor-"+url, true))
+	}
+	return p
+}
+
+// second plays one second: every url answers its block in heads, in the pod's url order, then the
+// consensus tick and the head-stall step. A url that answers the block it answered before has stood
+// on it since long before the test, with N cycles and more: frozen as far as the step can tell. One
+// that answers a new block reached it now.
+func (p *stallPod) second(heads map[string]int64) headStallResult {
+	p.t.Helper()
+	p.clk.advance(time.Second)
+	snap := map[string]endpointstate.EndpointObservation{}
+	for _, e := range p.eps {
+		url := e.Endpoint.NetworkAddress
+		block := heads[url]
+		repeat := p.last[url] == block
+		p.rpcss.onTipObservation(url, block, repeat)
+		p.rpcss.onEndpointAnswer(url, block)
+		if repeat {
+			p.obs[url] = stuckSince(block, stallN, p.clk.now().Add(-time.Hour))
+		} else {
+			p.obs[url] = stuckSince(block, 0, p.clk.now())
+		}
+		p.last[url] = block
+		snap[url] = endpointstate.EndpointObservation{LatestBlock: block, ObservedAt: p.clk.now()}
+	}
+	p.rpcss.chainState.Recompute(consensusObservations(snap, p.rpcss.excludedFromConsensus))
+	return runHeadStallStep(p.eps, p.obs.get, p.rpcss.headStallChainTip(false), stallN, stallGrace, p.clk.now(), false,
+		nil, &p.rpcss.headStall, nil)
+}
+
+// A url cannot hold down the tip it is judged by (MAG-4632). The Plasma shape, with the tip as the
+// head-stall bar: two urls agree on N; one freezes there and keeps answering it, the other recovers
+// 718 blocks ahead, past the outlier guard, and climbs. The frozen url's repeats keep the tip fresh at
+// N, so it is level with the tip and the step cannot mark it. Before, the step compared it with the
+// other url's block, and its mark is what freed the tip (TestOnTipObservation_StalledRepeatsNoLongerPinTheTip).
+// Now the tip frees itself: 30 s after the two split (the wait is a TTL, here 10 s, and never less
+// than 30 s) it follows the url that climbs, the frozen url is below it, and the step marks it.
+func TestHeadStall_AFrozenURLCannotHoldTheTipItIsJudgedBy(t *testing.T) {
+	const n = int64(34489455)
+	const frozen, healthy = "https://frozen", "https://healthy"
+	p := newStallPod(t, frozen, healthy)
+	cs := p.rpcss.chainState
+	frozenEp, healthyEp := p.eps[0], p.eps[1]
+
+	// Both urls stuck on N: they agree, and the agreement vouches for the tip.
+	for range 5 {
+		require.Equal(t, headStallResult{}, p.second(map[string]int64{frozen: n, healthy: n}), "a quiet chain marks nothing")
+	}
+	require.Equal(t, n, p.rpcss.headStallChainTip(false), "a majority has checked the tip")
+
+	// One recovers far ahead. For 30 s the tip holds, the frozen url is level with it, and nothing is marked.
+	head := n + 718
+	for i := range 29 {
+		head++
+		require.Equal(t, headStallResult{}, p.second(map[string]int64{frozen: n, healthy: head}), "second %d after the split", i+1)
+		tip, fresh := cs.GetLatestBlock()
+		require.True(t, fresh)
+		require.Equal(t, n, tip, "second %d after the split: the frozen url's repeats keep the tip, and the guard refuses the other", i+1)
+	}
+
+	// Nothing has vouched for the tip for 30 s, and the healthy url is still climbing: the tip follows it.
+	var marked headStallResult
+	for range 3 {
+		head++
+		res := p.second(map[string]int64{frozen: n, healthy: head})
+		marked.added += res.added
+	}
+	tip, fresh := cs.GetLatestBlock()
+	require.True(t, fresh)
+	require.Equal(t, head, tip, "the tip follows the url that climbs")
+	require.Equal(t, 1, marked.added, "and the frozen url, now below the tip, is marked")
+	require.True(t, stalled(t, frozenEp))
+	require.False(t, stalled(t, healthyEp))
+	require.True(t, p.rpcss.headStall.isStalled(frozen), "its repeats stop voting on the tip")
+
+	// From here the tip is the healthy url's, with the frozen url's votes gone.
+	for range 15 { // past the TTL
+		head++
+		require.Equal(t, headStallResult{}, p.second(map[string]int64{frozen: n, healthy: head}))
+	}
+	tip, fresh = cs.GetLatestBlock()
+	require.True(t, fresh)
+	require.Equal(t, head, tip)
+}
+
+// A tip nothing has checked marks nobody (MAG-4632). A pod of two urls starts on a quiet chain, and
+// the url with a wrong block answers first: its block is the tip, taken with no guard to check it
+// against, and its repeats keep it fresh. The honest url is far below that tip and stands still, which
+// is the head-stall shape, and marking it would leave the wrong url to serve alone. The step is given
+// no tip until something has checked it. Here nothing ever does: two urls that disagree form no
+// majority, and neither moves.
+func TestHeadStall_ATipNothingCheckedMarksNobody(t *testing.T) {
+	const wrongBlock, chainBlock = int64(1_000_005_000), int64(5_000)
+	const wrong, honest = "https://wrong", "https://honest"
+	p := newStallPod(t, wrong, honest)
+	honestEp := p.eps[1]
+
+	for i := range 60 { // six TTLs
+		require.Equal(t, headStallResult{}, p.second(map[string]int64{wrong: wrongBlock, honest: chainBlock}), "second %d", i+1)
+	}
+	tip, fresh := p.rpcss.chainState.GetLatestBlock()
+	require.True(t, fresh)
+	require.Equal(t, wrongBlock, tip, "the tip is the wrong block, and its url keeps it fresh")
+	require.Zero(t, p.rpcss.headStallChainTip(false), "but nothing checked it, so the step is given no tip")
+	require.False(t, stalled(t, honestEp))
+
+	// Control: on that tip, the step would take the honest url out.
+	var state headStallState
+	res := runHeadStallStep([]*routersession.EndpointWithDirectConnection{ep(wrong, "w", true), ep(honest, "h", true)},
+		p.obs.get, tip, stallN, stallGrace, p.clk.now(), false, nil, &state, nil)
+	require.Equal(t, headStallResult{added: 1}, res)
+	require.True(t, state.isStalled(honest))
 }
