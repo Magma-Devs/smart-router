@@ -213,7 +213,8 @@ func TestStallCycleThreshold(t *testing.T) {
 }
 
 // On a chain MinPollInterval holds back, the threshold counts the polls sent, so it still covers 10
-// block times (or minStallCycles polls) and never outlasts the head-stall grace.
+// block times (or minStallCycles polls). For blocks of 3 seconds or less that is within the
+// head-stall grace.
 func TestStallCycleThreshold_FollowsTheShortestInterval(t *testing.T) {
 	for _, c := range []struct {
 		avgBlockTime time.Duration
@@ -225,6 +226,7 @@ func TestStallCycleThreshold_FollowsTheShortestInterval(t *testing.T) {
 		{3200 * time.Millisecond, 8, 80, "exactly the shortest interval: the divisor's own count"},
 		{200 * time.Millisecond, 0.5, 5, "exactly the shortest interval, on a fast chain"},
 		{200 * time.Millisecond, 2, 5, "the default divisor, held back"},
+		{250 * time.Millisecond, 2, 7, "10 block times are 6.25 polls: rounded up, so they are covered"},
 		{40 * time.Millisecond, 2, minStallCycles, "10 block times are one poll: the floor decides"},
 		{40 * time.Millisecond, 0.25, minStallCycles, "held back at the slowest divisor too"},
 	} {
