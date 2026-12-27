@@ -18,6 +18,8 @@
     "cdn-cache-duration": "86400",
     "chain-tracker-idle-after": "0s",
     "chain-tracker-idle-poll-interval": "0s",
+    "chain-tracker-park-backups-after": "0s",
+    "chain-tracker-park-poll-interval": "5m0s",
     "chain-tracker-poll-divisor": 0,
     "consistency-block-gap-factor": 0,
     "cors-credentials": "true",

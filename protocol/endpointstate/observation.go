@@ -238,6 +238,7 @@ func (m *EndpointMonitor) recordPollObservation(endpointURL string, gen uint64, 
 				publishBlock = block
 			}
 		}
+		m.noteReading(endpointURL)
 	} else {
 		if err != nil {
 			o.LastPollError = err.Error()
@@ -245,6 +246,9 @@ func (m *EndpointMonitor) recordPollObservation(endpointURL string, gen uint64, 
 			o.LastPollError = "poll did not parse a block"
 		}
 		o.ConsecutivePollFailures++
+		if o.ConsecutivePollFailures >= parkFailedPollsToJudge {
+			m.noteReading(endpointURL)
+		}
 	}
 
 	m.observations[endpointURL] = o
@@ -303,6 +307,7 @@ func (m *EndpointMonitor) RecordRelayObservation(endpointURL string, gen uint64,
 		return false
 	}
 	answeredBlock = block
+	defer m.noteReading(endpointURL) // once the store below has the block
 
 	// Register the endpoint in the observation map (if a relay is the first thing we ever
 	// see for it) so SnapshotObservations — which iterates the map — includes a relay-only

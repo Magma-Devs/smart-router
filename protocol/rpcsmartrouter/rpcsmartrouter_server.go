@@ -381,6 +381,9 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 		// from viper for the same reason as the flags above; 0 (absent) is off, the default.
 		IdleAfter:        viper.GetDuration(endpointstate.IdleAfterFlagName),
 		IdlePollInterval: viper.GetDuration(endpointstate.IdlePollIntervalFlagName),
+		// Parked backups (endpointstate/park.go): poll a backup nobody uses on a slow heartbeat.
+		ParkBackupsAfter: viper.GetDuration(endpointstate.ParkBackupsAfterFlagName),
+		ParkPollInterval: viper.GetDuration(endpointstate.ParkPollIntervalFlagName),
 		// Feed every positive poll/relay block into the per-chain tip (cheap monotonic write)
 		// and mirror the resulting guarded tip into the router-wide latest-block gauge (MAG-2629).
 		OnTipObservation: rpcss.onTipObservation,
@@ -442,6 +445,9 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 	// A url the monitor does not track by design has no polls: the refusal path never probes it,
 	// and ends its part of an episode on the quiet window alone (MAG-6269).
 	rpcss.refusals.setUntrackedByDesign(rpcss.endpointChainTrackerManager.IsUntrackedByDesign)
+	if rpcss.sessionManager != nil && rpcss.endpointChainTrackerManager.ParkingEnabled() {
+		rpcss.sessionManager.SetTipNotCurrent(rpcss.endpointChainTrackerManager.ReadingPredatesPark)
+	}
 
 	// Consensus recompute tick (MAG-2160 / Topic C): periodically pull all per-endpoint
 	// observation snapshots and let ChainState recompute its strict-majority baseline +
@@ -4286,6 +4292,8 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 		utils.LogAttr("GUID", ctx),
 	)
 
+	rpcss.checkParkedBackups(ctx, sessions, protocolMessage, relayProcessor.GetUsedProviders().IsRouterHealthCheck())
+
 	// Pre-request consistency validation: filter out endpoints that are too far behind
 	validSessions, failedSessions, lags, filterErr := rpcss.filterEndpointsByConsistencyWithLag(ctx, sessions, protocolMessage)
 	consistent := make(map[string]struct{}, len(validSessions))
@@ -4969,9 +4977,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 					// the tracker atomic can lag the latest relay-harvested block (or still be 0 on a
 					// purely relay-fed endpoint). The observation store is updated on every harvest, so
 					// it is the honest, freshest per-endpoint value.
-					if obsv, ok := rpcss.endpointChainTrackerManager.GetObservation(targetEndpoint.NetworkAddress); ok {
-						latestBlock = obsv.LatestBlock
-					}
+					latestBlock = rpcss.currentEndpointBlock(targetEndpoint.NetworkAddress)
 					if latestBlock > 0 && localRelayResult.Reply != nil {
 						localRelayResult.Reply.LatestBlock = latestBlock
 					}
@@ -5107,6 +5113,14 @@ func (rpcss *RPCSmartRouterServer) filterEndpointsByConsistencyWithLag(
 		// Extract the actual endpoint URL (ChainTrackers are stored by URL, not provider name)
 		if drsc, ok := sessionInfo.Session.Connection.(*routersession.DirectRPCSessionConnection); ok && drsc.Endpoint != nil {
 			endpointURL = drsc.Endpoint.NetworkAddress
+		}
+
+		// A parked backup's block is as old as its heartbeat, so its distance from the tip says
+		// nothing about its node. checkParkedBackups polled it just before; without an answer yet, or
+		// on a request that does not poll, it is sent to like a url with no block (MAG-4275).
+		if rpcss.endpointChainTrackerManager.ReadingPredatesPark(endpointURL) {
+			validSessions[endpointAddress] = sessionInfo
+			continue
 		}
 
 		// Prefer the endpointtip store (the single source of truth), falling back to the poll
@@ -5335,6 +5349,9 @@ func (rpcss *RPCSmartRouterServer) endpointSyncGap(endpointURL, endpointAddress 
 	reference := int64(0)
 	if tip, ok := rpcss.chainState.GetLatestBlock(); ok {
 		reference = tip
+	}
+	if rpcss.endpointChainTrackerManager.ReadingPredatesPark(endpointURL) {
+		return 0 // no current block to measure (MAG-4275)
 	}
 	endpointLatest := rpcss.endpointTipBlock(endpointURL)
 	syncGap := syncGapAgainstReference(reference, endpointLatest, rpcss.chainState.ConsensusBucketWidth())
@@ -5677,7 +5694,7 @@ func (rpcss *RPCSmartRouterServer) runProbeCycle(appender probeQoSAppender, cfg 
 	rpcss.publishChainIdle(startedAt)
 	judged := probeScoredEndpoints(endpoints, rpcss.endpointChainTrackerManager.IsUntrackedByDesign)
 	scored, reEnabled, syncOmitted := runProbeCycleCore(
-		probeScoredEndpoints(judged, rpcss.endpointChainTrackerManager.IsSlowPolled),
+		probeScoredEndpoints(judged, rpcss.notJudgedByProbe),
 		rpcss.endpointChainTrackerManager.GetObservation,
 		baseline, hasBaseline, syncRef, startedAt, cfg, probeAppenderUnlessIdle(appender, feedPaused),
 		rpcss.sessionManager.RestoreRecoveredProvider,
@@ -5687,6 +5704,8 @@ func (rpcss *RPCSmartRouterServer) runProbeCycle(appender probeQoSAppender, cfg 
 	// MAG-3986: after the re-enable pass, so an endpoint the probe just returned to rotation is
 	// counted as usable by never-empty. While idle it still runs, removing only (MAG-5742).
 	stallAddPaused := rpcss.runHeadStall(endpoints, startedAt)
+	// MAG-4275: on the rotation settled above, so a primary that just left it wakes a backup.
+	rpcss.updateParking(endpoints, startedAt)
 	// MAG-5244: last, so the per-url gauge shows what the re-enable pass and the head-stall step left.
 	rpcss.publishURLsOutOfRotation(endpoints)
 	// MAG-5868: on the rotation this cycle settled, end the subscriptions still on a url that left
@@ -5720,8 +5739,8 @@ func reEnableSlowPolled(
 }
 
 // probeScoredEndpoints is the endpoint list the probe cycle judges: all of them except the urls
-// held as not tracked by design (MAG-5349), and, called again with IsSlowPolled, except the
-// WebSocket urls whose reading is too old to judge them by (MAG-6734).
+// held as not tracked by design (MAG-5349), and, called again with notJudgedByProbe, except the urls
+// whose reading is too old to judge them by (MAG-6734, MAG-4275).
 //
 // The probe judges a url by its block polls. A url not tracked by design has none, ever, so every
 // cycle would read it as "not alive" and feed its provider availability 0 (or drag a provider that
@@ -6009,9 +6028,10 @@ func urlAnswerTimeout(worstCaseGapBetweenPolls, pollInterval time.Duration) time
 }
 
 // answerTimeout is urlAnswerTimeout for this server's trackers, passed with every per-url write.
-func (rpcss *RPCSmartRouterServer) answerTimeout() time.Duration {
+// A backup's covers the gap between two heartbeats of a parked one (EndpointMonitor.AnswerGap).
+func (rpcss *RPCSmartRouterServer) answerTimeout(endpointURL string) time.Duration {
 	m := rpcss.endpointChainTrackerManager
-	return urlAnswerTimeout(m.WorstCaseGapBetweenPolls(), m.PollInterval())
+	return urlAnswerTimeout(max(m.WorstCaseGapBetweenPolls(), m.AnswerGap(endpointURL)), m.PollInterval())
 }
 
 // onEndpointPollBlock is the EndpointMonitor's OnPollBlock hook. It records the head a url
@@ -6035,7 +6055,7 @@ func (rpcss *RPCSmartRouterServer) onEndpointPollBlock(endpointURL string, block
 		(protocol == routersession.DirectRPCProtocolWS || protocol == routersession.DirectRPCProtocolWSS) {
 		return
 	}
-	rpcss.smartRouterEndpointMetrics.SetEndpointURLLatestBlock(rpcss.listenEndpoint.ChainID, rpcss.listenEndpoint.ApiInterface, endpointURL, block, rpcss.answerTimeout())
+	rpcss.smartRouterEndpointMetrics.SetEndpointURLLatestBlock(rpcss.listenEndpoint.ChainID, rpcss.listenEndpoint.ApiInterface, endpointURL, block, rpcss.answerTimeout(endpointURL))
 	rpcss.forgetURLLatestBlockIfUntracked(endpointURL)
 }
 
@@ -6160,7 +6180,7 @@ func (rpcss *RPCSmartRouterServer) harvestAndUpdateTipFromRelay(
 			endpointAddress,
 			targetEndpoint.NetworkAddress,
 			tip,
-			rpcss.answerTimeout(),
+			rpcss.answerTimeout(targetEndpoint.NetworkAddress),
 		)
 		rpcss.forgetURLLatestBlockIfUntracked(targetEndpoint.NetworkAddress)
 	}

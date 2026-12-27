@@ -208,6 +208,9 @@ type EndpointMonitor struct {
 	// wakeBursts counts the wake bursts started, one per idle period a relay ended.
 	wakeBursts atomic.Uint64
 
+	// park is the state of parked backups (park.go); its after is 0 when parking is off.
+	park parkState
+
 	// Callbacks for events (optional)
 	onFork       func(endpointURL string, blockNum int64)
 	onNewBlock   func(endpointURL string, fromBlock, toBlock int64)
@@ -283,6 +286,14 @@ type EndpointChainTrackerConfig struct {
 	// the normal cadence is raised to it. See IdlePollIntervalFlagName.
 	IdlePollInterval time.Duration
 
+	// ParkBackupsAfter parks a backup whose provider has gone unused this long (park.go): its urls
+	// are polled once per ParkPollInterval until a request uses it. 0 = off (the default); below
+	// MinIdleAfter reverts to off with a warning. See ParkBackupsAfterFlagName.
+	ParkBackupsAfter time.Duration
+	// ParkPollInterval is the heartbeat of a parked backup. 0 = DefaultParkPollInterval; a value
+	// below the normal cadence is raised to it.
+	ParkPollInterval time.Duration
+
 	// Optional callbacks
 	OnFork       func(endpointURL string, blockNum int64)
 	OnNewBlock   func(endpointURL string, fromBlock, toBlock int64)
@@ -318,7 +329,7 @@ type EndpointChainTrackerConfig struct {
 	PeerObservations PeerObservationStore
 
 	// OnGateSkip, if set, is invoked once per poll cycle the traffic gate suppressed, with
-	// the source ("relay" or "peer"). Backs rpc_endpoint_tracker_gate_skips_total.
+	// the source (metrics.TrackerGateSkipSource*). Backs rpc_endpoint_tracker_gate_skips_total.
 	OnGateSkip func(endpointURL, source string)
 
 	// OnGateError, if set, is invoked on every failed fleet-store call, with the operation
@@ -375,6 +386,7 @@ func NewEndpointMonitor(ctx context.Context, config EndpointChainTrackerConfig) 
 	warnIfCadenceOutrunsStaleness(chaintracker.HealthyPollInterval(flatPollInterval), avgBlockTime, config.ChainID, config.ApiInterface)
 	// Idle mode knobs (idle.go), validated once per chain like the cadence above.
 	idleAfter, idlePollInterval := resolveIdleConfig(config.IdleAfter, config.IdlePollInterval, flatPollInterval, config.ChainID, config.ApiInterface)
+	parkAfter, parkPollInterval := resolveParkConfig(config.ParkBackupsAfter, config.ParkPollInterval, flatPollInterval, config.ChainID, config.ApiInterface)
 
 	ctxWithCancel, cancel := context.WithCancel(ctx)
 
@@ -421,6 +433,15 @@ func NewEndpointMonitor(ctx context.Context, config EndpointChainTrackerConfig) 
 	// A new process starts "active": it may go idle only after a full idle window with no
 	// client relay, so a rollout never boots straight into paused polls.
 	manager.lastClientRelayNanos.Store(time.Now().UnixNano())
+	manager.park.after, manager.park.pollInterval = parkAfter, parkPollInterval
+	if parkAfter > 0 {
+		utils.FormatInfo("parking of quiet backups enabled: a backup nobody uses is polled on a slow heartbeat, and polled again before the request that picks it",
+			utils.LogAttr("chainID", config.ChainID),
+			utils.LogAttr("apiInterface", config.ApiInterface),
+			utils.LogAttr("parkBackupsAfter", parkAfter),
+			utils.LogAttr("parkPollInterval", parkPollInterval),
+		)
+	}
 	if idleAfter > 0 {
 		utils.FormatInfo("chain tracker idle mode enabled: polls pause after a quiet window and resume on the next client relay",
 			utils.LogAttr("chainID", config.ChainID),
@@ -662,11 +683,15 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 			return false
 		},
 	}
-	// Idle gate (idle.go): consulted before the traffic gate, unbounded, bypassed by PollNow.
-	// Wired only when idle mode is on so an unconfigured tracker pays nothing per tick.
-	if m.idleAfter > 0 {
+	// Idle gate (idle.go) and park gate (park.go): consulted before the traffic gate, unbounded,
+	// bypassed by PollNow. Wired only when one of them is on, so an unconfigured tracker pays
+	// nothing per tick. An idle chain is idle mode's to pace, parked backups included.
+	if m.idleAfter > 0 || m.ParkingEnabled() {
 		config.IdleGate = func(now time.Time, sinceLastRealPoll time.Duration) bool {
-			return m.idleGate(endpointURL, now, sinceLastRealPoll)
+			if m.IsIdle(now) {
+				return m.idleGate(endpointURL, now, sinceLastRealPoll)
+			}
+			return m.parkGate(endpointURL, now, sinceLastRealPoll)
 		}
 	}
 

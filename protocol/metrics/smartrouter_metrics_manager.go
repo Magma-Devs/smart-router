@@ -42,25 +42,28 @@ type SmartRouterMetricsManager struct {
 	endpointInFlight            *prometheus.GaugeVec     // rpc_endpoint_requests_in_flight
 
 	// Endpoint-scoped metrics (labels: spec, apiInterface, endpoint_id)
-	endpointOverallHealthBreakdown *prometheus.GaugeVec   // rpc_endpoint_overall_health_breakdown {spec, apiInterface}
-	endpointSelectionScore         *prometheus.GaugeVec   // rpc_endpoint_selection_score {spec, apiInterface, endpoint_id, score_type}
-	optimizerSelectionScore        *prometheus.GaugeVec   // rpc_optimizer_selection_score {spec, endpoint_id, score_type}
-	endpointLatestBlock            *prometheus.GaugeVec   // rpc_endpoint_latest_block
-	endpointURLLatestBlock         *prometheus.GaugeVec   // rpc_endpoint_url_latest_block
-	endpointURLAnsweredUntil       *prometheus.GaugeVec   // rpc_endpoint_url_answered_until_seconds
-	endpointURLBlockTracking       *prometheus.GaugeVec   // rpc_endpoint_url_block_tracking
-	endpointURLRelaysServiced      *prometheus.CounterVec // rpc_endpoint_url_relays_serviced_total
-	endpointURLOutOfRotation       *prometheus.GaugeVec   // rpc_endpoint_url_out_of_rotation
-	endpointURLOutOfRotationExits  *prometheus.CounterVec // rpc_endpoint_url_out_of_rotation_exits_total
-	endpointFetchLatestFails       *prometheus.CounterVec // rpc_endpoint_fetch_latest_fails
-	endpointFetchBlockFails        *prometheus.CounterVec // rpc_endpoint_fetch_block_fails
-	endpointFetchLatestSuccess     *prometheus.CounterVec // rpc_endpoint_fetch_latest_success
-	endpointFetchBlockSuccess      *prometheus.CounterVec // rpc_endpoint_fetch_block_success
-	endpointTrackerRequests        *prometheus.CounterVec // rpc_endpoint_tracker_requests_total
-	endpointTrackerGateSkips       *prometheus.CounterVec // rpc_endpoint_tracker_gate_skips_total
-	endpointTrackerGateErrors      *prometheus.CounterVec // rpc_endpoint_tracker_gate_errors_total
-	endpointInternalOperations     *prometheus.CounterVec // rpc_endpoint_internal_operations_total
-	routerGRPCRequestBlockUnread   *prometheus.CounterVec // smartrouter_grpc_request_block_unread_total
+	endpointOverallHealthBreakdown *prometheus.GaugeVec       // rpc_endpoint_overall_health_breakdown {spec, apiInterface}
+	endpointSelectionScore         *prometheus.GaugeVec       // rpc_endpoint_selection_score {spec, apiInterface, endpoint_id, score_type}
+	optimizerSelectionScore        *prometheus.GaugeVec       // rpc_optimizer_selection_score {spec, endpoint_id, score_type}
+	endpointLatestBlock            *prometheus.GaugeVec       // rpc_endpoint_latest_block
+	endpointURLLatestBlock         *prometheus.GaugeVec       // rpc_endpoint_url_latest_block
+	endpointURLAnsweredUntil       *prometheus.GaugeVec       // rpc_endpoint_url_answered_until_seconds
+	endpointURLBlockTracking       *prometheus.GaugeVec       // rpc_endpoint_url_block_tracking
+	endpointURLRelaysServiced      *prometheus.CounterVec     // rpc_endpoint_url_relays_serviced_total
+	endpointURLOutOfRotation       *prometheus.GaugeVec       // rpc_endpoint_url_out_of_rotation
+	endpointURLOutOfRotationExits  *prometheus.CounterVec     // rpc_endpoint_url_out_of_rotation_exits_total
+	endpointFetchLatestFails       *prometheus.CounterVec     // rpc_endpoint_fetch_latest_fails
+	endpointFetchBlockFails        *prometheus.CounterVec     // rpc_endpoint_fetch_block_fails
+	endpointFetchLatestSuccess     *prometheus.CounterVec     // rpc_endpoint_fetch_latest_success
+	endpointFetchBlockSuccess      *prometheus.CounterVec     // rpc_endpoint_fetch_block_success
+	endpointTrackerRequests        *prometheus.CounterVec     // rpc_endpoint_tracker_requests_total
+	endpointTrackerGateSkips       *prometheus.CounterVec     // rpc_endpoint_tracker_gate_skips_total
+	endpointParked                 *prometheus.GaugeVec       // rpc_endpoint_parked
+	endpointParkedChecks           *prometheus.CounterVec     // rpc_endpoint_parked_checks_total
+	parkedBackups                  map[string]map[string]bool // spec|apiInterface -> the providers PublishParkedBackups last published
+	endpointTrackerGateErrors      *prometheus.CounterVec     // rpc_endpoint_tracker_gate_errors_total
+	endpointInternalOperations     *prometheus.CounterVec     // rpc_endpoint_internal_operations_total
+	routerGRPCRequestBlockUnread   *prometheus.CounterVec     // smartrouter_grpc_request_block_unread_total
 
 	// The router's connections to its providers (EndpointConnections)
 	endpointConnectionsOpened  *prometheus.CounterVec   // rpc_endpoint_connections_opened_total {..., transport}
@@ -434,16 +437,26 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 
 	// Counts the poll cycles the tracker's traffic gate suppressed, split by what made the
 	// poll redundant: source="relay" (served traffic kept the tip fresh), source="peer"
-	// (another pod's poll, borrowed through the cache backend — the fleet gate, MAG-2981), or
+	// (another pod's poll, borrowed through the cache backend — the fleet gate, MAG-2981),
 	// source="idle" (the chain served no client relay for the idle window, so nobody needs
-	// the poll's answer — idle mode).
+	// the poll's answer — idle mode), or source="parked" (a backup nobody uses, MAG-4275).
 	// Together with rpc_endpoint_internal_operations_total{operation=~"latest_block|block_hash"}
 	// (and the deprecated rpc_endpoint_tracker_requests_total) this shows both halves of the
 	// tracker's cadence: requests sent, and ticks that sent nothing and why.
 	m.endpointTrackerGateSkips = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "rpc_endpoint_tracker_gate_skips_total",
-		Help: "Total per-endpoint tracker poll cycles suppressed by the traffic gate, by source (relay, peer, idle).",
+		Help: "Total per-endpoint tracker poll cycles suppressed by the traffic gate, by source (relay, peer, idle, parked).",
 	}, []string{"spec", "apiInterface", "endpoint_id", "source"}))
+
+	// Parked backups (MAG-4275), present only while --chain-tracker-park-backups-after is set.
+	m.endpointParked = registerOrReuse(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "rpc_endpoint_parked",
+		Help: "Whether a backup provider is parked (1=unused within --chain-tracker-park-backups-after, polled on the slow heartbeat, its latest block up to one heartbeat old; 0=polled at the normal cadence).",
+	}, []string{"spec", "apiInterface", "endpoint_id"}))
+	m.endpointParkedChecks = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "rpc_endpoint_parked_checks_total",
+		Help: "Total times a request picked a backup whose latest block was from before it was parked, by what its poll had given when the request was routed (answered, failed, timeout, rate_limited, not_run, not_awaited).",
+	}, []string{"spec", "apiInterface", "endpoint_id", "result"}))
 
 	// Counts FAILED calls to the fleet observation store, by operation. Without it a broken
 	// cache backend and a fleet with nothing to share are indistinguishable — both leave
@@ -1883,8 +1896,8 @@ func (m *SmartRouterMetricsManager) AddEndpointTrackerRequest(spec, apiInterface
 	incCounter(m.endpointTrackerRequests, spec, apiInterface, endpointID, kind)
 }
 
-// TrackerGateSkipSource values for RecordTrackerGateSkip. A closed set of three, mirroring the
-// three reasons a dedicated poll can be skipped without contacting upstream.
+// TrackerGateSkipSource values for RecordTrackerGateSkip. A closed set of four, mirroring the
+// four reasons a dedicated poll can be skipped without contacting upstream.
 const (
 	// TrackerGateSkipSourceRelay — served relay traffic kept this endpoint's tip fresh.
 	TrackerGateSkipSourceRelay = "relay"
@@ -1894,6 +1907,26 @@ const (
 	// TrackerGateSkipSourceIdle — the chain served no client relay for the idle window, so
 	// nobody would read the poll's answer (idle mode, --chain-tracker-idle-after).
 	TrackerGateSkipSourceIdle = "idle"
+	// TrackerGateSkipSourceParked — the url belongs to a backup nobody has used for the park
+	// window, so it is polled on the slow heartbeat (--chain-tracker-park-backups-after).
+	TrackerGateSkipSourceParked = "parked"
+)
+
+// ParkedCheck values for RecordParkedCheck: what a request that picked a parked backup had to go on
+// when it was routed.
+const (
+	// ParkedCheckAnswered — the poll was answered in time, and the lag check read that answer.
+	ParkedCheckAnswered = "answered"
+	// ParkedCheckFailed — the poll failed in time.
+	ParkedCheckFailed = "failed"
+	// ParkedCheckTimeout — the wait ended before the poll did.
+	ParkedCheckTimeout = "timeout"
+	// ParkedCheckRateLimited — the url is held off after a rate limit, so it was not polled.
+	ParkedCheckRateLimited = "rate_limited"
+	// ParkedCheckNotRun — the url's tracker could not take the poll.
+	ParkedCheckNotRun = "not_run"
+	// ParkedCheckNotAwaited — a write, which is sent without waiting for the poll.
+	ParkedCheckNotAwaited = "not_awaited"
 )
 
 // TrackerGateOp values for RecordTrackerGateError: the two calls the gate makes to the fleet
@@ -1922,6 +1955,38 @@ func (m *SmartRouterMetricsManager) RecordTrackerGateSkip(spec, apiInterface, en
 		return
 	}
 	m.incForEveryProvider(m.endpointTrackerGateSkips, spec, apiInterface, endpointID, source)
+}
+
+// PublishParkedBackups sets rpc_endpoint_parked for every backup provider of a chain/interface, and
+// deletes the series of a provider that is no longer one. The probe loop is the only writer.
+func (m *SmartRouterMetricsManager) PublishParkedBackups(spec, apiInterface string, parked map[string]bool) {
+	if m == nil || m.endpointParked == nil {
+		return
+	}
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	scope := spec + "|" + apiInterface
+	for provider, is := range parked {
+		m.endpointParked.WithLabelValues(spec, apiInterface, provider).Set(boolGauge(is))
+	}
+	for provider := range m.parkedBackups[scope] {
+		if _, still := parked[provider]; !still {
+			m.endpointParked.DeleteLabelValues(spec, apiInterface, provider)
+		}
+	}
+	if m.parkedBackups == nil {
+		m.parkedBackups = make(map[string]map[string]bool)
+	}
+	m.parkedBackups[scope] = parked
+}
+
+// RecordParkedCheck counts one pick of a backup whose reading predates parking. result is a
+// ParkedCheck* value.
+func (m *SmartRouterMetricsManager) RecordParkedCheck(spec, apiInterface, provider, result string) {
+	if m == nil {
+		return
+	}
+	incCounter(m.endpointParkedChecks, spec, apiInterface, provider, result)
 }
 
 // RecordTrackerRequest records ONE upstream request sent by the per-endpoint chain tracker.
