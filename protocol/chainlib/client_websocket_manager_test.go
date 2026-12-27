@@ -243,7 +243,7 @@ func TestWebsocketConnectionLimiter(t *testing.T) {
 // int, answering string ids (and numeric strings, through Atoi on the quoted token) with id 0
 // (MAG-4278).
 func TestHandleRateLimitReached_EchoesTheCallersId(t *testing.T) {
-	cwm := &ConsumerWebsocketManager{}
+	cwm := &ClientWebsocketManager{}
 	for _, tc := range []struct{ request, wantID string }{
 		{`{"jsonrpc":"2.0","id":"client-uuid-1","method":"eth_subscribe","params":["newHeads"]}`, `"client-uuid-1"`},
 		{`{"jsonrpc":"2.0","id":"42","method":"eth_subscribe","params":["newHeads"]}`, `"42"`},
@@ -262,7 +262,7 @@ func TestHandleRateLimitReached_EchoesTheCallersId(t *testing.T) {
 // the other local replies (buildLocalReply): one error per batch member that has an id, as an
 // array, and nothing for a notification (MAG-4278).
 func TestHandleRateLimitReached_AnswersABatchPerMemberAndANotificationNotAtAll(t *testing.T) {
-	cwm := &ConsumerWebsocketManager{}
+	cwm := &ClientWebsocketManager{}
 
 	batch := `[{"jsonrpc":"2.0","id":7,"method":"eth_blockNumber","params":[]},{"jsonrpc":"2.0","method":"eth_chainId","params":[]},{"jsonrpc":"2.0","id":"b","method":"eth_chainId","params":[]}]`
 	reply, err := cwm.handleRateLimitReached([]byte(batch))

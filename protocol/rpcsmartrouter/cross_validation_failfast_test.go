@@ -15,7 +15,7 @@ import (
 
 // newCapacityTestServer builds an RPCSmartRouterServer whose session manager holds the given
 // group-labeled providers, so the request-time cross-validation capacity gate can be exercised against a
-// real ConsumerSessionManager. validAddresses is populated synchronously by UpdateAllProviders (probing is
+// real SessionManager. validAddresses is populated synchronously by UpdateAllProviders (probing is
 // deferred to a background goroutine), so dummy endpoint addresses are sufficient.
 func newCapacityTestServer(t *testing.T, groupByAddr map[string]string) *RPCSmartRouterServer {
 	t.Helper()
@@ -28,17 +28,17 @@ func newCapacityTestServerFor(t *testing.T, chainID, apiInterface string, groupB
 	t.Helper()
 	rand.InitRandomSeed()
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, 0, 1, nil, "dontcare")
-	csm := routersession.NewConsumerSessionManager(
+	csm := routersession.NewSessionManager(
 		&routersession.RPCEndpoint{NetworkAddress: "stub", ChainID: chainID, ApiInterface: apiInterface},
 		optimizer, nil, "provider@test", routersession.NewActiveSubscriptionProvidersStorage())
 
-	pairingList := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(groupByAddr))
+	pairingList := make(map[uint64]*routersession.ProviderSessions, len(groupByAddr))
 	var i uint64
 	for addr, group := range groupByAddr {
-		pairingList[i] = &routersession.ConsumerSessionsWithProvider{
+		pairingList[i] = &routersession.ProviderSessions{
 			PublicAddress:   addr,
 			Endpoints:       []*routersession.Endpoint{{NetworkAddress: "127.0.0.1:0", Enabled: true, Connections: []*routersession.EndpointConnection{}}},
-			Sessions:        map[int64]*routersession.SingleConsumerSession{},
+			Sessions:        map[int64]*routersession.SingleSession{},
 			MaxComputeUnits: 200,
 			PairingEpoch:    1,
 			GroupLabel:      group,

@@ -21,13 +21,13 @@ import (
 
 // disabledReverifySession is a provider's session whose one url the relay path has
 // disabled, as MaxConsecutiveConnectionAttempts consecutive refusals leave it.
-func disabledReverifySession(name string) (*routersession.ConsumerSessionsWithProvider, *routersession.Endpoint) {
+func disabledReverifySession(name string) (*routersession.ProviderSessions, *routersession.Endpoint) {
 	endpoint := &routersession.Endpoint{
 		NetworkAddress:     "http://" + name + ":8080",
 		Enabled:            false,
 		ConnectionRefusals: routersession.MaxConsecutiveConnectionAttempts,
 	}
-	session := routersession.NewConsumerSessionWithProvider(name, []*routersession.Endpoint{endpoint}, 100, uint64(1), int64(1))
+	session := routersession.NewProviderSessions(name, []*routersession.Endpoint{endpoint}, 100, uint64(1), int64(1))
 	session.StaticProvider = true
 	return session, endpoint
 }
@@ -72,7 +72,7 @@ func TestUpdateEpoch_HealthResetFollowsReverify(t *testing.T) {
 			} else {
 				inputs.configuredStatic = configured
 			}
-			tier[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: session}
+			tier[chainKey] = map[uint64]*routersession.ProviderSessions{0: session}
 			rpsr.reverifyInputs[chainKey] = inputs
 
 			rpsr.verifyAndUpdateEpochForTest(context.Background(), uint64(2))
@@ -97,7 +97,7 @@ func TestUpdateEpoch_FailedReverifyDisablesNothing(t *testing.T) {
 
 	const providerName = "provider@A"
 	session := makeReverifySession(providerName, uint64(1))
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: session}
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{0: session}
 	rpsr.reverifyInputs[chainKey] = &chainReverifyInputs{
 		rpcEndpoint:                rig.endpoint,
 		configuredStatic:           []*routersession.RPCStaticProviderEndpoint{makeReverifyProvider(providerName, rig.endpoint.ChainID)},
@@ -120,7 +120,7 @@ func TestUpdateEpoch_HealthResetIsPerProvider(t *testing.T) {
 	const failing, passing = "provider@down", "provider@up"
 	failingSession, failingEndpoint := disabledReverifySession(failing)
 	passingSession, passingEndpoint := disabledReverifySession(passing)
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: failingSession, 1: passingSession}
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{0: failingSession, 1: passingSession}
 	rpsr.reverifyInputs[chainKey] = &chainReverifyInputs{
 		rpcEndpoint: rig.endpoint,
 		configuredStatic: []*routersession.RPCStaticProviderEndpoint{
@@ -149,7 +149,7 @@ func TestUpdateEpoch_HealthResetReturnsWhenReverifyPasses(t *testing.T) {
 
 	const providerName = "provider@A"
 	session, endpoint := disabledReverifySession(providerName)
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: session}
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{0: session}
 	verdict := errors.New("dial tcp 192.0.2.1:443: i/o timeout")
 	rpsr.reverifyInputs[chainKey] = &chainReverifyInputs{
 		rpcEndpoint:                rig.endpoint,
@@ -217,20 +217,20 @@ func TestUpdateEpoch_AStandaloneUrlThatLosesItsLastAddonStaysOut(t *testing.T) {
 	rig := newPairedRetryRig(t, provider, healthy)
 	csm := rig.rpsr.sessionManagers[rig.chainKey]
 
-	directSession := func(name string, url commonlib.NodeUrl, enabled bool) (*routersession.ConsumerSessionsWithProvider, *routersession.Endpoint) {
+	directSession := func(name string, url commonlib.NodeUrl, enabled bool) (*routersession.ProviderSessions, *routersession.Endpoint) {
 		conn, err := routersession.NewDirectRPCConnection(context.Background(), url, 1, spectypes.APIInterfaceJsonRPC)
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: url.Url, Enabled: enabled, DirectConnections: []routersession.DirectRPCConnection{conn}}
 		if !enabled {
 			endpoint.ConnectionRefusals = routersession.MaxConsecutiveConnectionAttempts
 		}
-		session := routersession.NewConsumerSessionWithProvider(name, []*routersession.Endpoint{endpoint}, 999999999, uint64(1), StaticProviderDummyStake)
+		session := routersession.NewProviderSessions(name, []*routersession.Endpoint{endpoint}, 999999999, uint64(1), StaticProviderDummyStake)
 		session.StaticProvider = true
 		return session, endpoint
 	}
 	session, endpoint := directSession(provider.Name, nodeURL, false)
 	healthySession, _ := directSession(healthy.Name, healthyURL, true)
-	sessions := map[uint64]*routersession.ConsumerSessionsWithProvider{0: session, 1: healthySession}
+	sessions := map[uint64]*routersession.ProviderSessions{0: session, 1: healthySession}
 	rig.rpsr.mu.Lock()
 	rig.rpsr.providerSessions[rig.chainKey] = sessions
 	rig.rpsr.mu.Unlock()

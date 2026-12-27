@@ -29,7 +29,7 @@ const parkCheckWaitCap = time.Second
 //
 // The router's own requests, the health relay and one carrying INTERNAL_PROBE_HEADER_NAME, neither
 // stamp nor poll: they would keep every backup they reach awake, as they would an idle chain.
-func (rpcss *RPCSmartRouterServer) checkParkedBackups(ctx context.Context, sessions routersession.ConsumerSessionsMap, protocolMessage chainlib.ProtocolMessage, routerHealthCheck bool) {
+func (rpcss *RPCSmartRouterServer) checkParkedBackups(ctx context.Context, sessions routersession.SessionsMap, protocolMessage chainlib.ProtocolMessage, routerHealthCheck bool) {
 	monitor := rpcss.endpointChainTrackerManager
 	if !monitor.ParkingEnabled() || routerHealthCheck {
 		return

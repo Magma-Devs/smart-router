@@ -142,14 +142,14 @@ func newReadFaultTestServer(t *testing.T, primary, backup refusalReply) (*RPCSma
 func newReadFaultTestServerOn(t *testing.T, chainID string, chainParser chainlib.ChainParser, primary, backup refusalReply) (*RPCSmartRouterServer, [2]*routersession.Endpoint) {
 	t.Helper()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceGraphQL}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, chainID)
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 
 	var endpoints [2]*routersession.Endpoint
-	tiers := []map[uint64]*routersession.ConsumerSessionsWithProvider{{}, {}}
+	tiers := []map[uint64]*routersession.ProviderSessions{{}, {}}
 	for i, reply := range []refusalReply{primary, backup} {
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
@@ -160,7 +160,7 @@ func newReadFaultTestServerOn(t *testing.T, chainID string, chainParser chainlib
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL + "/graphql"}, 5, "")
 		require.NoError(t, err)
 		endpoints[i] = &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-		provider := routersession.NewConsumerSessionWithProvider([]string{"primary", "backup"}[i], []*routersession.Endpoint{endpoints[i]}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions([]string{"primary", "backup"}[i], []*routersession.Endpoint{endpoints[i]}, 100000, 1, 1)
 		provider.StaticProvider = true
 		tiers[i][uint64(i)] = provider
 	}

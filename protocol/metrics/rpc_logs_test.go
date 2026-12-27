@@ -34,7 +34,7 @@ type ErrorData struct {
 }
 
 func TestGetUniqueGuidResponseForError(t *testing.T) {
-	plog, err := NewRPCConsumerLogs(nil, nil, nil)
+	plog, err := NewRPCLogs(nil, nil, nil)
 	assert.Nil(t, err)
 
 	responseError := errors.New("response error")
@@ -54,7 +54,7 @@ func TestGetUniqueGuidResponseDeterministic(t *testing.T) {
 }
 
 func testGetUniqueGuidResponseDeterministic(t *testing.T) {
-	plog, err := NewRPCConsumerLogs(nil, nil, nil)
+	plog, err := NewRPCLogs(nil, nil, nil)
 	assert.Nil(t, err)
 
 	responseError := errors.New("response error")
@@ -80,7 +80,7 @@ func TestGetUniqueGuidResponseForError_LogsTheGUID(t *testing.T) {
 	t.Cleanup(utils.DisableDebugLogBuffer)
 
 	const guid uint64 = 7698754902243305216
-	plog, err := NewRPCConsumerLogs(nil, nil, nil)
+	plog, err := NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	plog.GetUniqueGuidResponseForError(errors.New("no upstream answered"), strconv.FormatUint(guid, 10))
 	// The forms a listener's request line uses: the GUID itself, and the context carrying it.
@@ -116,7 +116,7 @@ func TestGetUniqueGuidResponseForError_NamesNoAddress(t *testing.T) {
 		Addr:   &net.TCPAddr{IP: net.ParseIP("203.0.113.7"), Port: 443},
 		Err:    os.NewSyscallError("write", syscall.EPIPE),
 	}})
-	plog, err := NewRPCConsumerLogs(nil, nil, nil)
+	plog, err := NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 
 	reply := &ErrorData{}
@@ -139,7 +139,7 @@ func TestAnalyzeWebSocketErrorAndWriteMessage(t *testing.T) {
 
 	app.Get("/", websocket.New(func(c *websocket.Conn) {
 		mt, _, _ := c.ReadMessage()
-		plog, _ := NewRPCConsumerLogs(nil, nil, nil)
+		plog, _ := NewRPCLogs(nil, nil, nil)
 		responseError := errors.New("response error")
 		formatterMsg := plog.AnalyzeWebSocketErrorAndGetFormattedMessage(c.LocalAddr().String(), responseError, "seed", "", "rpcType", 1*time.Millisecond)
 		assert.NotNil(t, formatterMsg)
@@ -403,7 +403,7 @@ func TestGetUniqueGuidResponseForError_RedactsUpstreamURL(t *testing.T) {
 func testGetUniqueGuidResponseForError_RedactsUpstreamURL(t *testing.T) {
 	require.Equal(t, "false", ReturnMaskedErrors, "the unmasked branch is the shipped default")
 
-	plog, err := NewRPCConsumerLogs(nil, nil, nil)
+	plog, err := NewRPCLogs(nil, nil, nil)
 	require.Nil(t, err)
 	t.Cleanup(func() { utils.SetGlobalLoggingLevel("debug") })
 	utils.SetGlobalLoggingLevel("fatal") // this path logs the error too; keep the output quiet

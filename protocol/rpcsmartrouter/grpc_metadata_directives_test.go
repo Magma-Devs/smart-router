@@ -70,14 +70,14 @@ func dialGRPCListener(t *testing.T, endpoint *routersession.RPCEndpoint, sender 
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 
 	listener := chainlib.NewGrpcChainListener(ctx, endpoint, sender, healthyReporter{}, logger, parser)
 	listenerDone := make(chan struct{})
 	go func() {
 		defer close(listenerDone)
-		listener.Serve(ctx, common.ConsumerCmdFlags{})
+		listener.Serve(ctx, common.CmdFlags{})
 	}()
 	// Serve does not watch ctx; only Shutdown stops it. Registered before the client
 	// connection, so the client is closed first.
