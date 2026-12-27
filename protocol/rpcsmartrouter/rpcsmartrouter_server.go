@@ -5005,8 +5005,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 					singleSession,
 					latestBlock, // latestServicedBlock
 					chainlib.GetComputeUnits(protocolMessage), // specComputeUnits
-					relayLatency, // currentLatency
-					singleSession.CalculateExpectedLatency(relayTimeout), // expectedLatency
+					relayLatency,        // currentLatency
 					syncGap,             // Real syncGap (detect lagging endpoints)
 					numSessions,         // numOfEndpoints (int)
 					uint64(numSessions), // providersCount (uint64)
@@ -8344,17 +8343,14 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 // attemptClocks returns a direct relay's window and its attempt budget, how long one attempt may
 // live.
 //
-// The window is chainlib.GetRelayTimeout's, as it always was on the send path. The session's
-// expected latency (CalculateExpectedLatency, half the window) and the gRPC reflection pre-check in
-// relayInnerDirect read it.
+// The window is chainlib.GetRelayTimeout's. The gRPC reflection pre-check in relayInnerDirect reads it.
 //
 // The attempt budget is the processing budget from GetProcessingTimeout, the one the state machine
 // runs on, except for a copy of a write. That copy gets common.WriteCopyBudget, computed from the
 // state machine's window and that budget, so a silent node no longer holds the caller for the whole
 // processing budget (MAG-4067). The state machine's window is GetProcessingTimeout's, not the one
 // above: it pins Sui's gRPC ExecuteTransaction at 80s, so those copies keep 80s instead of the
-// floor. The pin reaches nothing else here: a Sui execute's latency is scored, and its pre-check
-// bounded, by the same window as before.
+// floor. The pin reaches nothing else here: a Sui execute's pre-check is bounded by the window.
 //
 // A copy that never answers ends at its attempt budget plus the url's own timeout
 // (LowerContextTimeoutWithDuration), counted from after any gRPC reflection pre-check.
@@ -8403,18 +8399,18 @@ func (rpcss *RPCSmartRouterServer) getExtensionsFromDirectiveHeaders(directiveHe
 	extensionsStr, ok := directiveHeaders[common.EXTENSION_OVERRIDE_HEADER_NAME]
 	if ok {
 		utils.FormatTrace("[Archive Debug] Found extension override header", utils.LogAttr("extensionsStr", extensionsStr))
-		extensions := strings.Split(extensionsStr, ",")
-		var unknownErr error
-		_, extensions, unknownErr = rpcss.chainParser.SeparateAddonsExtensions(context.Background(), extensions)
+		if common.AsksForNoExtensions(extensionsStr) {
+			// The request goes out without the extensions the router would add. Read before the
+			// spec's names, which "none" is not one of (MAG-6713).
+			return extensionslib.ExtensionInfo{LatestBlock: rpcss.getLatestBlockAllowStale(), ExtensionOverride: []string{}}
+		}
+		_, extensions, unknownErr := rpcss.chainParser.SeparateAddonsExtensions(context.Background(), common.RequestedExtensionNames(extensionsStr))
 		if unknownErr != nil {
 			// The relay goes on without the name: say which one was dropped (MAG-5731).
 			utils.FormatDebugErr("ignoring an extension override name this spec does not define", unknownErr)
 		}
 		utils.FormatTrace("[Archive Debug] Processed extensions", utils.LogAttr("extensions", extensions))
-		if len(extensions) == 1 && extensions[0] == "none" {
-			// none eliminates existing extensions
-			return extensionslib.ExtensionInfo{LatestBlock: rpcss.getLatestBlockAllowStale(), ExtensionOverride: []string{}}
-		} else if len(extensions) > 0 {
+		if len(extensions) > 0 {
 			// All extensions from headers use AdditionalExtensions (consistent behavior)
 			utils.FormatTrace("[Archive Debug] Using AdditionalExtensions for all header extensions", utils.LogAttr("extensions", extensions))
 			return extensionslib.ExtensionInfo{LatestBlock: rpcss.getLatestBlockAllowStale(), AdditionalExtensions: extensions}

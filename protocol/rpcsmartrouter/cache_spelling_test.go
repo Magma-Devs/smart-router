@@ -12,7 +12,6 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/cacheformat"
-	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/relayprotocol"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -41,14 +40,17 @@ func (p spellingParsers) message(t *testing.T, r spellingRequest) chainlib.Proto
 	if p[id] == nil {
 		p[id] = relayEndSpecParser(t, r.chainID, r.apiInterface)
 	}
-	chainMsg, err := p[id].ParseMsg(r.url, []byte(r.body), r.connectionType, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
+	// The parser is told what the header asks for, as the router tells it: the key holds the
+	// extensions the parser kept (MAG-6687).
+	directives := map[string]string{}
+	if r.directive != "" {
+		directives[common.EXTENSION_OVERRIDE_HEADER_NAME] = r.directive
+	}
+	extensions := (&RPCSmartRouterServer{chainParser: p[id]}).getExtensionsFromDirectiveHeaders(directives)
+	chainMsg, err := p[id].ParseMsg(r.url, []byte(r.body), r.connectionType, nil, extensions)
 	require.NoError(t, err, "%s %s", r.url, r.body)
 	reqBlock, _ := chainMsg.RequestedBlock()
 	relayData := relayprotocol.NewRelayData(context.Background(), r.connectionType, r.url, []byte(r.body), 0, reqBlock, r.apiInterface, chainMsg.GetRPCMessage().GetHeaders(), chainlib.GetAddon(chainMsg), common.GetExtensionNames(chainMsg.GetExtensions()))
-	var directives map[string]string
-	if r.directive != "" {
-		directives = map[string]string{common.EXTENSION_OVERRIDE_HEADER_NAME: r.directive}
-	}
 	return chainlib.NewProtocolMessage(chainMsg, directives, relayData, "test-dapp", "127.0.0.1")
 }
 
