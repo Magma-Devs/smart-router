@@ -107,8 +107,9 @@ func byHashKeepFor(method string, reply []byte) time.Duration {
 }
 
 // blockTraceIsWhole reports whether reply is a JSON-RPC block trace that answers for every
-// transaction: its result is a list with at least one element, and each element is an object with
-// a result that is not null and no error of its own. geth's element is {txHash, result}, or
+// transaction: its result is a list, and each element is an object with a result that is not null
+// and no error of its own. The empty list is the whole trace of a block with no transactions
+// (emptyBlockAnswerKept). geth's element is {txHash, result}, or
 // {txHash, error} for a transaction this node could not trace, which another node can. Only an
 // element's own members are read: a call that reverted carries an error inside its result, and that
 // is the trace. A reply it cannot read is not whole.
@@ -122,6 +123,9 @@ func blockTraceIsWhole(reply []byte) bool {
 		return false
 	}
 	i = rpcInterfaceMessages.SkipJSONWhitespace(reply, i+1)
+	if i < len(reply) && reply[i] == ']' {
+		return true
+	}
 	for {
 		end, traced := tracedElement(reply, i)
 		if !traced {

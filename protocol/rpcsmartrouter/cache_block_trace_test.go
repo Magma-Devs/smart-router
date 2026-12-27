@@ -33,7 +33,8 @@ func TestBlockTraceIsWhole(t *testing.T) {
 		"a null result in an element":                    {result(`[{"txHash":"0x1","result":null}]`), false},
 		"an element that is not an object":               {result(`[{"result":{"gas":1}},"x"]`), false},
 		"whitespace between the tokens":                  {" { \"result\" : [ { \"result\" : { } } , { \"result\" : 1 } ] } ", true},
-		"an empty block":                                 {result(`[]`), false},
+		"an empty block":                                 {result(`[]`), true},
+		"an empty block, with whitespace":                {" { \"result\" : [ ] } ", true},
 		"a null result":                                  {result(`null`), false},
 		"a result that is no list":                       {result(`{"result":{"gas":1}}`), false},
 		"a node error":                                   {`{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"storage change set does not exist"}}`, false},
@@ -81,6 +82,8 @@ func TestASecondReadersBlockTraceIsServedFromTheCache(t *testing.T) {
 	}{
 		"40 seconds later":                   {wholeBlockTrace, 40 * time.Second, 1},
 		"after the hold":                     {wholeBlockTrace, byHashHold + time.Second, 2},
+		"an empty block, 40 seconds later":   {emptyBlockReply, 40 * time.Second, 1},
+		"an empty block, after the hold":     {emptyBlockReply, byHashHold + time.Second, 2},
 		"a partial trace, two seconds later": {partialBlockTrace, 2 * time.Second, 2},
 		"a partial trace, a moment later":    {partialBlockTrace, 0, 1},
 	} {

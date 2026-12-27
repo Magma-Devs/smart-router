@@ -3558,7 +3558,8 @@ type cachedEntryRead struct {
 // batch check's verdict. Each entry passed over is a reply this router never writes
 // (tryCacheWriteResolved), so a hit on one must come from a router before the rule or from another
 // writer, and serving it would replay what the rule keeps out of the cache:
-//   - a JSON-RPC or Tendermint RPC result of null or [] (uncachedReplyReason, MAG-5249);
+//   - a JSON-RPC or Tendermint RPC result of null or [], less the [] of a block with no transactions
+//     (uncachedReplyReason, MAG-5249; emptyBlockAnswerKept);
 //   - a batch reply whose element count differs from the request's (uncachedReplyReason, MAG-5061;
 //     Part I R-O). Its ids are the sender's to read (common.JSONRPCBatchReplyMismatch, ticket 5248);
 //   - a batch with an element its chain's rule reads as failed, which the router never caches
@@ -6731,7 +6732,7 @@ func unverifiedURL(endpoint *routersession.Endpoint) bool {
 // - Response is a node error, or a batch with a failed element (HasFailedBatchElement)
 // - Response body is larger than cacheMaxEntryBytes (--cache-max-entry-bytes)
 // - Requested block is NOT_APPLICABLE
-// - Reply is a JSON-RPC or Tendermint result of null or [], or a batch with such an element (uncachedReplyReason)
+// - Reply is a JSON-RPC or Tendermint result of null or [], or a batch with such an element (uncachedReplyReason), less the [] of a block with no transactions (emptyBlockAnswerKept)
 // - Reply is a batch whose element count differs from the request's (uncachedReplyReason, Part I R-O)
 // - REST reply answers nothing ({}, an error document) for a concrete block at or below the router's tip (noAnswerForBlockAtOrBelowTip)
 // - Reply is a GraphQL reply with an error, or with a root field that is null or [] (graphQLReplyCacheExclusion)
@@ -6977,7 +6978,8 @@ func (rpcss *RPCSmartRouterServer) decideCacheWrite(
 	// A JSON-RPC or Tendermint result of null or [], in a single reply or in any element of a batch,
 	// can be a lagging node's miss as easily as the chain's answer, and the cache cannot tell the two
 	// apart. Written, it would be replayed to every caller as "not there" for the entry's lifetime
-	// (MAG-5249, MAG-4124, MAG-5201). A batch reply with more or fewer elements than the request is no
+	// (MAG-5249, MAG-4124, MAG-5201). The [] of a block with no transactions is the exception
+	// (emptyBlockAnswerKept). A batch reply with more or fewer elements than the request is no
 	// whole answer either (MAG-5061, Part I R-O). The caller that drew either still gets it; only the
 	// replay is refused.
 	if why := uncachedReplyReason(protocolMessage, apiInterface, relayResult.Reply.Data); why != "" {

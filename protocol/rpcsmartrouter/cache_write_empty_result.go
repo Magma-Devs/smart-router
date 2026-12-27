@@ -29,7 +29,8 @@ import (
 //
 // The cost is a null or [] that IS the answer, such as eth_getLogs over blocks with no logs: fetched
 // from a node on every request instead of from the cache. That direction costs a cache hit; the other
-// hands every caller a gap the chain does not have.
+// hands every caller a gap the chain does not have. One [] is kept: a single read's list of a block's
+// receipts or traces, for a block the request names (emptyBlockAnswerKept).
 //
 // A batch is judged element by element: the batch is one entry under one key, so one element that
 // answers with nothing would be replayed to every caller of the batch. Only the result member is
@@ -50,12 +51,51 @@ import (
 //
 // chainMessage is the request the reply answers; one that is no batch, or nil, is held to the first
 // rule only.
-func uncachedReplyReason(chainMessage chainlib.ChainMessageForSend, apiInterface string, data []byte) string {
+func uncachedReplyReason(chainMessage chainlib.ChainMessage, apiInterface string, data []byte) string {
 	requested := -1
 	if elements, isBatch := chainlib.BatchElements(chainMessage); isBatch {
 		requested = len(elements)
 	}
-	return replyCacheRefusal(apiInterface, data, requested)
+	what := replyCacheRefusal(apiInterface, data, requested)
+	if what == emptyListRefusal && requested < 0 && emptyBlockAnswerKept(chainMessage, apiInterface) {
+		return ""
+	}
+	return what
+}
+
+// emptyListRefusal is replyCacheRefusal's answer for a single reply whose result is [].
+const emptyListRefusal = "the result is " + emptyListResult
+
+// perTransactionBlockMethods are the EVM reads that answer with one element for each transaction of
+// one block, so a block with no transactions answers []. A node builds that list from the block it
+// holds: go-ethereum, BSC, Bor and core-geth answer null (receipts) or an error (traces) for a block
+// they do not have, never []. eth_getLogs is not one: its [] says that no log matched, which a node
+// that has not written the block's logs yet says too.
+var perTransactionBlockMethods = map[string]struct{}{
+	"eth_getBlockReceipts":     {},
+	"debug_traceBlockByNumber": {},
+	"debug_traceBlockByHash":   {},
+}
+
+// emptyBlockAnswerKept reports whether a [] that answers chainMessage is about a block with no
+// transactions, and so is kept like any other answer of its method. The request has to name its
+// block: by number, or by the hash debug_traceBlockByHash takes. For a tag it does not say which
+// block the [] is about, and the reply carries no number to tell: a node behind the router's tip
+// would have its older block's [] filed under the tip. eth_getBlockReceipts with a hash parses to the
+// same LATEST_BLOCK as "latest" and is refused with it.
+func emptyBlockAnswerKept(chainMessage chainlib.ChainMessage, apiInterface string) bool {
+	if chainMessage == nil || apiInterface != spectypes.APIInterfaceJsonRPC {
+		return false
+	}
+	method := chainMessage.GetApi().GetName()
+	if _, perTransaction := perTransactionBlockMethods[method]; !perTransaction {
+		return false
+	}
+	if heldByHash(method) {
+		return true
+	}
+	requestedBlock, _ := chainMessage.RequestedBlock()
+	return requestedBlock >= 0
 }
 
 // replyCacheRefusal is uncachedReplyReason's one read of data. requested is the
@@ -110,6 +150,9 @@ func batchReplyRefusal(batch []byte, requested int) string {
 	return ""
 }
 
+// emptyListResult is emptyResult's name for a result of [].
+const emptyListResult = "an empty list"
+
 // emptyResult reports whether obj is a single JSON-RPC reply whose top-level result member is null
 // ("null") or an empty list ("an empty list"), and "" for every other value. It reads only the members
 // in front of result (resultValueIndex) and the first bytes of the value, so a block-sized reply
@@ -142,7 +185,7 @@ func emptyResult(obj []byte) string {
 		}
 	case '[':
 		if j := rpcInterfaceMessages.SkipJSONWhitespace(value, 1); j < len(value) && value[j] == ']' {
-			return "an empty list"
+			return emptyListResult
 		}
 	}
 	return ""
