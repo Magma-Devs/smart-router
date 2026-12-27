@@ -1514,8 +1514,9 @@ went out, and which" — so read the alerting note under the table before buildi
 | `smartrouter_csm_reported_providers` | Gauge | `spec`, `apiInterface` | Size of the reported-providers register. |
 
 **When a url is head-stalled.** A url is marked `head-stalled`, and leaves rotation, while it keeps
-answering but its highest block has not gone up for 10 × the poll divisor tracker cycles and for at
-least 6 average block times (never less than 30 seconds), while the chain tip
+answering but its highest block has not gone up for 10 × the poll divisor tracker cycles (never fewer
+than 3; on a chain held at the 400 ms shortest poll interval, as many polls as 10 block times take)
+and for at least 6 average block times (never less than 30 seconds), while the chain tip
 (`smartrouter_latest_block`) is above it. All three must hold: the cycles show the URL kept answering,
 the time is how long its block stood still (30 s on Solana, 72 s on Ethereum, 60 min on Bitcoin), and
 the tip shows the chain moved on. A quiet chain, where the tip does not move, marks nothing. A tip

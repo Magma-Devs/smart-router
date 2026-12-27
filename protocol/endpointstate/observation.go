@@ -462,21 +462,25 @@ func (m *EndpointMonitor) ResetStallCounters() {
 const minStallCycles = 3
 
 // StallCycleThreshold is how many consecutive same-block cycles an endpoint must have answered
-// before it can be marked head-stalled: 10 × the poll divisor, rounded up, floored at
-// minStallCycles (MAG-3986, D20).
+// before it can be marked head-stalled: 10 × the polls the tracker sends per block time, rounded
+// up, floored at minStallCycles (MAG-3986, D20; stallCyclesFor).
 //
 // It is evidence that the url kept answering, not a measure of time. The tracker ticks every
-// averageBlockTime / divisor, but never slower than chaintracker.BACKOFF_MAX_TIME (60 s) and with
-// skipped cycles in between, so N cycles is about 10 block times on some chains and half a block
-// time on Bitcoin. The time half of the rule is StallGrace (MAG-5243).
+// averageBlockTime / divisor, but never faster than MinPollInterval (400 ms) nor slower than
+// chaintracker.BACKOFF_MAX_TIME (60 s), and with skipped cycles in between, so N cycles is about 10
+// block times on some chains and half a block time on Bitcoin. The time half of the rule is
+// StallGrace (MAG-5243).
 func (m *EndpointMonitor) StallCycleThreshold() int {
 	return m.stallCycles
 }
 
 // stallCyclesFor turns an already validated poll divisor (resolvePollDivisor) into the stall
-// threshold: 10 × divisor cycles, rounded up, floored at minStallCycles.
-func stallCyclesFor(divisor float64) int {
-	n := int(math.Ceil(10 * divisor))
+// threshold: 10 × divisor cycles, rounded up, floored at minStallCycles. Where MinPollInterval holds
+// the polls back, the divisor asks for more polls per block time than are sent, and the threshold
+// follows the polls sent: counting the ones asked for would take longer than 10 block times.
+func stallCyclesFor(averageBlockTime time.Duration, divisor float64) int {
+	pollsPerBlockTime := min(divisor, float64(averageBlockTime)/float64(MinPollInterval))
+	n := int(math.Ceil(10 * pollsPerBlockTime))
 	if n < minStallCycles {
 		return minStallCycles
 	}
