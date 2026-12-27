@@ -3,6 +3,7 @@ package common
 import (
 	"encoding/binary"
 	"strings"
+	"time"
 )
 
 // Cache tier and lookup-outcome values. Defined here rather than in protocol/metrics
@@ -218,6 +219,106 @@ type CacheWriteDecision struct {
 	Skip string
 }
 
+// Where a request waited for another request's answer to the same cache key (--inflight-merge):
+// CacheMerge.Layer, the layer label of smartrouter_inflight_merge_total and relay_end's merge.layer.
+const (
+	// CacheMergeLayerPod: on a request of this router process.
+	CacheMergeLayerPod = "pod"
+	// CacheMergeLayerStore: on a request of another router process, through its claim in the
+	// cache store (--inflight-merge store).
+	CacheMergeLayerStore = "store"
+)
+
+// CacheMergeLayers lists the enum above.
+var CacheMergeLayers = []string{CacheMergeLayerPod, CacheMergeLayerStore}
+
+// How such a wait ended: CacheMerge.Ending, the ending label of smartrouter_inflight_merge_total and
+// relay_end's merge.ending. A closed enum. Only served answers the request; after every other one
+// it goes to a provider, as a request that did not wait does.
+const (
+	// CacheMergeServed: the request was answered with the reply of the request it waited on.
+	CacheMergeServed = "served"
+	// CacheMergeNotShared: the request waited on ended with no reply the cache would keep.
+	CacheMergeNotShared = "not_shared"
+	// CacheMergeFailedCheck: the reply does not pass the checks a lookup makes for this request,
+	// as when it is older than the block the request's caller has seen.
+	CacheMergeFailedCheck = "failed_check"
+	// CacheMergeWaitedOut: the request waited on had not ended when the wait's limit came.
+	CacheMergeWaitedOut = "waited_out"
+	// CacheMergeCancelled: this request's own context ended first.
+	CacheMergeCancelled = "cancelled"
+	// CacheMergeStoreError: a call to the cache store failed or ran over its budget while the
+	// request waited on another router process. The store layer alone ends this way.
+	CacheMergeStoreError = "store_error"
+)
+
+// CacheMergeEndings lists the enum above.
+var CacheMergeEndings = []string{
+	CacheMergeServed, CacheMergeNotShared, CacheMergeFailedCheck, CacheMergeWaitedOut, CacheMergeCancelled,
+	CacheMergeStoreError,
+}
+
+// Why a request at the merge neither led nor waited, and went to a provider: the reason label of
+// smartrouter_inflight_merge_not_joined_total. A closed enum.
+const (
+	// CacheMergeKeyHeld: the last provider call for the key ended with nothing to share, and the key
+	// is not joined for a while after that. On the store layer it is the mark another router process
+	// left in the store.
+	CacheMergeKeyHeld = "held"
+	// CacheMergeTooOld: another request for the key is out, for as long as this one may wait or longer.
+	CacheMergeTooOld = "too_old"
+)
+
+// CacheMergeNotJoinedReasons lists the enum above.
+var CacheMergeNotJoinedReasons = []string{CacheMergeKeyHeld, CacheMergeTooOld}
+
+// What the call that takes a claim in the cache store found: the result label of
+// smartrouter_inflight_merge_claim_milliseconds. A closed enum.
+const (
+	// CacheMergeClaimTaken: the claim was free, and the request holds it.
+	CacheMergeClaimTaken = "taken"
+	// CacheMergeClaimHeld: another router process holds it, and the request waits.
+	CacheMergeClaimHeld = "held"
+	// CacheMergeClaimNothingStored: its last holder stored no entry, and nobody takes it for a while.
+	CacheMergeClaimNothingStored = "nothing_stored"
+	// CacheMergeClaimError: the call failed, ran over its budget or was cut short.
+	CacheMergeClaimError = "error"
+)
+
+// CacheMergeClaimResults lists the enum above.
+var CacheMergeClaimResults = []string{CacheMergeClaimTaken, CacheMergeClaimHeld, CacheMergeClaimNothingStored, CacheMergeClaimError}
+
+// CacheMergeNone is CacheMerge.HeaderValue for a request that waited on no other.
+const CacheMergeNone = "none"
+
+// CacheMerge is a request's wait for another request's answer to the same cache key. The zero
+// value means the request did not wait.
+type CacheMerge struct {
+	// Layer is one of CacheMergeLayers, "" when the request did not wait.
+	Layer string
+	// Ending is one of CacheMergeEndings.
+	Ending string
+	// Wait is how long the request waited.
+	Wait time.Duration
+	// Leader is the GUID of the request waited on, "" when that request has none.
+	Leader string
+}
+
+// Waited reports whether the request waited at all.
+func (m CacheMerge) Waited() bool { return m.Layer != "" }
+
+// Served reports whether the wait answered the request.
+func (m CacheMerge) Served() bool { return m.Ending == CacheMergeServed }
+
+// HeaderValue renders the Router-Cache-Merge value: "<layer>=<ending>", or "none" for a request
+// that waited on no other.
+func (m CacheMerge) HeaderValue() string {
+	if !m.Waited() {
+		return CacheMergeNone
+	}
+	return m.Layer + "=" + m.Ending
+}
+
 // CacheKeyFingerprint is the first eight bytes of a cache key's request hash, which is what
 // relay_end writes of it: enough to tell two requests for the same thing apart from two requests
 // for different things, and not the key itself. ok is false for a hash too short to have one.
@@ -274,6 +375,9 @@ type CacheLookupReport struct {
 	// InFlight is true when no tier served the attempt while another request for the same key,
 	// which no tier served either, had not ended on this router.
 	InFlight bool
+	// Merge is the attempt's wait for another request's answer to the same key (--inflight-merge),
+	// the zero value when it did not wait. A result that Merge served names no tier in ServedTier.
+	Merge CacheMerge
 }
 
 // ServedBy returns a copy naming the tier that answered. A copy rather than a mutation

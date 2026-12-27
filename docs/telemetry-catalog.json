@@ -1335,6 +1335,71 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_inflight_merge_claim_milliseconds",
+      "type": "histogram",
+      "help": "How long the call took that takes the in-flight merge's claim on a cache key in the RESP store (--inflight-merge store), in milliseconds, by result (taken|held|nothing_stored|error). On the path of each cache miss that is the first for its key on this router. A call the backend's breaker skipped is not observed.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "result"
+      ],
+      "unit": "milliseconds",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_inflight_merge_not_joined_total",
+      "type": "counter",
+      "help": "Client requests that came to the in-flight merge (--inflight-merge) and neither led their cache key nor waited on it, so they went to a provider unmerged, by layer (pod|store) and reason (held|too_old). Once per client request.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "layer",
+        "reason"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_inflight_merge_total",
+      "type": "counter",
+      "help": "Client requests that waited for another request's answer to the same cache key instead of going to a provider at once (--inflight-merge), by where the other request was (layer: pod|store) and how the wait ended (ending: served|not_shared|failed_check|waited_out|cancelled|store_error). Only ending=served was answered without a provider call of its own. Once per client request.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "layer",
+        "ending"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_inflight_merge_wait_milliseconds",
+      "type": "histogram",
+      "help": "How long each request counted by smartrouter_inflight_merge_total waited, in milliseconds, by the same layer and ending.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "layer",
+        "ending"
+      ],
+      "unit": "milliseconds",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_latest_block",
       "type": "gauge",
       "help": "Latest block known by the RPC smart router for this chain/interface.",
@@ -1425,7 +1490,7 @@
     {
       "name": "smartrouter_own_latency_milliseconds",
       "type": "histogram",
-      "help": "The part of each client request's time that is the router's own in milliseconds: its time without the time at least one provider was being waited on. By what served the reply: provider, cache, or none when no reply was served.",
+      "help": "The part of each client request's time that is the router's own in milliseconds: its time without the time at least one provider was being waited on. By what served the reply: provider, cache, merged for another request's answer the request waited for, or none when no reply was served.",
       "labels": [
         "spec",
         "apiInterface",
@@ -1891,7 +1956,7 @@
     {
       "name": "smartrouter_resp_cache_failed_total",
       "type": "counter",
-      "help": "RESP cache operations that failed at the backend (never clean misses), split by op (get|set|sticky_get|sticky_set|observation_get|observation_set) and kind (error|timeout).",
+      "help": "RESP cache operations that failed at the backend (never clean misses), split by op (get|set|sticky_get|sticky_set|observation_get|observation_set|merge_claim_get|merge_claim_set|merge_claim_end) and kind (error|timeout).",
       "labels": [
         "op",
         "kind"
@@ -1938,7 +2003,7 @@
     {
       "name": "smartrouter_resp_cache_skipped_total",
       "type": "counter",
-      "help": "RESP cache operations skipped without I/O while the breaker on their side was open (endpoint unreachable or slower than its budget), by op (get|set|sticky_get|sticky_set|observation_get|observation_set). Never counted as failed: the backend never saw them.",
+      "help": "RESP cache operations skipped without I/O while the breaker on their side was open (endpoint unreachable or slower than its budget), by op (get|set|sticky_get|sticky_set|observation_get|observation_set|merge_claim_get|merge_claim_set|merge_claim_end). Never counted as failed: the backend never saw them.",
       "labels": [
         "op"
       ],
@@ -2899,6 +2964,33 @@
             },
             {
               "name": "write_skip",
+              "type": "string",
+              "always": false
+            }
+          ]
+        },
+        {
+          "name": "merge",
+          "type": "object",
+          "always": false,
+          "items": [
+            {
+              "name": "layer",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "ending",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "wait_ms",
+              "type": "number",
+              "always": true
+            },
+            {
+              "name": "leader",
               "type": "string",
               "always": false
             }
