@@ -185,10 +185,10 @@ func TestRelayFailure_AnUnreadWriteCopyIsLoggedAtError_MAG5998(t *testing.T) {
 // unreadInfoLines are narrative lines no reader uses, written at debug. Each is named by its file and
 // message; the test fails when one is written at another level or its message moves.
 var unreadInfoLines = []struct{ file, message string }{
-	{"protocol/routersession/consumer_session_manager.go", "🔎 CALCULATING VALID ADDRESSES"},
-	{"protocol/routersession/consumer_session_manager.go", "CALCULATION RESULT"},
-	{"protocol/routersession/consumer_session_manager.go", "Provider selected via header"},
-	{"protocol/routersession/consumer_session_manager.go", "stateful relay broadcasting to the backup tier as well"},
+	{"protocol/routersession/session_manager.go", "🔎 CALCULATING VALID ADDRESSES"},
+	{"protocol/routersession/session_manager.go", "CALCULATION RESULT"},
+	{"protocol/routersession/session_manager.go", "Provider selected via header"},
+	{"protocol/routersession/session_manager.go", "stateful relay broadcasting to the backup tier as well"},
 	{"protocol/chainlib/protocol_message.go", "CrossValidation parameters parsed"},
 	{"protocol/rpcsmartrouter/spec_reverifier.go", "Provider validated successfully"},
 	{"protocol/rpcsmartrouter/rpcsmartrouter_server.go", "[+] init relay succeeded"},

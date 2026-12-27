@@ -23,8 +23,8 @@ func BatchHeaderList(values []string) string {
 }
 
 // WriteOutcomeList is a batch's Router-Write-Outcome when every write in it has the same outcome, as
-// in a refused batch (Part I R-C: "Lava-Write-Outcome then carries one value per element, not_sent
-// for each write element"): outcome for each request writes marks, "-" for any other (R-O), through
+// in a refused batch (Part I R-C: the header then carries one value per element, not_sent for each
+// write element): outcome for each request writes marks, "-" for any other (R-O), through
 // BatchHeaderList. writes is one entry per request in the batch's order, notifications included.
 func WriteOutcomeList(writes []bool, outcome string) string {
 	values := make([]string, len(writes))

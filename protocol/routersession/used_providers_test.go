@@ -24,8 +24,8 @@ func TestUsedProviders(t *testing.T) {
 		require.Zero(t, usedProviders.SessionsLatestBatch())
 		unwanted := usedProviders.GetUnwantedProvidersToSend(NewRouterKey(nil))
 		require.Len(t, unwanted, 0)
-		consumerSessionsMap := ConsumerSessionsMap{"test": &SessionInfo{}, "test2": &SessionInfo{}}
-		usedProviders.AddUsed(consumerSessionsMap, nil)
+		sessionsMap := SessionsMap{"test": &SessionInfo{}, "test2": &SessionInfo{}}
+		usedProviders.AddUsed(sessionsMap, nil)
 		canUseAgain = usedProviders.tryLockSelection()
 		require.True(t, canUseAgain)
 		unwanted = usedProviders.GetUnwantedProvidersToSend(NewRouterKey(nil))
@@ -33,8 +33,8 @@ func TestUsedProviders(t *testing.T) {
 		require.Equal(t, 2, usedProviders.CurrentlyUsed())
 		canUseAgain = usedProviders.tryLockSelection()
 		require.False(t, canUseAgain)
-		consumerSessionsMap = ConsumerSessionsMap{"test3": &SessionInfo{}, "test4": &SessionInfo{}}
-		usedProviders.AddUsed(consumerSessionsMap, nil)
+		sessionsMap = SessionsMap{"test3": &SessionInfo{}, "test4": &SessionInfo{}}
+		usedProviders.AddUsed(sessionsMap, nil)
 		unwanted = usedProviders.GetUnwantedProvidersToSend(NewRouterKey(nil))
 		require.Len(t, unwanted, 4)
 		require.Equal(t, 4, usedProviders.CurrentlyUsed())
@@ -61,12 +61,12 @@ func TestUsedProviders(t *testing.T) {
 func TestReleaseFromLatestBatch(t *testing.T) {
 	t.Run("decrements batch counter and is idempotent", func(t *testing.T) {
 		usedProviders := NewUsedProviders(nil)
-		consumerSessionsMap := ConsumerSessionsMap{
+		sessionsMap := SessionsMap{
 			"p1": &SessionInfo{},
 			"p2": &SessionInfo{},
 			"p3": &SessionInfo{},
 		}
-		usedProviders.AddUsed(consumerSessionsMap, nil)
+		usedProviders.AddUsed(sessionsMap, nil)
 		require.Equal(t, 3, usedProviders.SessionsLatestBatch())
 		require.Equal(t, 3, usedProviders.CurrentlyUsed())
 
@@ -95,11 +95,11 @@ func TestReleaseFromLatestBatch(t *testing.T) {
 
 	t.Run("response-path RemoveUsed leaves counter alone, ReleaseFromLatestBatch decrements", func(t *testing.T) {
 		usedProviders := NewUsedProviders(nil)
-		consumerSessionsMap := ConsumerSessionsMap{
+		sessionsMap := SessionsMap{
 			"p1": &SessionInfo{},
 			"p2": &SessionInfo{},
 		}
-		usedProviders.AddUsed(consumerSessionsMap, nil)
+		usedProviders.AddUsed(sessionsMap, nil)
 		require.Equal(t, 2, usedProviders.SessionsLatestBatch())
 
 		// Simulate a normal response cycle for p1: RemoveUsed must NOT decrement
@@ -146,8 +146,8 @@ func TestUsedProvidersAsync(t *testing.T) {
 		require.Zero(t, usedProviders.SessionsLatestBatch())
 		go func() {
 			time.Sleep(time.Millisecond * 10)
-			consumerSessionsMap := ConsumerSessionsMap{"test": &SessionInfo{}, "test2": &SessionInfo{}}
-			usedProviders.AddUsed(consumerSessionsMap, nil)
+			sessionsMap := SessionsMap{"test": &SessionInfo{}, "test2": &SessionInfo{}}
+			usedProviders.AddUsed(sessionsMap, nil)
 		}()
 		ctx, cancel = context.WithTimeout(context.Background(), time.Millisecond*100)
 		defer cancel()
@@ -251,7 +251,7 @@ func TestDecideEligibility(t *testing.T) {
 func TestUsedProviders_SessionsDispatchedIsCumulativeAcrossBatches(t *testing.T) {
 	usedProviders := NewUsedProviders(nil)
 
-	usedProviders.AddUsed(ConsumerSessionsMap{
+	usedProviders.AddUsed(SessionsMap{
 		"provider@a": &SessionInfo{},
 		"provider@b": &SessionInfo{},
 	}, nil)
@@ -259,7 +259,7 @@ func TestUsedProviders_SessionsDispatchedIsCumulativeAcrossBatches(t *testing.T)
 	require.Equal(t, 2, usedProviders.SessionsDispatched())
 
 	// A retry. SessionsLatestBatch resets to describe the new batch alone.
-	usedProviders.AddUsed(ConsumerSessionsMap{"provider@c": &SessionInfo{}}, nil)
+	usedProviders.AddUsed(SessionsMap{"provider@c": &SessionInfo{}}, nil)
 	require.Equal(t, 1, usedProviders.SessionsLatestBatch(),
 		"the per-batch count describes the latest batch only — that is its job")
 	require.Equal(t, 3, usedProviders.SessionsDispatched(),
@@ -284,8 +284,8 @@ func TestUsedProviders_DispatchesCarryBatchAndTime(t *testing.T) {
 	usedProviders := NewUsedProviders(nil)
 	require.Empty(t, usedProviders.Dispatches())
 	before := time.Now()
-	usedProviders.AddUsed(ConsumerSessionsMap{"provider@a": &SessionInfo{}, "provider@b": &SessionInfo{}}, nil)
-	usedProviders.AddUsed(ConsumerSessionsMap{"provider@c": &SessionInfo{}}, nil)
+	usedProviders.AddUsed(SessionsMap{"provider@a": &SessionInfo{}, "provider@b": &SessionInfo{}}, nil)
+	usedProviders.AddUsed(SessionsMap{"provider@c": &SessionInfo{}}, nil)
 
 	batches := map[string]int{}
 	for _, dispatch := range usedProviders.Dispatches() {
@@ -295,9 +295,9 @@ func TestUsedProviders_DispatchesCarryBatchAndTime(t *testing.T) {
 	require.Equal(t, map[string]int{"provider@a": 0, "provider@b": 0, "provider@c": 1}, batches, "a broadcast is one batch; the next send is another")
 
 	// A batch released before it was sent leaves its number unused, and the next batch counts on.
-	usedProviders.AddUsed(ConsumerSessionsMap{"provider@d": &SessionInfo{}}, nil)
+	usedProviders.AddUsed(SessionsMap{"provider@d": &SessionInfo{}}, nil)
 	usedProviders.ReleaseFromLatestBatch("provider@d", NewRouterKey(nil), nil)
-	usedProviders.AddUsed(ConsumerSessionsMap{"provider@e": &SessionInfo{}}, nil)
+	usedProviders.AddUsed(SessionsMap{"provider@e": &SessionInfo{}}, nil)
 	dispatches := usedProviders.Dispatches()
 	require.Len(t, dispatches, 4)
 	require.Equal(t, Dispatch{Provider: "provider@e", Batch: 3, At: dispatches[3].At}, dispatches[3])
@@ -310,12 +310,12 @@ func TestUsedProviders_DispatchesCarryBatchAndTime(t *testing.T) {
 // A skip is recorded against the batch it happened in; a stale fallback flags its own dispatch.
 func TestUsedProviders_ConsistencySkipsAndStaleFallback(t *testing.T) {
 	usedProviders := NewUsedProviders(nil)
-	usedProviders.AddUsed(ConsumerSessionsMap{"provider@a": &SessionInfo{}}, nil)
+	usedProviders.AddUsed(SessionsMap{"provider@a": &SessionInfo{}}, nil)
 	usedProviders.RecordConsistencySkip("provider@a", 50, 10)
 	usedProviders.ReleaseFromLatestBatch("provider@a", NewRouterKey(nil), nil)
 	require.Empty(t, usedProviders.Dispatches(), "a skipped provider was never sent")
 
-	usedProviders.AddUsed(ConsumerSessionsMap{"provider@a": &SessionInfo{}}, nil)
+	usedProviders.AddUsed(SessionsMap{"provider@a": &SessionInfo{}}, nil)
 	usedProviders.MarkStaleFallback("provider@a")
 
 	require.Equal(t, []ConsistencySkip{{Provider: "provider@a", Lag: 50, Threshold: 10, Batch: 0}}, usedProviders.ConsistencySkips())
@@ -335,14 +335,14 @@ func TestUsedProviders_DispatchedProvidersNamesEveryAttempt(t *testing.T) {
 	usedProviders := NewUsedProviders(nil)
 	require.Empty(t, usedProviders.DispatchedProviders())
 
-	usedProviders.AddUsed(ConsumerSessionsMap{"provider@a": &SessionInfo{}}, nil)
-	usedProviders.AddUsed(ConsumerSessionsMap{"provider@b": &SessionInfo{}}, nil)
+	usedProviders.AddUsed(SessionsMap{"provider@a": &SessionInfo{}}, nil)
+	usedProviders.AddUsed(SessionsMap{"provider@b": &SessionInfo{}}, nil)
 	require.Equal(t, []string{"provider@a", "provider@b"}, usedProviders.DispatchedProviders(),
 		"a hedge is a second batch, so the order the batches went out is the order of the attempts")
 
 	// A retry path can ask the same provider again; that is a second attempt, not a duplicate.
 	usedProviders.RemoveUsed("provider@a", NewRouterKey(nil), nil)
-	usedProviders.AddUsed(ConsumerSessionsMap{"provider@a": &SessionInfo{}}, nil)
+	usedProviders.AddUsed(SessionsMap{"provider@a": &SessionInfo{}}, nil)
 	require.Equal(t, []string{"provider@a", "provider@b", "provider@a"}, usedProviders.DispatchedProviders())
 	require.Equal(t, 3, usedProviders.SessionsDispatched(), "the count is the length of the list")
 

@@ -49,7 +49,7 @@ func newStopReasonHarness(t *testing.T) (*relaycore.RelayProcessor, *routersessi
 func TestStopReason_EveryTerminalPathNamesOne(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
 		relayProcessor, usedProviders := newStopReasonHarness(t)
-		consumerSessionsMap := routersession.ConsumerSessionsMap{"provider@test": &routersession.SessionInfo{}}
+		sessionsMap := routersession.SessionsMap{"provider@test": &routersession.SessionInfo{}}
 
 		relayTaskChannel, err := relayProcessor.GetRelayTaskChannel()
 		require.NoError(t, err)
@@ -59,7 +59,7 @@ func TestStopReason_EveryTerminalPathNamesOne(t *testing.T) {
 					"a relay that returned an answer stopped because it succeeded")
 				return
 			}
-			usedProviders.AddUsed(consumerSessionsMap, nil)
+			usedProviders.AddUsed(sessionsMap, nil)
 			relayProcessor.UpdateBatch(nil)
 			relaycoretest.SendSuccessResp(relayProcessor, "provider@test", time.Millisecond*1)
 		}
@@ -109,7 +109,7 @@ func TestStopReason_EveryTerminalPathNamesOne(t *testing.T) {
 		defer func() { relaycore.RelayRetryLimit = originalValue }()
 
 		relayProcessor, usedProviders := newStopReasonHarness(t)
-		consumerSessionsMap := routersession.ConsumerSessionsMap{"provider@test": &routersession.SessionInfo{}}
+		sessionsMap := routersession.SessionsMap{"provider@test": &routersession.SessionInfo{}}
 
 		relayTaskChannel, err := relayProcessor.GetRelayTaskChannel()
 		require.NoError(t, err)
@@ -119,7 +119,7 @@ func TestStopReason_EveryTerminalPathNamesOne(t *testing.T) {
 					"the policy's reason, not a generic stop, is what explains the missing retry")
 				return
 			}
-			usedProviders.AddUsed(consumerSessionsMap, nil)
+			usedProviders.AddUsed(sessionsMap, nil)
 			relayProcessor.UpdateBatch(nil)
 			relaycoretest.SendNodeError(relayProcessor, "provider@test", time.Millisecond*1)
 		}

@@ -82,6 +82,9 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrRESTRequestPathUnreadable, err)
 	}
+	if err := requestPathRefusal(urlObj.Path); err != nil {
+		return nil, err
+	}
 	// The sender resolves the path's dot segments before it joins the path to the node url, plain or
 	// percent-encoded (common.JoinURLPath). The spec api, the broadcast check, the requested block and
 	// the path the message carries are all read off that resolved path, so the router handles the
@@ -511,7 +514,7 @@ func restRequestPath(fiberCtx *fiber.Ctx) string {
 // NewRestChainListener creates a new instance of RestChainListener
 func NewRestChainListener(ctx context.Context, listenEndpoint *routersession.RPCEndpoint,
 	relaySender RelaySender, healthReporter HealthReporter,
-	rpcConsumerLogs *metrics.RPCConsumerLogs,
+	rpcLogs *metrics.RPCLogs,
 ) (chainListener *RestChainListener) {
 	// Create a new instance of JsonRPCChainListener
 	chainListener = &RestChainListener{
@@ -519,7 +522,7 @@ func NewRestChainListener(ctx context.Context, listenEndpoint *routersession.RPC
 			endpoint:       listenEndpoint,
 			relaySender:    relaySender,
 			healthReporter: healthReporter,
-			logger:         rpcConsumerLogs,
+			logger:         rpcLogs,
 		},
 	}
 
@@ -527,7 +530,7 @@ func NewRestChainListener(ctx context.Context, listenEndpoint *routersession.RPC
 }
 
 // Serve http server for RestChainListener
-func (apil *RestChainListener) Serve(ctx context.Context, cmdFlags common.ConsumerCmdFlags) {
+func (apil *RestChainListener) Serve(ctx context.Context, cmdFlags common.CmdFlags) {
 	// Guard that the RestChainListener instance exists
 	if apil == nil {
 		return
@@ -536,7 +539,7 @@ func (apil *RestChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 }
 
 // newApp is the listener's HTTP app, with its routes, before it listens.
-func (apil *RestChainListener) newApp(ctx context.Context, cmdFlags common.ConsumerCmdFlags) *fiber.App {
+func (apil *RestChainListener) newApp(ctx context.Context, cmdFlags common.CmdFlags) *fiber.App {
 	// Setup HTTP Server
 	// false: rest serves no websockets and registers no GET route, so the next
 	// handler after the health route is the relay catch-all below. Handing an

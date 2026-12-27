@@ -107,13 +107,13 @@ func TestDirectRPCRelaySender_XRPLSubmitVerdicts(t *testing.T) {
 // verdict. It returns the listener's address.
 func startXRPLRouter(t *testing.T, ctx context.Context, upstreams map[string]string) string {
 	t.Helper()
-	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	providers := map[uint64]*routersession.ProviderSessions{}
 	for name, url := range upstreams {
 		conn, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: url}, 5, spectypes.APIInterfaceJsonRPC)
 		require.NoError(t, err)
 		t.Cleanup(func() { conn.Close() })
 		endpoint := &routersession.Endpoint{NetworkAddress: url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{conn}}
-		provider := routersession.NewConsumerSessionWithProvider(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		providers[uint64(len(providers))] = provider
 	}
@@ -124,7 +124,7 @@ func startXRPLRouter(t *testing.T, ctx context.Context, upstreams map[string]str
 	chainParser, err := chainlib.NewChainParser(spectypes.APIInterfaceJsonRPC)
 	require.NoError(t, err)
 	chainParser.SetSpec(fixture.CreateMockXRPLSpec("XRPT"))
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	server := &RPCSmartRouterServer{
 		chainParser: chainParser, sessionManager: sessionManager, listenEndpoint: rpcEndpoint,
@@ -135,7 +135,7 @@ func startXRPLRouter(t *testing.T, ctx context.Context, upstreams map[string]str
 	listenerDone := make(chan struct{})
 	go func() {
 		defer close(listenerDone)
-		listener.Serve(ctx, common.ConsumerCmdFlags{})
+		listener.Serve(ctx, common.CmdFlags{})
 	}()
 	t.Cleanup(func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), time.Second)

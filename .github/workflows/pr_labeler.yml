@@ -1,13 +1,17 @@
 name: "Pull Request Labeler"
 
+# pull_request, not pull_request_target: GitHub does not run pull_request_target on a public
+# repository unless an Actions policy allows it, and every such run ends in startup_failure.
 on:
-  - pull_request_target
+  - pull_request
 
 permissions:
   contents: read
 
 jobs:
   labeler:
+    # A pull request from a fork gets a read-only token, which cannot set a label.
+    if: github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read # for actions/labeler to determine modified files
       pull-requests: write # for actions/labeler to add labels to PRs

@@ -286,12 +286,12 @@ func TestEndpointConnections_BootWiring(t *testing.T) {
 	rpsr.reverifyInputs = make(map[string]*chainReverifyInputs)
 	endpoint := &routersession.RPCEndpoint{ChainID: "XRPT", ApiInterface: spectypes.APIInterfaceJsonRPC, NetworkAddress: "127.0.0.1:0"}
 	c := newConnMetrics()
-	logs, err := metrics.NewRPCConsumerLogs(c.manager, nil, nil)
+	logs, err := metrics.NewRPCLogs(c.manager, nil, nil)
 	require.NoError(t, err)
 	options := &rpcSmartRouterStartOptions{
 		rpcEndpoints: []*routersession.RPCEndpoint{endpoint},
 		strategy:     provideroptimizer.StrategyBalanced,
-		cmdFlags:     common.ConsumerCmdFlags{StaticSpecPaths: []string{specPath}},
+		cmdFlags:     common.CmdFlags{StaticSpecPaths: []string{specPath}},
 		staticProvidersList: []*routersession.RPCStaticProviderEndpoint{{
 			Name: "node-a", ChainID: "XRPT", ApiInterface: spectypes.APIInterfaceJsonRPC,
 			NodeUrls: []common.NodeUrl{{Url: node.URL}, {Url: "ws" + strings.TrimPrefix(node.URL, "http")}},

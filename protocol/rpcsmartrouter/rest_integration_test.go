@@ -756,8 +756,8 @@ func TestRESTRelay_501_NotImplemented_relayInnerDirect(t *testing.T) {
 	// relayInnerDirect's MarkUnhealthy/metrics blocks (guarded by
 	// `targetEndpoint != nil`) are skipped — smartRouterEndpointMetrics is never
 	// dereferenced, keeping the harness self-contained.
-	cswp := &routersession.ConsumerSessionsWithProvider{PublicAddress: "test-cosmos-lcd"}
-	session := &routersession.SingleConsumerSession{
+	cswp := &routersession.ProviderSessions{PublicAddress: "test-cosmos-lcd"}
+	session := &routersession.SingleSession{
 		Parent: cswp,
 		Connection: &routersession.DirectRPCSessionConnection{
 			DirectConnection: directConn,
@@ -819,8 +819,8 @@ func relayInnerDirectREST(t *testing.T, status int, body string) (*common.RelayR
 	nodeUrl := endpoint.NodeUrls[0]
 	directConn, err := routersession.NewDirectRPCConnection(ctx, nodeUrl, 5, "")
 	require.NoError(t, err)
-	session := &routersession.SingleConsumerSession{
-		Parent: &routersession.ConsumerSessionsWithProvider{PublicAddress: "test-rest"},
+	session := &routersession.SingleSession{
+		Parent: &routersession.ProviderSessions{PublicAddress: "test-rest"},
 		Connection: &routersession.DirectRPCSessionConnection{
 			DirectConnection: directConn,
 			EndpointAddress:  nodeUrl.Url,
