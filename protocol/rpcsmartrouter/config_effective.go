@@ -52,6 +52,8 @@ var configFlagVisibility = map[string]flagVisibility{
 	"cdn-cache-duration":                             flagWritten,
 	"chain-tracker-idle-after":                       flagWritten,
 	"chain-tracker-idle-poll-interval":               flagWritten,
+	"chain-tracker-park-backups-after":               flagWritten,
+	"chain-tracker-park-poll-interval":               flagWritten,
 	"chain-tracker-poll-divisor":                     flagWritten,
 	"consistency-block-gap-factor":                   flagWritten,
 	"cors-credentials":                               flagWritten,

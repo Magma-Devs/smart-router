@@ -1774,6 +1774,12 @@ func buildDebugMux(deps debugMuxDeps) *http.ServeMux {
 					"LastClientRelay": debugTimeRFC3339(idle.LastClientRelay),
 					"IdleSince":       debugTimeRFC3339(idle.IdleSince),
 					"WakeInProgress":  idle.WakeInProgress,
+					// Parked backups (endpointstate/park.go): Parked is a backup nobody uses,
+					// polled once per --chain-tracker-park-poll-interval. ReadingPredatesPark is
+					// the block above being older than a poll that parking skipped, so nothing
+					// judges the url by it.
+					"Parked":              server.endpointChainTrackerManager.IsParked(url, time.Now()),
+					"ReadingPredatesPark": server.endpointChainTrackerManager.ReadingPredatesPark(url),
 				})
 			}
 		}
@@ -4176,6 +4182,9 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	// smartrouter_chain_idle. The crafted health relay never counts as traffic and keeps running.
 	cmdRPCSmartRouter.Flags().Duration(endpointstate.IdleAfterFlagName, 0, fmt.Sprintf("idle mode: pause the per-endpoint chain tracker polls of a chain that has served no client request for this long, and resume them on the next request (which is held up to %s while every endpoint is polled once). 0 (default) = never pause. Minimum %s. Applies to EVERY chain this process serves; the state is per chain+interface.", wakeWaitCap, endpointstate.MinIdleAfter))
 	cmdRPCSmartRouter.Flags().Duration(endpointstate.IdlePollIntervalFlagName, 0, "idle mode heartbeat: while a chain is idle, still poll each endpoint once per this interval so a dead upstream is noticed and the tip at wake is at most this old. 0 (default) = poll nothing while idle. Needs --"+endpointstate.IdleAfterFlagName+"; a value below the normal poll cadence is raised to it.")
+	// Parked backups (endpointstate/park.go). Process-wide like idle mode; the state is per backup.
+	cmdRPCSmartRouter.Flags().Duration(endpointstate.ParkBackupsAfterFlagName, 0, fmt.Sprintf("parked backups: poll a backup provider that has served no client request for this long only once per --%s, and poll it again before the request that picks it (which waits up to %s for the answer). Two providers of a chain always stay on the normal cadence. 0 (default) = never. Minimum %s. Applies to EVERY chain this process serves.", endpointstate.ParkPollIntervalFlagName, parkCheckWaitCap, endpointstate.MinIdleAfter))
+	cmdRPCSmartRouter.Flags().Duration(endpointstate.ParkPollIntervalFlagName, endpointstate.DefaultParkPollInterval, "parked backups: how often a parked backup is still polled, so one that dies unused is noticed. Needs --"+endpointstate.ParkBackupsAfterFlagName+"; a value below the normal poll cadence is raised to it.")
 	cmdRPCSmartRouter.Flags().Var(&strategyFlag, "strategy", fmt.Sprintf("the strategy to use to pick providers (%s)", strings.Join(strategyNames, "|")))
 	defaultSelectorConfig := provideroptimizer.DefaultUpstreamSelectorConfig()
 	cmdRPCSmartRouter.Flags().Float64(common.ProviderOptimizerAvailabilityWeight, defaultSelectorConfig.AvailabilityWeight, "weight assigned to provider availability when computing selection scores")

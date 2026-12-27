@@ -17,7 +17,8 @@ volume to every node — on a metered node the customer pays for answers nobody 
 traffic gate only helps a busy endpoint (served relays refresh its tip, so its poll is skipped);
 an endpoint with no traffic polls every cycle. Idle mode covers that case.
 
-Idle mode is **off by default**.
+Idle mode is **off by default**. The unused backups of a chain that does have traffic are
+[parked backups](PARKED-BACKUPS.md).
 
 **Before turning it on for a tenant:** an idle chain's `smartrouter_latest_block` stands still on
 purpose, and the `sr-tip-frozen` alert (critical, pages the phone) fires when that gauge has not

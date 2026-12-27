@@ -433,7 +433,7 @@ func (rpcss *RPCSmartRouterServer) runHeadStall(endpoints []*routersession.Endpo
 	chainTip := rpcss.headStallChainTip(addPaused)
 	res := runHeadStallStep(
 		endpoints,
-		rpcss.endpointChainTrackerManager.GetObservation,
+		rpcss.headStallObservation,
 		chainTip,
 		rpcss.endpointChainTrackerManager.StallCycleThreshold(),
 		rpcss.endpointChainTrackerManager.StallGrace(),

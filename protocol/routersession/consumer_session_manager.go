@@ -177,6 +177,16 @@ type ConsumerSessionManager struct {
 	// getter. nil means no consensus integration is wired (legacy max-across-providers reference).
 	consensusBaselineGetterLock sync.RWMutex
 	consensusBaselineGetter     func() (block uint64, at time.Time, fresh bool)
+
+	// tipNotCurrent reports whether a url's stored tip predates polls the router skipped on purpose
+	// (SetTipNotCurrent). nil: every stored tip is current.
+	tipNotCurrent atomic.Pointer[func(url string) bool]
+}
+
+// SetTipNotCurrent installs the check that keeps a parked backup's old block out of its sync score
+// (MAG-4275): endpointTipBlock reads 0, unknown, for a url it reports.
+func (csm *ConsumerSessionManager) SetTipNotCurrent(notCurrent func(url string) bool) {
+	csm.tipNotCurrent.Store(&notCurrent)
 }
 
 // SetConsensusBaselineGetter installs the per-interface consensus baseline source the relay sync
@@ -4410,6 +4420,9 @@ func (csm *ConsumerSessionManager) OnSessionDataNotHeld(consumerSession *SingleC
 func (csm *ConsumerSessionManager) endpointTipBlock(consumerSession *SingleConsumerSession) int64 {
 	drsc, ok := consumerSession.Connection.(*DirectRPCSessionConnection)
 	if !ok || drsc.Endpoint == nil {
+		return 0
+	}
+	if notCurrent := csm.tipNotCurrent.Load(); notCurrent != nil && (*notCurrent)(drsc.Endpoint.NetworkAddress) {
 		return 0
 	}
 	info := csm.RPCEndpoint()

@@ -20,6 +20,8 @@ var FamilyUnits = map[string]FamilyUnit{
 	"rpc_endpoint_internal_operations_total":                    Unitless(UnitlessCount),
 	"rpc_endpoint_latest_block":                                 Measured(UnitBlockHeight),
 	"rpc_endpoint_overall_health_breakdown":                     Unitless(UnitlessFlag),
+	"rpc_endpoint_parked":                                       Unitless(UnitlessFlag),
+	"rpc_endpoint_parked_checks_total":                          Unitless(UnitlessCount),
 	"rpc_endpoint_requests_in_flight":                           Unitless(UnitlessCount),
 	"rpc_endpoint_selection_score":                              Unitless(UnitlessScore),
 	"rpc_endpoint_total_cancelled":                              Unitless(UnitlessCount),
