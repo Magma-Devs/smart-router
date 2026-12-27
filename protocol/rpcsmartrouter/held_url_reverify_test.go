@@ -239,6 +239,10 @@ func TestReverifyChain_AHeldGRPCUrlWhoseNodeIsDownStaysHeld(t *testing.T) {
 			}, nil, nil)
 			isHeld, found := heldEndpoint(server, held.Url)
 			require.True(t, found && isHeld, "setup: held at boot")
+			// The router leaves its connections open when its context ends. This one would go on
+			// redialing the stopped node after the test, and a goleak check in a later test
+			// (TestWaitForPairingLongWait) reports the redials. So it is closed when the test ends.
+			t.Cleanup(func() { _ = connectionAt(t, server, held.Url).Close() })
 
 			node.Stop()
 			rpsr.reverifyChain(t.Context(), (&routersession.RPCEndpoint{ChainID: "GRPCHELD", ApiInterface: "grpc"}).Key())
