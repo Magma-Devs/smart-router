@@ -286,3 +286,67 @@ func TestSelectedProvider_ABackupWithNoUrlForTheMethod(t *testing.T) {
 	_, err := methodGapGet(t, csm, "eth_getBalance", "", "callonly", GetSessionsOptions{})
 	require.ErrorIs(t, err, SelectedProviderUnavailableError, "a strict header is refused")
 }
+
+// The allow-retry method check resolves a header's name by the rules selection resolves it by
+// (resolveHeaderProviderLocked), so allow-retry never drops a header that a strict request is refused
+// for (MAG-6802). Before, the check folded an exact name of a blocked provider onto its twin, and took
+// a third spelling for the twin that was not blocked; when that twin had no url for the method the
+// header was dropped and another primary answered, so the result followed which of the two was
+// blocked.
+func TestSelectedProvider_AllowRetryDropsNoHeaderThatSelectionRefuses(t *testing.T) {
+	ctx := context.Background()
+	const method = "eth_getBalance"
+	full := func(name, url string) *ProviderSessions {
+		return urlPickProvider(name, methodsEndpoint(t, url, ""))
+	}
+	callOnly := func(name, url string) *ProviderSessions {
+		return urlPickProvider(name, methodsEndpoint(t, url, "", "eth_call"))
+	}
+	others := func() []*ProviderSessions {
+		return []*ProviderSessions{full("full2", "http://127.0.0.1:2"), full("full3", "http://127.0.0.1:3")}
+	}
+	// The backup serves eth_call only.
+	backupLacks := func() *SessionManager {
+		return lcCSM(t, append(others(), full("NodeA", "http://127.0.0.1:1")), []*ProviderSessions{callOnly("nodea", "http://127.0.0.1:5")})
+	}
+	// The primary serves eth_call only.
+	primaryLacks := func() *SessionManager {
+		return lcCSM(t, append(others(), callOnly("NodeA", "http://127.0.0.1:1")), []*ProviderSessions{full("nodea", "http://127.0.0.1:5")})
+	}
+	// Two primaries whose names differ only in case, one serving eth_call only.
+	twinPrimaries := func() *SessionManager {
+		return lcCSM(t, []*ProviderSessions{full("NodeA", "http://127.0.0.1:1"), callOnly("nodea", "http://127.0.0.1:5"), full("full3", "http://127.0.0.1:3")}, nil)
+	}
+
+	for _, row := range []struct {
+		name    string
+		csm     func() *SessionManager
+		header  string
+		blocked string
+	}{
+		{"an exact name of a blocked primary, its twin backup lacks the method", backupLacks, "NodeA", "NodeA"},
+		{"a third spelling, the primary blocked, the backup lacks the method", backupLacks, "NODEA", "NodeA"},
+		{"a third spelling, nothing blocked, the backup lacks the method", backupLacks, "NODEA", ""},
+		{"an exact name of a blocked backup, its twin primary lacks the method", primaryLacks, "nodea", "nodea"},
+		{"a third spelling, the backup blocked, the primary lacks the method", primaryLacks, "NODEA", "nodea"},
+		{"a third spelling, nothing blocked, the primary lacks the method", primaryLacks, "NODEA", ""},
+		{"an exact name of a blocked primary, its twin primary lacks the method", twinPrimaries, "NodeA", "NodeA"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			csm := row.csm()
+			if row.blocked != "" {
+				require.NoError(t, csm.blockProvider(ctx, row.blocked, BlockReasonExplicitSignal, false, 1, 0, 0, nil))
+			}
+			_, err := methodGapGet(t, csm, method, "", row.header, GetSessionsOptions{})
+			require.ErrorIs(t, err, SelectedProviderUnavailableError, "a strict header is refused")
+			_, err = methodGapGet(t, csm, method, "", row.header, GetSessionsOptions{SelectedProviderMayFailOver: true})
+			require.ErrorIs(t, err, SelectedProviderUnavailableError, "allow-retry gives the strict result, no other provider answers")
+		})
+	}
+
+	t.Run("allow-retry still passes over a named provider that only lacks the method", func(t *testing.T) {
+		sessions, err := methodGapGet(t, backupLacks(), method, "", "nodea", GetSessionsOptions{SelectedProviderMayFailOver: true})
+		require.NoError(t, err)
+		require.Contains(t, []string{"NodeA", "full2", "full3"}, relayRouteProvider(t, sessions))
+	})
+}

@@ -1264,10 +1264,12 @@ func (csm *SessionManager) providerLacksURLForMethod(address string, addon strin
 }
 
 // selectedProviderLacksURLForMethod reports whether the provider a router-select-provider header names
-// has no url for relayRoute's method in its config. The name is resolved as selection resolves it
-// (resolveSelectedProviderAddress, among the primaries and the unblocked backups serving the add-on
-// and extensions, MAG-6802). A name that matches no such provider, or more than one, is left to
-// selection's own refusal.
+// has no url for relayRoute's method in its config. The name is resolved by the function selection
+// resolves a header with (resolveHeaderProviderLocked), among the primaries and the unblocked backups
+// serving the add-on and extensions (MAG-6802). A name selection would refuse is left to selection's
+// own refusal, so allow-retry never drops it and sends the request to the rest of the pool: a name
+// that matches no such provider or more than one, an exact name whose provider cannot take the
+// request, and a third spelling of a primary and a backup.
 func (csm *SessionManager) selectedProviderLacksURLForMethod(ctx context.Context, selectedProvider string, addon string, extensions []string, relayRoute *RelayRoute) bool {
 	if relayRoute.method() == "" {
 		return false
@@ -1283,7 +1285,7 @@ func (csm *SessionManager) selectedProviderLacksURLForMethod(ctx context.Context
 			candidates = append(candidates, backupAddress)
 		}
 	}
-	address, ambiguous := resolveSelectedProviderAddress(selectedProvider, candidates)
+	address, ambiguous := csm.resolveHeaderProviderLocked(selectedProvider, candidates)
 	if address == "" || len(ambiguous) > 0 {
 		return false
 	}
@@ -2982,6 +2984,40 @@ func (csm *SessionManager) usedComputeUnits(address string) uint64 {
 // primary ones and csm.pairing does not hold backups.
 //
 // csm must be rlocked here.
+func (csm *SessionManager) providerByAddress(address string) *ProviderSessions {
+	if provider, ok := csm.pairing[address]; ok {
+		return provider
+	}
+	return csm.backupProviders[address]
+}
+
+// resolveHeaderProviderLocked resolves the name a router-select-provider header carries to one of
+// candidates, the providers that can take the request. Selection and the allow-retry method check
+// both call it, so the two cannot disagree on which provider a header names (MAG-6802). It is
+// resolveSelectedProviderAddress with two rules on top:
+//
+//   - A name that spells a provider of this router exactly is that provider or nothing. When that
+//     provider is not among candidates (it is blocked, or lacks the add-on or the method), a provider
+//     whose name differs from it only in case, a primary or a backup, is not the one the caller asked
+//     for: the name resolves to nothing, and is not folded. This holds for two primaries with such
+//     names too, where the other one used to answer.
+//   - A name that spells no provider exactly and matches one in each tier by case is returned as
+//     ambiguous, whatever their state. candidates leave out a provider that cannot take the request,
+//     so with one of the two blocked the other would be the only match and would answer: the node
+//     that answers would follow which one is healthy.
+//
+// csm must be rlocked here.
+func (csm *SessionManager) resolveHeaderProviderLocked(name string, candidates []string) (address string, ambiguous []string) {
+	address, ambiguous = resolveSelectedProviderAddress(name, candidates)
+	if address != name && csm.providerByAddress(name) != nil {
+		return "", nil
+	}
+	if twins := csm.caseTwinsAcrossTiersLocked(name); len(twins) > 0 {
+		return "", twins
+	}
+	return address, ambiguous
+}
+
 // caseTwinsAcrossTiersLocked returns the providers whose names equal name ignoring case, sorted, when
 // name spells none of them exactly and they are spread over both tiers: at least one primary and at
 // least one backup. Every provider of the route counts, blocked or not, so the answer does not move
@@ -3012,13 +3048,6 @@ func (csm *SessionManager) caseTwinsAcrossTiersLocked(name string) []string {
 	}
 	sort.Strings(twins)
 	return twins
-}
-
-func (csm *SessionManager) providerByAddress(address string) *ProviderSessions {
-	if provider, ok := csm.pairing[address]; ok {
-		return provider
-	}
-	return csm.backupProviders[address]
 }
 
 // SetConfiguredProviderNames records every provider name in the router's config, on any chain or
@@ -3367,24 +3396,15 @@ func (csm *SessionManager) selectProviderAddresses(ctx context.Context, wantedPr
 		if selectedByHeader {
 			pinCandidates = append(slices.Clone(validAddresses), csm.eligibleBackupAddresses(addon, extensions, relayRoute, nil, ctx)...)
 		}
-		providerAddress, ambiguous := resolveSelectedProviderAddress(selectedProvider, pinCandidates)
-		if selectedByHeader && providerAddress != selectedProvider && csm.providerByAddress(selectedProvider) != nil {
-			// The header spells a provider of this router exactly, and that provider cannot take the
-			// request (it is blocked, or lacks the add-on or the method). A provider whose name
-			// differs from it only in case, a primary or a backup, is not the one the caller asked
-			// for: refused as unavailable, not folded. This holds for two primaries with such names
-			// too, where the other one used to answer.
-			providerAddress, ambiguous = "", nil
-		}
+		var providerAddress string
+		var ambiguous []string
 		if selectedByHeader {
-			// The header spells no provider exactly and matches one in each tier by case. The
-			// candidates above leave out a provider that cannot take the request, so with one of the
-			// two blocked the other would be the only match and would answer: the node that answers
-			// would follow which one is healthy. Refused as matching more than one, whatever their
-			// state.
-			if twins := csm.caseTwinsAcrossTiersLocked(selectedProvider); len(twins) > 0 {
-				providerAddress, ambiguous = "", twins
-			}
+			// A header gets two more rules than a claim (resolveHeaderProviderLocked): an exact name is
+			// that provider or a refusal, and a third spelling of a primary and a backup is refused
+			// whatever their state.
+			providerAddress, ambiguous = csm.resolveHeaderProviderLocked(selectedProvider, pinCandidates)
+		} else {
+			providerAddress, ambiguous = resolveSelectedProviderAddress(selectedProvider, pinCandidates)
 		}
 
 		if len(ambiguous) > 0 {
