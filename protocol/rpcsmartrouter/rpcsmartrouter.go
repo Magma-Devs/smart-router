@@ -273,7 +273,7 @@ type rpcSmartRouterStartOptions struct {
 	staticProvidersList      []*routersession.RPCStaticProviderEndpoint // define static providers as primary providers
 	backupProvidersList      []*routersession.RPCStaticProviderEndpoint // define backup providers as emergency fallback when no providers available
 	// configuredProviderNames is every provider name in the config as written, before a gRPC node
-	// url is refused for its grpc-config (refuseGRPCConfigs); nil reads the two lists above.
+	// url is refused for its config (refuseGRPCConfigs); nil reads the two lists above.
 	configuredProviderNames []string
 	upstreamSelectorConfig  provideroptimizer.UpstreamSelectorConfig
 	// bootBarrier holds every endpoint at its configuration check until all have passed theirs, so one
@@ -2981,7 +2981,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// provider configured only for another chain or interface has no URL for this route, which is
 	// the provider-unavailable reply, not the caller's mistake: only a name the router does not
 	// have at all is (Part I R-Q).
-	// A provider every url of which was refused for its grpc-config is still a configured name
+	// A provider every url of which was refused for its config is still a configured name
 	// (configuredProviderNames, read before the refusal): pinning it is unavailable, not unknown.
 	configuredNames := options.configuredProviderNames
 	if configuredNames == nil {
@@ -3816,9 +3816,9 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 			if err := routersession.ValidateUniqueProviderNames(directRPCEndpoints, backupDirectRPCEndpoints); err != nil {
 				return utils.FormatError("invalid direct-rpc endpoints definition", err)
 			}
-			// A gRPC node url whose grpc-config the router cannot run as written is refused on its
-			// own, and the rest of the config boots (MAG-5134). See bootDirectRPCLists. The names as
-			// configured are kept, so a pinned provider that lost every url is unavailable, not unknown.
+			// A gRPC node url the router cannot run as configured is refused on its own, and the rest of
+			// the config boots (MAG-5134, MAG-6219). See bootDirectRPCLists. The names as configured are
+			// kept, so a pinned provider that lost every url is unavailable, not unknown.
 			var providerNames []string
 			directRPCEndpoints, backupDirectRPCEndpoints, providerNames = bootDirectRPCLists(directRPCEndpoints, backupDirectRPCEndpoints)
 

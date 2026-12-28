@@ -16,6 +16,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/holdoff"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
@@ -554,7 +555,8 @@ func TestWSJoin_AClientThatTookAFailedReplacementsWalkOverRecordsItsAttempt(t *t
 }
 
 // TestGRPCJoin_AClientThatTookAFailedReplacementsWalkOverRecordsItsAttempt is the gRPC half: the
-// url in rotation never speaks HTTP/2, and the client's walk ends with the replacement's error.
+// url in rotation never speaks HTTP/2, and the client's walk ends with the replacement's error. It
+// reads the relay_end written from the record too.
 func TestGRPCJoin_AClientThatTookAFailedReplacementsWalkOverRecordsItsAttempt(t *testing.T) {
 	nodeA := startFakeStreamingUpstream(t)
 	hang, dials := hangingListener(t)
@@ -592,6 +594,7 @@ func TestGRPCJoin_AClientThatTookAFailedReplacementsWalkOverRecordsItsAttempt(t 
 	manager.relayRetryLimit = func() int { return 0 }
 
 	lateCtx := chainlib.WithSubscriptionUpstream(ctx)
+	start := time.Now()
 	_, _, err = manager.StartSubscription(lateCtx, message, "dapp", "3.3.3.3", "stream-late", nil)
 	require.Error(t, err, "premise: the client's walk ended with the replacement's error")
 	require.Equal(t, int32(1), dials.Load(), "premise: the client did not dial the url the replacement failed on")
@@ -600,4 +603,19 @@ func TestGRPCJoin_AClientThatTookAFailedReplacementsWalkOverRecordsItsAttempt(t 
 	require.Equal(t, manager.endpointNames.name(endpoints[1].Url), record.SentTo)
 	require.Error(t, record.Err)
 	require.Equal(t, 1, record.Tries)
+
+	// The event names the attempt as one that was asked, and places it in time: the replacement sent it
+	// before this client's request began, and it ended while the client waited, so its sent_ms is
+	// negative and sent_ms plus latency_ms is where it ended, no later than the event. Clamped at 0, the
+	// attempt outlasted the request it is an attempt of.
+	server := &RPCSmartRouterServer{listenEndpoint: &routersession.RPCEndpoint{ChainID: "SUI", ApiInterface: spectypes.APIInterfaceGrpc}}
+	end := server.buildSubscriptionRelayEnd(lateCtx, chainlib.NewProtocolMessage(message, nil, &pairingtypes.RelayPrivateData{}, "dapp", "3.3.3.3"), start, err)
+	require.Equal(t, relayOutcomeNoAnswer, end.outcome)
+	require.Len(t, end.attempts, 1)
+	attempt := end.attempts[0]
+	require.Equal(t, manager.endpointNames.name(endpoints[1].Url), attempt.upstream)
+	require.True(t, attempt.sent)
+	require.Equal(t, record.Latency, attempt.latency, "how long the attempt took, not how long this client waited for it")
+	require.Negative(t, attempt.sentAfter, "the replacement sent it before the client's request began")
+	require.LessOrEqual(t, attempt.sentAfter+attempt.latency, end.latency, "the attempt ended after the request it is an attempt of")
 }

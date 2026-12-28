@@ -202,12 +202,29 @@ func (rpcss *RPCSmartRouterServer) inflightShareWanted(ctx context.Context) bool
 	return flight != nil && !merge.endUnasked(flight)
 }
 
+// lingerOf is how long a flight that shared the entry set writes answers new arrivals while the write
+// is out: the write's own time limit, or the entry's lifetime in the cache when that is shorter, so a
+// store that hangs on the write does not have an answer handed out past the time a lookup would serve
+// it. A cache server's lifetimes are its own flags, and count here as their defaults.
+func lingerOf(cache performance.CacheBackend, set *pairingtypes.RelayCacheSet) time.Duration {
+	var lifetime time.Duration
+	if backend, knows := cache.(performance.EntryLifetimeBackend); knows {
+		lifetime = backend.EntryLifetime(set)
+	} else {
+		lifetime = core.DefaultPolicy().ForSet(set)
+	}
+	if lifetime <= 0 {
+		return mergeLinger // a store keeps such an entry until it evicts it
+	}
+	return min(mergeLinger, lifetime)
+}
+
 // shareInFlight hands the entry the cache write decided on to the requests waiting on the flight
 // this request leads under the entry's key. stored says the entry is also on its way to the store:
-// the flight then stays, answering new arrivals, and the claim the request holds for it in the
-// store stays held, until the returned func is called, which the write does once it has returned,
-// saying whether the entry was written. A request that leads no flight under that key shares
-// nothing, and the func does nothing.
+// the flight then stays, answering new arrivals for as long as the cache would (lingerOf), and the
+// claim the request holds for it in the store stays held, until the returned func is called, which
+// the write does once it has returned, saying whether the entry was written. A request that leads
+// no flight under that key shares nothing, and the func does nothing.
 func (rpcss *RPCSmartRouterServer) shareInFlight(ctx context.Context, write cacheWrite, stored bool) (landed func(written bool)) {
 	landed = func(bool) {}
 	merge := rpcss.inflightMerge
@@ -228,7 +245,11 @@ func (rpcss *RPCSmartRouterServer) shareInFlight(ctx context.Context, write cach
 		seenBlock:  core.EntrySeenBlock(reply.LatestBlock, write.set.SeenBlock),
 		statusCode: write.set.StatusCode,
 	}
-	shared := merge.share(flight, entry, stored)
+	var linger time.Duration
+	if stored {
+		linger = lingerOf(rpcss.cache, write.set)
+	}
+	shared := merge.share(flight, entry, linger)
 	if !stored {
 		return landed
 	}

@@ -83,7 +83,11 @@ func (rpcss *RPCSmartRouterServer) subscriptionAttempt(upstream chainlib.Subscri
 		latency:          upstream.Latency,
 		returnedToClient: returned,
 		sent:             true,
-		sentAfter:        max(upstream.SentAt.Sub(start), 0),
+		// Negative for an attempt this client took over from a replacement
+		// (chainlib.SubscriptionUpstream.TookOver) that sent it before this client's request began.
+		// Counted as sent at the request's start, it would end latency later, past the end of the
+		// request itself for a client that came near the attempt's end.
+		sentAfter: upstream.SentAt.Sub(start),
 	}
 	if upstream.Err == nil {
 		return attempt
