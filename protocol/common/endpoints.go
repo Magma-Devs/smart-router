@@ -120,7 +120,11 @@ const (
 	LB_UNIQUE_ID_HEADER                   = "router-lb-unique-id"
 	SELECTION_STATS_HEADER_NAME           = "router-selection-stats"
 	STICKINESS_HEADER_NAME                = "router-stickiness"
-	SELECT_PROVIDER_HEADER_NAME           = "router-select-provider"
+	// SELECT_PROVIDER_HEADER_NAME names the one provider that answers the request, by its name in the
+	// router's config: a primary (direct-rpc) or a backup (backup-direct-rpc) provider (MAG-6802). A
+	// backup is reached by name also while the primaries are healthy. A request without the header
+	// still reaches a backup only when no primary can serve it.
+	SELECT_PROVIDER_HEADER_NAME = "router-select-provider"
 	// SELECT_PROVIDER_ALLOW_RETRY_HEADER_NAME, set to "true" next to router-select-provider, loosens
 	// the selection to the first attempt only: the named provider is tried first, and a retry, a
 	// hedge or the consistency gate may then use the rest of the pool. Without it

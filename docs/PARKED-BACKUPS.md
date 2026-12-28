@@ -1,9 +1,9 @@
 # Parked backups
 
-The router asks a backup provider only once every primary has been tried, yet it polls each backup
-for its latest block as often as a primary. On a metered node the operator pays for those answers.
-With parking on, a backup nobody has used for a while is polled on a slow heartbeat, and polled once
-more before the request that picks it.
+The router asks a backup provider only once every primary has been tried, or when a request names
+it, yet it polls each backup for its latest block as often as a primary. On a metered node the
+operator pays for those answers. With parking on, a backup nobody has used for a while is polled on
+a slow heartbeat, and polled once more before the request that picks it.
 
 Parking is **off by default**. [Idle mode](CHAIN-TRACKER-IDLE-MODE.md) covers a chain with no traffic
 at all; parking covers the unused backups of a chain that is busy. The two work together: while a
@@ -36,6 +36,10 @@ backup. The router logs a warning at startup for a heartbeat over 8m. Leaving ou
 - **The first use.** A request that picks a parked backup unparks its provider and polls the url.
   A read waits for that poll, at most **1 second**, and requests that arrive meanwhile share it. A
   write is sent without waiting.
+- **A request that names a backup.** A `router-select-provider` header can name a backup, and that
+  backup is then asked while the primaries are healthy. Such a request is a use like any other: it
+  unparks the backup and polls it as a first use does. A backup that callers name more often than
+  `--chain-tracker-park-backups-after` is never parked.
 - **What the lag check decides.** An answer that shows the backup behind has it passed over, as if it
   had been polled all along. With no answer in time, a failed poll, or a url held off after a rate
   limit, the backup is asked, like a url the router has no block for. The block from before it was
