@@ -13,6 +13,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/parser"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"google.golang.org/grpc/status"
 
@@ -296,7 +297,7 @@ func (geh *genericErrorHandler) HandleStatusError(statusCode int, strict bool) e
 func (geh *genericErrorHandler) HandleJSONFormatError(replyData []byte) error {
 	_, err := gojq.Parse(string(replyData))
 	if err != nil {
-		return utils.FormatError("Rest reply is not in JSON format", err, utils.Attribute{Key: "reply.Data", Value: string(replyData)})
+		return utils.FormatError("Rest reply is not in JSON format", err, utils.Attribute{Key: "reply.Data", Value: parser.CapStringLen(string(replyData))})
 	}
 	return nil
 }

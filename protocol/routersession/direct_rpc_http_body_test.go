@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -174,15 +175,15 @@ func TestReadHTTPResponseBody_AFailedReplyInflatesWithinTheBound(t *testing.T) {
 	})
 }
 
-// A reply under a status below 400 in a lone gzip is inflated within maxInflatedReplyBytes. Past the
+// A reply under a status below 400 in a lone gzip is inflated within common.MaxInflatedReplyBytes. Past the
 // bound it is not read, as a stream that does not inflate is not, and the inflate stops there. The
-// test lowers the bound through SwapInflatedReplyBoundForTest, so it inflates kilobytes, not 128 MiB.
+// test lowers the bound through common.SwapInflatedReplyBoundForTest, so it inflates kilobytes, not 128 MiB.
 func TestReadHTTPResponseBody_AReplyBelow400InflatesWithinItsBound(t *testing.T) {
-	require.Equal(t, 128<<20, inflatedReplyBound(), "the bound in force without a test's override")
+	require.Equal(t, 128<<20, common.InflatedReplyBound(), "the bound in force without a test's override")
 
 	const bound = 64 << 10
-	t.Cleanup(SwapInflatedReplyBoundForTest(bound))
-	require.Equal(t, bound, inflatedReplyBound())
+	t.Cleanup(common.SwapInflatedReplyBoundForTest(bound))
+	require.Equal(t, bound, common.InflatedReplyBound())
 
 	reply := func(status int, body []byte) (*http.Response, http.Header) {
 		header := http.Header{"Content-Encoding": {"gzip"}, "Content-Length": {strconv.Itoa(len(body))}, "Content-Type": {"application/json"}}
@@ -263,16 +264,6 @@ func TestReadHTTPResponseBody_AReplyBelow400InflatesWithinItsBound(t *testing.T)
 	})
 }
 
-func TestSwapInflatedReplyBoundForTest_RestoresTheBound(t *testing.T) {
-	restoreOuter := SwapInflatedReplyBoundForTest(1 << 10)
-	restoreInner := SwapInflatedReplyBoundForTest(2 << 10)
-	require.Equal(t, 2<<10, inflatedReplyBound())
-	restoreInner()
-	require.Equal(t, 1<<10, inflatedReplyBound())
-	restoreOuter()
-	require.Equal(t, maxInflatedReplyBytes, inflatedReplyBound())
-}
-
 // gunzip refuses a limit of 0 or less rather than inflate through a reader of limit+1 bytes, which
 // would cut the stream short without an error, and so does a reply read under such a bound.
 func TestGunzip_RefusesALimitOfZeroOrLess(t *testing.T) {
@@ -283,7 +274,7 @@ func TestGunzip_RefusesALimitOfZeroOrLess(t *testing.T) {
 		require.Nil(t, body, "limit %d", limit)
 	}
 
-	t.Cleanup(SwapInflatedReplyBoundForTest(-1))
+	t.Cleanup(common.SwapInflatedReplyBoundForTest(-1))
 	body, err := readHTTPResponseBody(responseWith(compressed, http.Header{"Content-Encoding": {"gzip"}}))
 	require.ErrorIs(t, err, errNoInflateLimit)
 	require.Nil(t, body)
