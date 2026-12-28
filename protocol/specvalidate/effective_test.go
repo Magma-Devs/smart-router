@@ -92,6 +92,25 @@ func TestSourceMustBeAPinnedDefinitionOnTheAllowlist(t *testing.T) {
 		"https://github.com/flare-foundation/go-flare/blob/v1.15.1/avalanchego/x.go":                      "",
 		"https://github.com/okx/reth/blob/f60420aaac6457295a38b66bd544bab28ab6ec5d/crates/x.rs":           "", // the commit okx/xlayer-reth pins
 		"https://github.com/berachain/reth/blob/862aeff14861aaebd72c74602c9d85b32ff96d33/crates/x.rs":     "", // the commit berachain/bera-reth pins
+		"https://github.com/monero-project/monero/blob/v0.18.5.5/src/rpc/core_rpc_server.cpp#L2637":       "",
+		"https://github.com/XinFinOrg/XDPoSChain/blob/v2.7.1/core/txpool/txpool.go#L85":                   "",                              // XDC's node, a go-ethereum fork
+		"https://github.com/0xsoniclabs/sonic/blob/v2.2.8/evmcore/tx_validation.go#L148-L154":             "",                              // Sonic's node
+		"https://github.com/0gfoundation/0g-reth/blob/aristotle-v1.0.8/crates/x.rs":                       "",                              // 0G's EVM node: its mainnet tags carry the version
+		"https://github.com/0glabs/0g-reth/blob/aristotle-v1.0.8/crates/x.rs":                             "not on the router's allowlist", // 0g-reth's former organisation
+		"https://github.com/OffchainLabs/nitro/blob/v3.13.0/execution/gethexec/sequencer.go":              "",                              // Arbitrum's node
+		"https://github.com/OffchainLabs/go-ethereum/blob/282af63b9086edbad2ec015ab27dfac48b1ac483/x.go":  "",                              // the go-ethereum submodule nitro v3.13.0 pins
+		"https://github.com/celo-org/celo-kona/blob/f7ffac934cb9a40e767a8861cf990234d304a8f8/x.rs":        "",                              // celo-reth, Celo's execution client
+		"https://github.com/paradigmxyz/reth/blob/v2.10.0/crates/rpc/rpc-eth-types/src/error/mod.rs":      "",                              // upstream reth, which Plasma's nodes run
+		"https://github.com/PlasmaLaboratories/reth/blob/v2.9.0.1/crates/x.rs":                            "not on the router's allowlist", // a fork Plasma's nodes don't run: cite upstream
+		"https://github.com/CosmosContracts/juno/blob/v31.1.0/x/feemarket/types/errors.go#L8":             "",                              // Juno's node
+		"https://github.com/CosmWasm/wasmd/blob/v0.61.15/x/wasm/types/errors.go#L16":                      "",                              // the CosmWasm module Juno and Fetch.ai run
+		"https://github.com/fetchai/cosmos-sdk-account-blacklisting/blob/v0.1.0/x/blacklist/x.go":         "",                              // the module Fetch.ai's node requires
+		"https://github.com/lfdt-ibc/ibc-go/blob/v10.6.0/modules/apps/transfer/keeper/relay.go":           "",                              // IBC's Go implementation
+		"https://github.com/cosmos/ibc-go/blob/v10.6.0/modules/apps/transfer/keeper/relay.go":             "not on the router's allowlist", // ibc-go's former organisation: cite lfdt-ibc
+		"https://github.com/solva-solutions/neutron/blob/v11.5.0/x/x.go":                                  "",                              // Neutron's node
+		"https://github.com/neutron-org/neutron/blob/fe2818f988d66a80f75a28f89ed693730f6e3b6c/x/x.go":     "not on the router's allowlist", // archived: v11.5.0 is solva-solutions/neutron's
+		"https://github.com/solva-solutions/neutron-cosmos-sdk/blob/v0.53.4-neutron/x.go":                 "",                              // the cosmos-sdk Neutron's go.mod replaces upstream's with
+		"https://github.com/solva-solutions/neutron-wasmd/blob/v0.61.17-neutron/x.go":                     "",                              // and its wasmd
 		"https://github.com/anza-xyz/agave/blob/master/rpc-client-api/src/custom_error.rs":                "not a tag or commit",
 		"https://github.com/anza-xyz/agave/blob/main/x.rs":                                                "not a tag or commit",
 		"https://github.com/anza-xyz/agave":                                                               "cites a file or folder at a tag or commit",

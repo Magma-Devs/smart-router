@@ -51,13 +51,33 @@ import (
 // their own words when they refuse a transaction (insufficient funds, a nonce too low or too far
 // ahead) or have no block for a lookup, so the MultiversX rows that read those cite the node
 // (MAG-6397).
+//
+// The update runs of MAG-6709 wrote rows for chains whose node software is not above either, so
+// their origins join here: reth itself, upstream's, which Plasma's nodes run (they report
+// reth/v2.10.0, upstream's release; the PlasmaLaboratories fork has no such tag); nitro,
+// Arbitrum's node, and OffchainLabs/go-ethereum, the geth it builds in as a submodule pinned by
+// commit; celo-kona, which holds celo-reth, Celo's execution client; 0g-reth, 0G's EVM node
+// (0gfoundation, formerly 0glabs); sonic, Sonic's node; XDPoSChain, XDC's; monero, Monero's
+// (monerod); juno, Juno's node; wasmd, the CosmWasm module that Juno and Fetch.ai run; ibc-go,
+// which moved from the cosmos organisation to lfdt-ibc (its Go module keeps the cosmos path);
+// cosmos-sdk-account-blacklisting, the blacklist module that Fetch.ai's node (fetchd) requires;
+// and solva-solutions/neutron, where Neutron's releases are cut since neutron-org/neutron was
+// archived, with neutron-cosmos-sdk and neutron-wasmd, the cosmos-sdk and wasmd that its go.mod
+// replaces upstream's with.
 var SourceOrigins = []string{
+	"github.com/0gfoundation/0g-reth",
 	"github.com/0xPolygon/bor",
+	"github.com/0xsoniclabs/sonic",
 	"github.com/AntelopeIO/spring",
+	"github.com/CosmWasm/wasmd",
+	"github.com/CosmosContracts/juno",
 	"github.com/IntersectMBO/cardano-ledger",
 	"github.com/LFDT-Lineth/lineth-monorepo",
 	"github.com/NethermindEth/nethermind",
+	"github.com/OffchainLabs/go-ethereum",
+	"github.com/OffchainLabs/nitro",
 	"github.com/XRPLF/rippled",
+	"github.com/XinFinOrg/XDPoSChain",
 	"github.com/aleo-labs-protocol/snarkOS",
 	"github.com/aleo-labs-protocol/snarkVM",
 	"github.com/anza-xyz/agave",
@@ -67,22 +87,30 @@ var SourceOrigins = []string{
 	"github.com/bitcoin/bitcoin",
 	"github.com/blockfrost/openapi",
 	"github.com/bnb-chain/bsc",
+	"github.com/celo-org/celo-kona",
 	"github.com/cometbft/cometbft",
 	"github.com/cosmos/cosmos-sdk",
 	"github.com/dominant-strategies/go-quai",
 	"github.com/erigontech/erigon",
 	"github.com/ethereum-optimism/op-geth",
 	"github.com/ethereum/go-ethereum",
+	"github.com/fetchai/cosmos-sdk-account-blacklisting",
 	"github.com/filecoin-project/lotus",
 	"github.com/flare-foundation/go-flare",
 	"github.com/hirosystems/stacks-blockchain-api",
+	"github.com/lfdt-ibc/ibc-go",
+	"github.com/monero-project/monero",
 	"github.com/multiversx/mx-chain-go",
 	"github.com/multiversx/mx-chain-proxy-go",
 	"github.com/near/nearcore",
 	"github.com/okx/reth",
 	"github.com/onflow/flow-evm-gateway",
+	"github.com/paradigmxyz/reth",
 	"github.com/paritytech/polkadot-sdk",
 	"github.com/paritytech/substrate-api-sidecar",
+	"github.com/solva-solutions/neutron",
+	"github.com/solva-solutions/neutron-cosmos-sdk",
+	"github.com/solva-solutions/neutron-wasmd",
 	"github.com/stacks-network/stacks-core",
 	"github.com/starkware-libs/starknet-specs",
 	"github.com/stellar/stellar-horizon",
