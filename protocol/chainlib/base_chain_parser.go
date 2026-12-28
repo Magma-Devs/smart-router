@@ -948,7 +948,8 @@ func addDisabledCollectionApis(serverApis map[ApiKey]ApiContainer, apiCollection
 // the paths {name} does not cover.
 func dropDisabledSingleSegmentTwins(serverApis map[ApiKey]ApiContainer) {
 	for apiKey, apiCont := range serverApis {
-		if !apiCont.api.Enabled || apiCont.restMatcher.multiSegment == 0 {
+		// A container with no matcher is dropped by matchSpecApiByName; skip it here rather than panic.
+		if !apiCont.api.Enabled || apiCont.restMatcher == nil || apiCont.restMatcher.multiSegment == 0 {
 			continue
 		}
 		twinKey := apiKey
