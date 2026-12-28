@@ -165,7 +165,7 @@ Uses a **tiered classification system** (see Section 3 for details):
 | 3304 | `CHAIN_SOLANA_BLOCKHASH_NOT_FOUND` | Blockhash not found/expired | No | Solana |
 | 3305 | `CHAIN_SOLANA_SIMULATION_FAILED` | Transaction simulation failed (-32002) | No | Solana |
 | 3306 | `CHAIN_SOLANA_SIGNATURE_VERIFY_FAILED` | Signature verification failure (-32003) | No | Solana |
-| 3307 | `CHAIN_SOLANA_EXCLUDED_FROM_INDEX` | Excluded from account secondary indexes (-32010) | No | Solana |
+| 3307 | `CHAIN_SOLANA_EXCLUDED_FROM_INDEX` | Excluded from account secondary indexes (-32010): this node leaves the key out of its indexes. Data scope (C3 `method_off`, MAG-6298): another provider is asked, the endpoint is not blamed | Yes | Solana |
 | 3308 | `CHAIN_SOLANA_SIGNATURE_LENGTH_MISMATCH` | Signature length mismatch (-32013) | No | Solana |
 | 3309 | `CHAIN_SOLANA_BLOCK_STATUS_UNAVAILABLE` | Block status unavailable (-32014) | No | Solana |
 | 3310 | `CHAIN_SOLANA_TX_VERSION_UNSUPPORTED` | Transaction version not supported (-32015) | No | Solana |
@@ -1589,7 +1589,7 @@ results manager alike, and the prediction tools read it through `common.JSONRPCR
 | An error a row reads, under any other status (rulebook Part I: its code and message decide "whatever the HTTP status"). A 400, 404, 405, 409, 413 or 422 with -32603 is the node's fault (C5): until MAG-5248 round 5 the sender added the status's node-capability flag to the row's verdict, which excused it and ended a method the spec does not list | the row's, every flag; the MAG-1870 status pass may only make it terminal | by the verdict | by the verdict |
 | A node's -32700 (parsers differ: a stricter parser can refuse a body the router accepted) | 2027 (C3) | yes | no |
 | A node's -32600 | 2026 (C3) | yes | no |
-| A chain row's verdict inside a 5xx (family rows, spec rows), except Solana's -32010, which keeps main's reading by the status until its ruling (`common.ChainRowPendingInsideA5xx`); Solana's -32009 is a retryable not-found row (MAG-5279), so it fails over by its own verdict | the row's, for the retry too | by the verdict | by the verdict |
+| A chain row's verdict inside a 5xx (family rows, spec rows). Solana's -32009 (a not-found row, MAG-5279) and -32010 (a feature one node turned off, MAG-6298) are retryable, so they fail over by their own verdicts | the row's, for the retry too | by the verdict | by the verdict |
 | A bare 400, 404, 405, 409 (no chain row), 413, 501 and any other 4xx | 2020 / 2009 / 2010 / 2026 / 2008 (C3) | yes | no |
 | A bare 408, 500, 502, 503, 504 and any other 5xx | 2006 / 2003 / 2015 / 2006 / 2014 / 2022 (C5) | yes | yes |
 | A 2xx with no JSON-RPC reply to a request with an id (empty, `{}`, no result and no error) | 2028 (C5) | yes | yes |

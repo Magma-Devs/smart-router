@@ -4731,8 +4731,8 @@
       "code": 3307,
       "name": "CHAIN_SOLANA_EXCLUDED_FROM_INDEX",
       "category": "external",
-      "sub_category": "none",
-      "retryable": false,
+      "sub_category": "data_scope",
+      "retryable": true,
       "description": "Excluded from account secondary indexes (-32010)"
     },
     {

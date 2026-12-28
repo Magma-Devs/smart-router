@@ -54,8 +54,23 @@ var RowClassesPendingInLavaSpecs = map[string]RowClassPending{
 	// rows C3 not_found; it merges after a router release carries this change, with its v1.8.0 drop
 	// declared (see the exit above).
 	"CHAIN_SOLANA_MISSING_LONG_TERM": {Change: "MAG-5279 declares it C3 not_found and lava-specs #257 gives Solana's two -32009 rows the class; " +
-		"with the entry, delete protocol/staticspec/row_class_pending_boot_test.go's Solana tests and protocol/staticspec/testdata/lava-specs-main/solana.json, " +
-		"which boot Solana's rows from before the class"},
+		"with the entry, delete protocol/staticspec/row_class_pending_boot_test.go's two -32009 tests " +
+		"(TestStaticSpecLoadKeepsSolanasSectionWhoseRowsPredateTheNotFoundClass, TestStaticSpecLoadRowClassPendingAcceptsOnlyTheClassLessRow). " +
+		"protocol/staticspec/testdata/lava-specs-main/solana.json holds Solana's rows from before either lava-specs change and goes with the last Solana entry: " +
+		"while CHAIN_SOLANA_EXCLUDED_FROM_INDEX's entry stays, its boot test reads that file and needs every row in it to pass, " +
+		"so refresh the file from lava-specs main instead and name the new commit in lavaSpecsMainDir's comment"},
+	// MAG-6298: -32010 is a feature one node turned off, so another provider is asked. lava-specs main's
+	// row still gives C2, the caller's own mistake, until a lava-specs change gives it C3 method_off,
+	// after the router.
+	"CHAIN_SOLANA_EXCLUDED_FROM_INDEX": {
+		Class: spectypes.ErrorClassC2,
+		Change: "MAG-6298 declares it C3 method_off, so another provider is asked, and a lava-specs change gives solana.key_excluded_from_secondary_index that class and reason; " +
+			"with the entry, delete protocol/staticspec/row_class_pending_boot_test.go's two tests of that row " +
+			"(TestStaticSpecLoadKeepsSolanasSectionWhoseIndexRowPredatesTheChange, TestStaticSpecLoadIndexRowPendingAcceptsTheOldClassAndTheNew). " +
+			"protocol/staticspec/testdata/lava-specs-main/solana.json holds Solana's rows from before either lava-specs change and goes with the last Solana entry: " +
+			"while CHAIN_SOLANA_MISSING_LONG_TERM's entry stays, its boot test reads that file and needs every row in it to pass, " +
+			"so refresh the file from lava-specs main instead and name the new commit in lavaSpecsMainDir's comment",
+	},
 	// MAG-5279, R&D ruling 12-09: NEAR's UNKNOWN_BLOCK and UNKNOWN_CHUNK are pruned rows, and
 	// Starknet's codes 24 and 29 behind rows, not not-found rows. lava-specs main's rows still give
 	// not_found until a lava-specs change gives them the new reason, after the router.
