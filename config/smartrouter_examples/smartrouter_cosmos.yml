@@ -36,14 +36,17 @@
 #
 # A chain's gRPC node-urls may resolve method definitions differently: one can
 # read a protoset while another asks its node. A node-url shares the definitions
-# it learns only with the node-urls that resolve them the same way. A node-url
-# whose grpc-config is invalid ("file" with no descriptor-set-path, an unknown
-# descriptor-source, a reflection-timeout outside 100ms..30s) is refused at boot
-# and logged, and the chain is served from the rest; when every static gRPC
-# node-url of the chain is invalid, they are kept, with a warning. Such a
-# node-url fails every request before dialing, as it always did: its connection
-# rejects the grpc-config. "hybrid" with no descriptor-set-path runs as
-# "reflection", with a warning.
+# it learns only with the node-urls that resolve them the same way.
+#
+# A gRPC node-url needs a scheme: grpcs:// for TLS, or grpc:// with grpc-config
+# allow-insecure: true for a node without it. A node-url with neither scheme, a
+# grpc:// one that does not allow plaintext, and one whose grpc-config is invalid
+# ("file" with no descriptor-set-path, an unknown descriptor-source, a
+# reflection-timeout outside 100ms..30s) are each refused at boot and logged, and
+# the chain is served from the rest; when every static gRPC node-url of the chain
+# is invalid, they are kept, with a warning. Such a node-url fails every request
+# before dialing, as it always did: its connection rejects it. "hybrid" with no
+# descriptor-set-path runs as "reflection", with a warning.
 #
 # Run it:
 #   smartrouter config/smartrouter_examples/smartrouter_cosmos.yml --use-static-spec specs/
