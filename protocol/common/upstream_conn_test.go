@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -135,8 +136,12 @@ func TestHTTPConnTrace_DialOutlivesItsRequest(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(okNode))
 	t.Cleanup(server.Close)
 	dialing, release := make(chan struct{}), make(chan struct{})
+	var dials atomic.Int64
 	transport := OptimizedHttpTransport()
 	transport.DialContext = ObservedDial(func(ctx context.Context, network, address string) (net.Conn, error) {
+		if dials.Add(1) > 1 {
+			return nil, errors.New("this test opens one connection")
+		}
 		close(dialing)
 		<-release
 		return (&net.Dialer{}).DialContext(ctx, network, address)
@@ -152,10 +157,10 @@ func TestHTTPConnTrace_DialOutlivesItsRequest(t *testing.T) {
 
 	close(release)
 	require.Eventually(t, func() bool { return reports.all()["opened"] == 1 }, 5*time.Second, time.Millisecond)
-	// The connection reaches the idle pool right after it opened.
+	// The connection reaches the idle pool right after it opened. A request sent before that dials
+	// again and fails.
 	require.Eventually(t, func() bool {
-		require.NoError(t, getTraced(t, t.Context(), client, server.URL, reports, false))
-		return reports.all()["reused"] > 0
+		return getTraced(t, t.Context(), client, server.URL, reports, false) == nil && reports.all()["reused"] > 0
 	}, 5*time.Second, time.Millisecond)
 	require.Equal(t, 1, reports.all()["opened"])
 }

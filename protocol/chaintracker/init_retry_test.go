@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
@@ -181,4 +182,61 @@ func TestFetchInitDataWithRetry_NoWaitAfterTheLastAttempt(t *testing.T) {
 	require.NotErrorIs(t, err, context.Canceled, "the step waited after its last attempt")
 	require.ErrorContains(t, err, fmt.Sprintf("head fetch failed after %d attempts", initRetriesCount+1))
 	require.Equal(t, int64(initRetriesCount+1), fetcher.latestCalls())
+}
+
+// A node that takes a request and never answers must not hold the first fetch for good. The fetch ends
+// after FetchTimeout, so the next attempt can start the tracker. The clock is synctest's: with no
+// limit on the fetch, every goroutine waits for good and the test fails.
+func TestFetchInitDataWithRetry_ASilentNodeEndsTheAttempt(t *testing.T) {
+	silentOnce := func(ctx context.Context, silent bool) error {
+		if !silent {
+			return nil
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	for step, fetcher := range map[string]*fakeFetcher{"head fetch": newFakeFetcher(100), "block fetch": newFakeFetcher(100)} {
+		t.Run(step, func(t *testing.T) {
+			fetcher.latest = func(ctx context.Context, call int) (int64, error) {
+				return 100, silentOnce(ctx, step == "head fetch" && call == 1)
+			}
+			fetcher.hash = func(ctx context.Context, blockNum int64) (string, error) {
+				return fmt.Sprintf("hash-%d", blockNum), silentOnce(ctx, step == "block fetch" && fetcher.hashCalls.Load() == 1)
+			}
+			ct := newInitRetryTracker(t, fetcher)
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				require.NoError(t, ct.fetchInitDataWithRetry(t.Context()), "the attempt after the silent one starts the tracker")
+				require.Equal(t, FetchTimeout()+time.Millisecond, time.Since(start), "one silent attempt, then the poll interval")
+			})
+			require.EqualValues(t, 100, ct.GetAtomicLatestBlockNum())
+		})
+	}
+}
+
+// FetchTimeout is for one upstream fetch and not for the attempt: a node that takes most of it for
+// every block still starts, although the blocks together take longer.
+func TestFetchInitDataWithRetry_ASlowNodeThatAnswersStarts(t *testing.T) {
+	fetcher := newFakeFetcher(100)
+	perFetch := FetchTimeout() - time.Second
+	fetcher.latest = func(ctx context.Context, _ int) (int64, error) { return 100, sleepOrEnd(ctx, perFetch) }
+	fetcher.hash = func(ctx context.Context, blockNum int64) (string, error) {
+		return fmt.Sprintf("hash-%d", blockNum), sleepOrEnd(ctx, perFetch)
+	}
+	ct := newInitRetryTracker(t, fetcher)
+	ct.blocksToSave = 10 // what the endpoint monitor tracks
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		require.NoError(t, ct.fetchInitDataWithRetry(t.Context()))
+		require.Equal(t, time.Duration(1+ct.blocksToSave)*perFetch, time.Since(start), "the head and every block, once each")
+	})
+}
+
+func sleepOrEnd(ctx context.Context, d time.Duration) error {
+	select {
+	case <-time.After(d):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

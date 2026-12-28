@@ -42,7 +42,7 @@ func TestNewParsableRPCInput_ABadReplyIsReturnedNotLogged_MAG6012(t *testing.T) 
 	cause := errors.Unwrap(err)
 	require.NotNil(t, cause)
 	require.True(t, strings.HasPrefix(cause.Error(), "invalid character"), cause.Error())
-	// The input attribute is the raw bytes, printed as a byte slice.
-	require.EqualError(t, err, "failed unmarshaling JsonrpcMessage ErrMsg: "+cause.Error()+" {input:[110 111 116 32 106 115 111 110]}")
+	// The input attribute is the reply's text: a json.RawMessage prints as the JSON it holds.
+	require.EqualError(t, err, "failed unmarshaling JsonrpcMessage ErrMsg: "+cause.Error()+" {input:not json}")
 	requireNoLineWithMessage(t, "failed unmarshaling JsonrpcMessage")
 }

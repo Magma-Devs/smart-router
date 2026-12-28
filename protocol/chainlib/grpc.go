@@ -307,7 +307,9 @@ func HydrateGrpcResponseParsing(chainMessage ChainMessageForSend, methodDescript
 	if err != nil {
 		return utils.FormatError("HydrateGrpcResponseParsing: failed building descriptor source", err)
 	}
-	_, formatter, err := grpcurl.RequestParserAndFormatter(grpcurl.FormatJSON, descriptorSource, nil, grpcurl.FormatOptions{
+	// Only the formatter is used. grpcurl still builds its request decoder over the reader, and
+	// encoding/json panics on a nil one, so it gets an empty reader.
+	_, formatter, err := grpcurl.RequestParserAndFormatter(grpcurl.FormatJSON, descriptorSource, bytes.NewReader(nil), grpcurl.FormatOptions{
 		EmitJSONDefaultFields: false,
 		IncludeTextSeparator:  false,
 		AllowUnknownFields:    true,
@@ -469,6 +471,13 @@ func logGrpcRelayReceived(ctx context.Context, method string, headers []pairingt
 	)
 }
 
+// grpcReplyIsServed reports whether result's Data is the method's own reply: the gRPC sender and the
+// cache write that as HTTP 200, and 0 is gRPC's OK. Any other status is the node's gRPC code, and
+// Data is then that status in JSON (GrpcNodeErrorResponse).
+func grpcReplyIsServed(result *common.RelayResult) bool {
+	return result.StatusCode == http.StatusOK || result.StatusCode == int(codes.OK)
+}
+
 // Serve http server for GrpcChainListener
 func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.CmdFlags) {
 	// Guard that the GrpcChainListener instance exists
@@ -611,14 +620,17 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.CmdFla
 		headersToReply := convertRelayMetaDataToMDMetaData(relayReply.Metadata)
 		trailersToReply := convertRelayMetaDataToMDMetaData(relayReply.Trailers)
 
-		// try checking for node errors.
-		nodeError := &GrpcNodeErrorResponse{}
-		unMarshalingError := json.Unmarshal(relayReply.Data, nodeError)
-		if unMarshalingError == nil {
-			// The node's status as it answered: code, message and details, the router's credentials
-			// withheld (MAG-5129). A node's refusal of the router (PermissionDenied, Unauthenticated)
-			// passes the same way: a node's reply is never rewritten.
-			return nil, headersToReply, trailersToReply, nodeError.Status().Err()
+		// The relay's status says whether Data is the method's reply or a node's error status in JSON.
+		// The bytes cannot: a protobuf reply can read as JSON too (a CosmWasm query's, whose field 1
+		// holds the contract's JSON).
+		if !grpcReplyIsServed(relayResult) {
+			nodeError := &GrpcNodeErrorResponse{}
+			if json.Unmarshal(relayReply.Data, nodeError) == nil {
+				// The node's status as it answered: code, message and details, the router's credentials
+				// withheld (MAG-5129). A node's refusal of the router (PermissionDenied, Unauthenticated)
+				// passes the same way: a node's reply is never rewritten.
+				return nil, headersToReply, trailersToReply, nodeError.Status().Err()
+			}
 		}
 		return relayReply.Data, headersToReply, trailersToReply, nil
 	}
@@ -1314,7 +1326,9 @@ func (cp *GrpcChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMes
 
 	msgFactory := dynamic.NewMessageFactoryWithDefaults()
 
-	var reader io.Reader
+	// A request with no body is never parsed, but grpcurl builds its decoder over the reader
+	// either way, and encoding/json panics on a nil one. So the reader starts out empty, not nil.
+	var reader io.Reader = bytes.NewReader(nil)
 	msg := msgFactory.NewMessage(methodDescriptor.GetInputType())
 	formatMessage := false
 	if len(nodeMessage.Msg) > 0 {

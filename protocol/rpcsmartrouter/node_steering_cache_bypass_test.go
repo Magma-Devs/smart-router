@@ -11,6 +11,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/relayprotocol"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
@@ -53,9 +54,8 @@ func sendSteeredRequest(t *testing.T, chainParser chainlib.ChainParser, server *
 // neither cache tier: it is answered by a node the caller allows. Omer's ruling on MAG-4122: a
 // pinned request is answered by the node it is pinned to, never from the cache. The cache here
 // answers every lookup, so a steered request that read it would get the cache's answer; the two
-// controls show the harness does read it when nothing steers. At the write the two kinds part
-// (MAG-5249): a pinned node's answer is that node's view and is not written, while the node that
-// answers an exclusion is one any caller may be served by, and its answer is written.
+// controls show the harness does read it when nothing steers. Its answer is not written either
+// (MAG-5249, MAG-6688): it is the view of a node the caller chose, and would answer every caller.
 //
 // The upstreams are the refusal harness's: "refuser" is the only primary and "peer" the backup,
 // and both answer.
@@ -71,12 +71,10 @@ func TestNodeSteeringDirectiveIsNeverAnsweredFromTheCache(t *testing.T) {
 		directives map[string]string
 		// servedBy counts the requests each upstream got, [refuser, peer]. All zero: the cache answered.
 		servedBy [2]int64
-		// written says whether the node's answer reaches the cache.
-		written bool
 	}{
 		{name: "a pin is answered by the pinned node", directives: map[string]string{common.SELECT_PROVIDER_HEADER_NAME: "refuser"}, servedBy: [2]int64{1, 0}},
 		{name: "a sticky session is answered by its node", directives: map[string]string{common.STICKINESS_HEADER_NAME: "session-1"}, servedBy: [2]int64{1, 0}},
-		{name: "an exclusion is answered by a node it allows", directives: map[string]string{common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "refuser"}, servedBy: [2]int64{0, 1}, written: true},
+		{name: "an exclusion is answered by a node it allows", directives: map[string]string{common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "refuser"}, servedBy: [2]int64{0, 1}},
 		{name: "control: no directive is answered from the cache", directives: nil},
 		{name: "control: empty directives steer nothing", directives: map[string]string{
 			common.SELECT_PROVIDER_HEADER_NAME:           "",
@@ -110,13 +108,8 @@ func TestNodeSteeringDirectiveIsNeverAnsweredFromTheCache(t *testing.T) {
 					return
 				}
 				require.Equal(t, common.CacheOutcomeSkipped, result.CacheLookup.PrimaryOutcome)
-				if tc.written {
-					require.Eventually(t, func() bool { return cache.sets.Load() == 1 }, 5*time.Second, 10*time.Millisecond,
-						"the answer to an exclusion is still written to the cache, for requests that steer nothing")
-					return
-				}
 				require.Never(t, func() bool { return cache.sets.Load() > 0 }, capTestNoWriteWindow, 10*time.Millisecond,
-					"a pinned node's answer is never written to the cache (MAG-5249)")
+					"a steered request's answer is never written to the cache (MAG-5249, MAG-6688)")
 			})
 		}
 	}
@@ -172,6 +165,10 @@ func TestNodeSteeringDirective_TheTicketsReproductionOnARealCache(t *testing.T) 
 	require.Equal(t, common.CacheTierNone, excluded.CacheLookup.ServedTier, "an exclusion is never answered from the cache")
 	require.Equal(t, "node-2", excluded.ProviderInfo.ProviderAddress)
 	require.JSONEq(t, node2Answer, string(excluded.Reply.Data), "the excluded node's answer must not come back")
+	require.Never(t, func() bool {
+		return string(directGetOn(rcs, "ETH1", key, block, 0).GetReply().GetData()) != node1Answer
+	},
+		capTestNoWriteWindow, 20*time.Millisecond, "nor does the answer to the exclusion replace the entry (MAG-6688)")
 
 	pinnedToNode2 := send(7303, header(common.SELECT_PROVIDER_HEADER_NAME, "node-2"))
 	require.Equal(t, common.CacheTierNone, pinnedToNode2.CacheLookup.ServedTier, "a pin is never answered from the cache")
@@ -201,9 +198,9 @@ func plantCacheEntry(t *testing.T, rcs *ecocache.RelayerCacheServer, chainID str
 		3*time.Second, 10*time.Millisecond, "the planted entry is readable")
 }
 
-// A pinned request's answer never reaches the cache, whichever of the two pin directives carries it
-// (MAG-5249). An exclusion list is not a pin, and a request that steers nothing is the control.
-func TestAPinnedRequestsAnswerIsNeverWrittenToTheCache(t *testing.T) {
+// The answer of a request that chose its node never reaches the cache, whichever of the three
+// directives carries the choice (MAG-5249, MAG-6688). A request that steers nothing is the control.
+func TestASteeredRequestsAnswerIsNeverWrittenToTheCache(t *testing.T) {
 	cases := []struct {
 		name        string
 		directives  map[string]string
@@ -211,8 +208,12 @@ func TestAPinnedRequestsAnswerIsNeverWrittenToTheCache(t *testing.T) {
 	}{
 		{"pinned with router-select-provider", map[string]string{common.SELECT_PROVIDER_HEADER_NAME: "node-1"}, false},
 		{"kept on a node with router-stickiness", map[string]string{common.STICKINESS_HEADER_NAME: "session-1"}, false},
-		{"excluding a node", map[string]string{common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "node-1"}, true},
-		{"empty pin directives steer nothing", map[string]string{common.SELECT_PROVIDER_HEADER_NAME: "", common.STICKINESS_HEADER_NAME: ""}, true},
+		{"excluding a node", map[string]string{common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "node-1"}, false},
+		{"empty directives steer nothing", map[string]string{
+			common.SELECT_PROVIDER_HEADER_NAME:           "",
+			common.STICKINESS_HEADER_NAME:                "",
+			common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: " , ",
+		}, true},
 		{"no directive", nil, true},
 	}
 	for _, tc := range cases {
@@ -238,7 +239,42 @@ func TestAPinnedRequestsAnswerIsNeverWrittenToTheCache(t *testing.T) {
 				return
 			}
 			require.Never(t, func() bool { return len(backend.recorded()) > 0 }, capTestNoWriteWindow, 20*time.Millisecond,
-				"a pinned request's answer must not reach the cache")
+				"a steered request's answer must not reach the cache")
+		})
+	}
+}
+
+// An answer kept because the request itself fixes it, a block's trace asked for by its hash or a
+// settled page of Starknet events, is kept for minutes or longer whatever the tip does. The answer
+// to a request that excludes a node is not kept there either (MAG-6688). The same request without
+// the exclusion is the control.
+func TestAnExclusionsAnswerIsNotKeptByWhatTheRequestNames(t *testing.T) {
+	exclusion := pairingtypes.Metadata{Name: common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME, Value: "node-1"}
+	for name, tc := range map[string]struct {
+		chain, request, reply string
+		tip                   int64
+	}{
+		"a block's trace by hash":           {"ETH1", ethRequest("debug_traceBlockByHash", `["`+txHash+`",{"tracer":"callTracer"}]`), wholeBlockTrace, decisionTip},
+		"a settled page of Starknet events": {"STRK", starknetEventsRequest(`{"chunk_size":100}`), starknetSettled, starknetTip},
+	} {
+		t.Run(name, func(t *testing.T) {
+			parser := realSpecParser(t, tc.chain, spectypes.APIInterfaceJsonRPC)
+			written := func(headers ...pairingtypes.Metadata) func() bool {
+				backend := &recordingCacheBackend{}
+				server := &RPCSmartRouterServer{
+					cache: backend, chainParser: parser, chainState: freshTip(tc.chain, tc.tip),
+					listenEndpoint: &routersession.RPCEndpoint{ChainID: tc.chain, ApiInterface: spectypes.APIInterfaceJsonRPC},
+				}
+				message, err := server.ParseRelay(context.Background(), "", tc.request, http.MethodPost, "dapp", "1.2.3.4", headers)
+				require.NoError(t, err)
+				require.True(t, identityKeyed(message))
+				server.tryCacheWrite(context.Background(), message, &common.RelayResult{
+					Reply: &pairingtypes.RelayReply{Data: []byte(tc.reply)}, StatusCode: http.StatusOK,
+				})
+				return func() bool { return len(backend.recorded()) > 0 }
+			}
+			require.Eventually(t, written(), 3*time.Second, 20*time.Millisecond, "the control is written")
+			require.Never(t, written(exclusion), capTestNoWriteWindow, 20*time.Millisecond, "the answer to an exclusion is not")
 		})
 	}
 }

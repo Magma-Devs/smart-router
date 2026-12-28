@@ -32,8 +32,8 @@ func unusablePinRelayError(sentence string, sentinel error) error {
 	))
 }
 
-// A pin the router cannot use (a provider that is configured but blocked, a backup, or one that does
-// not serve the request; one it cannot send the request to again; a name that matches two providers)
+// A pin the router cannot use (a provider that is configured but blocked, primary or backup, or one
+// that does not serve the request; one it cannot send the request to again; a name that matches two providers)
 // is answered on every HTTP interface with a sentence of the router's alone: JSON-RPC, Tendermint RPC
 // and REST with the router's own PROVIDER_UNAVAILABLE reply, GraphQL with the refusal's sentence in
 // its error body, as the gRPC listener answers it. The status stays 500, and the reply holds the

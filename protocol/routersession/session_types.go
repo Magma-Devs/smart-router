@@ -141,6 +141,10 @@ type ignoredProviders struct {
 	// requiredBlock is this request's GetSessionsOptions.RequiredBlock, carried here for the same
 	// reason as preferredProvider.
 	requiredBlock int64
+	// selectedByHeader says the selectedProvider of this request is the caller's own
+	// router-select-provider name and not a sticky claim carried in the same value. Only a name from
+	// the header may resolve to a backup provider (MAG-6802).
+	selectedByHeader bool
 }
 
 // markTried adds a provider to triedByThisRequest.

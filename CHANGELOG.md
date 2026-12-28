@@ -8,6 +8,68 @@ Versions follow [Semantic Versioning](https://semver.org/). Commit hashes
 in `### Changes` link to the canonical commit on GitHub via reference-style
 links collected at the bottom of each section.
 
+## v1.8.6 — 2026-12-28
+
+### Highlights
+
+This release adds new routing controls, allowing operators to target a specific backup node by name using the `router-select-provider` header and ensuring that requests with `router-extension: none` bypass archive nodes regardless of letter case. Caching logic now stores empty block traces for blocks containing zero transactions and retains responses about the newest block for a fraction of the chain's block time. Conversely, the router explicitly skips writing to the cache for requests that exclude specific nodes or supply undefined `router-extension` names. Protocol handling includes fixes to map Cosmos requests carrying the `x-cosmos-block-height: 0` header to the latest block and to properly forward gRPC replies whose byte payloads happen to parse as JSON. Finally, connection and state management adjustments enforce a strict time limit on initial chain tracker fetches and ensure that RPC calls exceeding their deadline leave the shared connection intact.
+
+### Changes
+
+#### New Features
+- feat(rpcsmartrouter,cache): keep an answer about the newest block for a share of a block (MAG-6777) ([#1098]) [`243f7229`]
+- feat(rpcsmartrouter,cache): keep the empty answer of a block trace for a block with no transactions (MAG-6842) ([#1106]) [`f4d02048`]
+- feat(routersession): router-select-provider reaches a backup provider by name (MAG-6802) ([#1109]) [`ef861ec1`]
+
+#### Bug fixes
+- refactor: rename the Go types and files that still describe a consumer (MAG-6690) ([#1069]) [`25d8a093`]
+- refactor(qos,routersession,rpcsmartrouter): remove the latency score list nothing reads (MAG-6715) ([#1077]) [`692a50fe`]
+- fix(chaintracker): each fetch of a tracker's first read has a time limit (MAG-6724) ([#1082]) [`af1ad319`]
+- fix(rpcclient): a call whose deadline has passed leaves the shared connection alone (MAG-4037) ([#1084]) [`24d6ecf2`]
+- fix(chainlib): a gRPC reply whose bytes also read as JSON reaches the client (MAG-6723) ([#1080]) [`4f105fcb`]
+- fix(chainlib): read a Cosmos request with x-cosmos-block-height: 0 as one about the latest block (MAG-6712) ([#1074]) [`e90d71be`]
+- fix(chainlib): a router-extension name the spec does not define no longer gets its own cache entry (MAG-6687) ([#1072]) [`e1cd2668`]
+- fix(rpcsmartrouter,chainlib,common): router-extension: none keeps archive off a request, and a name counts in any letter case (MAG-6713) ([#1075]) [`ce48ecf3`]
+- fix(rpcsmartrouter,common): never cache the answer to a request that excludes nodes (MAG-6688) ([#1073]) [`ce0e2da2`]
+
+#### Documentation updates
+- docs(routersession): the release pass after an epoch update runs in a goroutine, not in a defer that sleeps first (MAG-6714) ([#1110]) [`3c2fe601`]
+- docs: use the router's own names in comments, docs and the cache help (MAG-6689) ([#1070]) [`3750f321`]
+
+#### Other work
+- perf(score): the percentile digest is rebuilt only when the decay changes a weight (MAG-6726) ([#1085]) [`e00b5030`]
+
+[#1069]: https://github.com/magma-Devs/smart-router/pull/1069
+[#1070]: https://github.com/magma-Devs/smart-router/pull/1070
+[#1072]: https://github.com/magma-Devs/smart-router/pull/1072
+[#1073]: https://github.com/magma-Devs/smart-router/pull/1073
+[#1074]: https://github.com/magma-Devs/smart-router/pull/1074
+[#1075]: https://github.com/magma-Devs/smart-router/pull/1075
+[#1077]: https://github.com/magma-Devs/smart-router/pull/1077
+[#1080]: https://github.com/magma-Devs/smart-router/pull/1080
+[#1082]: https://github.com/magma-Devs/smart-router/pull/1082
+[#1084]: https://github.com/magma-Devs/smart-router/pull/1084
+[#1085]: https://github.com/magma-Devs/smart-router/pull/1085
+[#1098]: https://github.com/magma-Devs/smart-router/pull/1098
+[#1106]: https://github.com/magma-Devs/smart-router/pull/1106
+[#1109]: https://github.com/magma-Devs/smart-router/pull/1109
+[#1110]: https://github.com/magma-Devs/smart-router/pull/1110
+[`243f7229`]: https://github.com/magma-Devs/smart-router/commit/243f7229fc046a859f907bb2675b07e742d8bea6
+[`24d6ecf2`]: https://github.com/magma-Devs/smart-router/commit/24d6ecf2787454b6b4db01b869c8c7401456b796
+[`25d8a093`]: https://github.com/magma-Devs/smart-router/commit/25d8a09359e429c3f82b37dd70fb2b77746f58df
+[`3750f321`]: https://github.com/magma-Devs/smart-router/commit/3750f321c6b3d803d9f3eb5ad670e9c9d74e99ec
+[`3c2fe601`]: https://github.com/magma-Devs/smart-router/commit/3c2fe6010b2971c903501285efc13222ade0a1c6
+[`4f105fcb`]: https://github.com/magma-Devs/smart-router/commit/4f105fcbec6b6ab7c428e43fbdcddbfff55e9c25
+[`692a50fe`]: https://github.com/magma-Devs/smart-router/commit/692a50feefe5ab3a2922b25ef81098c9f85357cc
+[`af1ad319`]: https://github.com/magma-Devs/smart-router/commit/af1ad319d2d18c13c34d3fa22478eaf1454c6007
+[`ce0e2da2`]: https://github.com/magma-Devs/smart-router/commit/ce0e2da256630ef4c06117ab9231b01d31696403
+[`ce48ecf3`]: https://github.com/magma-Devs/smart-router/commit/ce48ecf32562df2e3ed914410b3da8e227c168c9
+[`e00b5030`]: https://github.com/magma-Devs/smart-router/commit/e00b5030c91e432accf78cf590b1d3d9e96fe84f
+[`e1cd2668`]: https://github.com/magma-Devs/smart-router/commit/e1cd266881061dbd78b875311f0beb8f5c973b34
+[`e90d71be`]: https://github.com/magma-Devs/smart-router/commit/e90d71beb1c1f755232588c9bf5ec1bcc1808ede
+[`ef861ec1`]: https://github.com/magma-Devs/smart-router/commit/ef861ec172da4a3dd40c4021778078c15772fc45
+[`f4d02048`]: https://github.com/magma-Devs/smart-router/commit/f4d02048228aefcfe4e37cdb18558c614db0e5f6
+
 ## v1.8.5 — 2026-12-27
 
 ### Highlights
