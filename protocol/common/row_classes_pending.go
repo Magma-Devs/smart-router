@@ -56,6 +56,15 @@ var RowClassesPendingInLavaSpecs = map[string]RowClassPending{
 	"CHAIN_SOLANA_MISSING_LONG_TERM": {Change: "MAG-5279 declares it C3 not_found and lava-specs #257 gives Solana's two -32009 rows the class; " +
 		"with the entry, delete protocol/staticspec/row_class_pending_boot_test.go's Solana tests and protocol/staticspec/testdata/lava-specs-main/solana.json, " +
 		"which boot Solana's rows from before the class"},
+	// MAG-6298: -32010 is a feature one node turned off, so another provider is asked. lava-specs main's
+	// row still gives C2, the caller's own mistake, until a lava-specs change gives it C3 method_off,
+	// after the router.
+	"CHAIN_SOLANA_EXCLUDED_FROM_INDEX": {
+		Class: spectypes.ErrorClassC2,
+		Change: "MAG-6298 declares it C3 method_off, so another provider is asked, and a lava-specs change gives solana.key_excluded_from_secondary_index that class and reason; " +
+			"with the entry, delete protocol/staticspec/row_class_pending_boot_test.go's test of that row, " +
+			"which reads it from protocol/staticspec/testdata/lava-specs-main/solana.json as it was before the change",
+	},
 	// MAG-5279, R&D ruling 12-09: NEAR's UNKNOWN_BLOCK and UNKNOWN_CHUNK are pruned rows, and
 	// Starknet's codes 24 and 29 behind rows, not not-found rows. lava-specs main's rows still give
 	// not_found until a lava-specs change gives them the new reason, after the router.
