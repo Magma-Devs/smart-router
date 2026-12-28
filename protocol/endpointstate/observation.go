@@ -73,7 +73,9 @@ type EndpointObservation struct {
 	//     reached (NoteAnsweredBlock): an answer far above the chain is not one.
 	//   - SameBlockCycles counts consecutive tracker cycles in which the endpoint answered without
 	//     going above HighestBlockSeen: a successful poll, or a cycle the traffic gate skipped
-	//     because a fresh relay answer already covered it. Only a NEW highest block resets it to 0.
+	//     because a fresh relay answer already covered it. Only a NEW highest block resets it to 0:
+	//     one above HighestBlockSeen, or the answer a HighestBlockSeen above the chain gives way to
+	//     (NoteAnsweredBlock).
 	//     A lower answer counts like a repeat: a load balancer failing over to a backend frozen
 	//     below what the url already reported is not moving either. Comparing against the previous
 	//     answer instead would reset on every alternation between two frozen values — which is
@@ -85,11 +87,11 @@ type EndpointObservation struct {
 	// URL on the silence. The probe loop reads it and decides head-stalled.
 	SameBlockCycles  int
 	HighestBlockSeen int64
-	// HighestBlockSince is when HighestBlockSeen last went up: the time of the answer (poll or
-	// relay) that carried the new highest block. It is the clock of the head-stall grace
-	// (MAG-5243): a url is judged stuck only once its highest block has stood still for
-	// StallGrace, on top of the cycle count. The counter says the url kept answering; this says
-	// for how long. Zero until the first answer.
+	// HighestBlockSince is when HighestBlockSeen last changed, up or giving way (NoteAnsweredBlock):
+	// the time of the answer (poll or relay) that carried the new highest block. It is the clock of
+	// the head-stall grace (MAG-5243): a url is judged stuck only once its highest block has stood
+	// still for StallGrace, on top of the cycle count. The counter says the url kept answering; this
+	// says for how long. Zero until the first answer.
 	HighestBlockSince time.Time
 	// lastCountedRelayAt is the relay stamp the last relay-covered cycle counted, so one relay
 	// answer that spans two poll cycles is counted once.
