@@ -250,9 +250,10 @@ type subscriptionEndpoints struct {
 	// there, so no replacement is sent there again until that ends: 30 s, doubling to 30 min while it
 	// keeps failing, as a rate limit is held off (holdoff.InitialHoldoff, holdoff.MaxHoldoff). That is
 	// the error rulebook's probe backoff, on which it checks again a url that failed a check (R-Q). It
-	// holds the url off for the feeds the failure speaks for: every feed (replacementFailed), or, after
-	// a node ended a replacement it had let open, the ones that end says it serves none of
-	// (holdOffReplacements, refusedFeeds). A subscribe the url answers clears what stands against its
+	// holds the url off for the feeds the failure speaks for: every feed, or, after a node refused what
+	// one subscription asks for, or could not have it opened, that feed or its method's
+	// (refusedSubscribeFeeds on WebSocket; failedOpenFeeds and, for a stream the node ended after it
+	// opened, refusedFeeds on gRPC). A subscribe the url answers clears what stands against its
 	// feed (replacementAnswered). Two questions read it (heldOffForReplacements): whether a replacement
 	// goes to the url (takesAReplacement), and whether the url can take the clients of one out of
 	// rotation, which are ended only while another url can (anotherURLTakesASubscription, MAG-5868). It
@@ -461,20 +462,21 @@ func (se *subscriptionEndpoints) heldOffForReplacements(url string, feed subscri
 	return false
 }
 
-// replacementFailed holds url off for replacements of every feed after a replacement's attempt failed
-// to open there with err, also when only the feed's method or its request is at fault, as when the
-// node's reflection does not describe the method (MAG-6836). Without it, each client that joins a
-// displaced subscription after an attempt ended starts another one, so a busy feed whose url in
-// rotation refuses it sends that url an attempt per arriving client, where main sent it none; and the
-// clients on the displaced subscription are ended after its grace, to subscribe again on a url that
-// refuses them (anotherURLTakesASubscription). Clients are not held up meanwhile: they join the live
-// subscription at once. Nothing is held off when ctx ended (the manager is closing), or when url's own
-// pool had no room, which sent the node nothing and which selection reads live (refusing).
-func (se *subscriptionEndpoints) replacementFailed(ctx context.Context, url string, err error) {
+// replacementFailed holds url off for replacements of the feeds of scope, a part it leaves empty
+// standing for any, after a replacement's attempt failed to open there with err. scope is the feeds err
+// speaks for, which each manager reads off its own transport (refusedSubscribeFeeds, failedOpenFeeds).
+// Without the hold-off, each client that joins a displaced subscription after an attempt ended starts
+// another one, so a busy feed whose url in rotation refuses it sends that url an attempt per arriving
+// client, where main sent it none; and the clients on the displaced subscription are ended after its
+// grace, to subscribe again on a url that refuses them (anotherURLTakesASubscription). Clients are not
+// held up meanwhile: they join the live subscription at once. Nothing is held off when ctx ended (the
+// manager is closing), or when url's own pool had no room, which sent the node nothing and which
+// selection reads live (refusing).
+func (se *subscriptionEndpoints) replacementFailed(ctx context.Context, url string, scope subscriptionFeed, err error) {
 	if ctx.Err() != nil || reserveRefusedForRoom(err) {
 		return
 	}
-	se.holdOffReplacements(url, subscriptionFeed{})
+	se.holdOffReplacements(url, scope)
 }
 
 // holdOffReplacements holds url off for replacements of the feeds of scope, a part it leaves empty
