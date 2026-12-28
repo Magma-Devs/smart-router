@@ -3430,7 +3430,11 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		relaysMonitorAggregator.RegisterRelaysMonitor(rpcEndpoint.String(), relaysMonitor)
 	}
 
-	rpcSmartRouterServer := &RPCSmartRouterServer{relayErrors: rpsr.relayErrors, checkRefusals: checkRefusals}
+	rpcSmartRouterServer := &RPCSmartRouterServer{
+		relayErrors:      rpsr.relayErrors,
+		checkRefusals:    checkRefusals,
+		configuredRoutes: configuredRoutes(slices.Concat(relevantStaticProviderList, relevantBackupProviderList), chainParser),
+	}
 
 	// Create WebSocket subscription manager. Interface-typed so a chain with no
 	// WebSocket endpoint gets the NoOp implementation instead of a real one.

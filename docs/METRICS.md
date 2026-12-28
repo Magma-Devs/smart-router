@@ -1687,6 +1687,45 @@ the check deadline); a provider has one retry in flight at a time (MAG-5727).
 
 A long outage is retried at most every 15m, so keep the window above it.
 
+#### Urls per route
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `smartrouter_route_urls` | Gauge | `spec`, `apiInterface`, `route`, `state` | How many distinct node urls, primaries and backups, a route has in each state (MAG-6837). |
+
+The serving tier is about a whole chain and interface. A route can lose its last url while the tier
+stays at `2`: the only archive url dies while the pruned ones serve on, or `/v3` goes down while `/v2`
+answers. This gauge is per route.
+
+`route` is `<add-on or extension, or ->/<internal path, or ->`: `-/-` is the base route, `archive/-` the
+archive one, `-/v3` the base collection on `/v3`, `archive/v3` archive on `/v3`. The routes come from
+the configured node urls, so the label is bounded by the add-ons and extensions they declare times the
+internal paths the router dials for them. An internal path that holds what may be a key reads
+`redacted`. An add-on the spec does not define is no route, and a route no url is configured for has no
+series.
+
+`state`:
+
+- `in_rotation`: requests are sent to the url.
+- `fallback`: a request is sent to the url only while no url of the route is in rotation. It is paused
+  after a rate limit, or out for a reason `rpc_endpoint_url_out_of_rotation` names.
+
+A url that verification refused, or whose provider is out of the pairing, takes no request and is in
+neither state. Both states are written every probe cycle (5 s by default) for every configured route,
+`0` included, so a route whose every url was refused at boot reads `0` and `0`.
+
+A url that several entries list, under two providers or twice under one, counts once per route, and is
+in rotation while any of its entries is. A ws/wss url takes no relay and is not counted. A url with a
+`methods` list takes only the methods it names, so it counts only on a route where every configured url
+has such a list.
+
+Suggested alerts (Part I, R-I):
+
+| Condition | Meaning |
+| --- | --- |
+| `smartrouter_route_urls{state="in_rotation"} == 0 and ignoring(state) smartrouter_route_urls{state="fallback"} > 0`, for 5m | Route on fallback: every url the route still has is out of rotation, and requests go to one of them. Warning. |
+| `smartrouter_route_urls{state="in_rotation"} == 0`, for 30m | Route down: no url of the route came back into rotation. Page. |
+
 ---
 
 ## Shared metrics

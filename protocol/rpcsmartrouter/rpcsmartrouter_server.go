@@ -187,6 +187,9 @@ type RPCSmartRouterServer struct {
 	// urlOutSeen is what the probe loop's last cycle saw of the urls out of rotation (MAG-5244,
 	// url_out_of_rotation.go). Touched only by the probe loop.
 	urlOutSeen urlOutSeen
+	// configuredRoutes is the routes this listener's node urls are configured to serve, whose urls
+	// the probe loop counts (MAG-6837, route_urls.go). Set before ServeRPCRequests, read-only after.
+	configuredRoutes map[routeKey]configuredRoute
 	// refusals is the refusal path (MAG-6269, refusal_path.go): a url that refuses the router is
 	// probed at once and leaves rotation when the probe is refused too. Nil — off — on a server
 	// ServeRPCRequests did not start, as in tests that build one by hand.
@@ -5714,6 +5717,8 @@ func (rpcss *RPCSmartRouterServer) runProbeCycle(appender probeQoSAppender, cfg 
 	rpcss.updateParking(endpoints, startedAt)
 	// MAG-5244: last, so the per-url gauge shows what the re-enable pass and the head-stall step left.
 	rpcss.publishURLsOutOfRotation(endpoints)
+	// MAG-6837: beside it, from the same state.
+	rpcss.publishRouteURLs(endpoints)
 	// MAG-5868: on the rotation this cycle settled, end the subscriptions still on a url that left
 	// it and stayed out for the head-stall grace, for their clients to subscribe again elsewhere.
 	rpcss.endSubscriptionsOutOfRotation(startedAt)
