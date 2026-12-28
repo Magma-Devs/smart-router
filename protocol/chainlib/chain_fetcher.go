@@ -2787,7 +2787,7 @@ func NotAnAnswerReplyError(chainMessage ChainMessageForSend, data []byte, httpSt
 	if !hasError {
 		return nil
 	}
-	return fmt.Errorf("reply is not an answer: %s", utils.RedactSecrets(message))
+	return fmt.Errorf("reply is not an answer: %s", utils.RedactSecrets(parser.CapStringLen(message)))
 }
 
 // RateLimitedErrorBody is RateLimitedReplyError for a caller holding the JSON-RPC error's code
@@ -2805,7 +2805,7 @@ func RateLimitedErrorBody(chainID string, code int, message string) error {
 			return nil
 		}
 	}
-	return common.RateLimited(fmt.Errorf("json-rpc error %d: %s", code, message), 0)
+	return common.RateLimited(fmt.Errorf("json-rpc error %d: %s", code, parser.CapStringLen(message)), 0)
 }
 
 // headReadWordingDecides reports whether a head read's error is one no specific row decided: no
@@ -2847,7 +2847,7 @@ func FormatResponseForParsing(reply *pairingtypes.RelayReply, chainMessage Chain
 	if customParsingMessage, ok := rpcMessage.(chainproxy.CustomParsingMessage); ok {
 		parserInput, err = customParsingMessage.NewParsableRPCInput(respData)
 		if err != nil {
-			return nil, utils.FormatError("failed creating NewParsableRPCInput from CustomParsingMessage", err, utils.Attribute{Key: "data", Value: string(respData)})
+			return nil, utils.FormatError("failed creating NewParsableRPCInput from CustomParsingMessage", err, utils.Attribute{Key: "data", Value: parser.CapStringLen(string(respData))})
 		}
 	} else {
 		parserInput = chainproxy.DefaultParsableRPCInput(respData)

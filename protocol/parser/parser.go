@@ -226,6 +226,14 @@ func unquoteString(str string) string {
 }
 
 // This returns the parsed response after decoding
+// capJSONError is CapStringLen of a reply's JSON-RPC error, or "" for a reply without one.
+func capJSONError(err *rpcclient.JsonError) string {
+	if err == nil {
+		return ""
+	}
+	return CapStringLen(err.Error())
+}
+
 func ParseBlockHashFromReplyAndDecode(rpcInput RPCInput, resultParser spectypes.BlockParser, genericParsers []spectypes.GenericParser) (string, error) {
 	parsedInput, parsedSuccessfully := parseInputWithGenericParsers(rpcInput, genericParsers)
 	if parsedInput == nil {
@@ -239,7 +247,8 @@ func ParseBlockHashFromReplyAndDecode(rpcInput RPCInput, resultParser spectypes.
 
 			return "", utils.FormatLog("failed to parse with legacy block parser", err,
 				[]utils.Attribute{
-					utils.LogAttr("rpcInput", rpcInput),
+					utils.LogAttr("rpcInput.GetResult()", CapStringLen(string(rpcInput.GetResult()))),
+					utils.LogAttr("rpcInput.GetError()", capJSONError(rpcInput.GetError())),
 					utils.LogAttr("resultParser", resultParser),
 				},
 				uint(parseErrorLogLevel),
@@ -255,7 +264,7 @@ func ParseBlockHashFromReplyAndDecode(rpcInput RPCInput, resultParser spectypes.
 
 	numberOfParsedHashes := len(parsedBlockHashes)
 	if numberOfParsedHashes != 1 {
-		return "", utils.FormatError("[ParseBlockHashFromReplyAndDecode] expected parsed hashes length 1", nil, utils.LogAttr("rpcInput.GetResult()", rpcInput.GetResult()), utils.LogAttr("hashes_length", numberOfParsedHashes))
+		return "", utils.FormatError("[ParseBlockHashFromReplyAndDecode] expected parsed hashes length 1", nil, utils.LogAttr("rpcInput.GetResult()", CapStringLen(string(rpcInput.GetResult()))), utils.LogAttr("hashes_length", numberOfParsedHashes))
 	}
 	return parseResponseByEncoding([]byte(parsedBlockHashes[0]), resultParser.Encoding)
 }
@@ -370,7 +379,7 @@ func parseRawResult(rawResult json.RawMessage) interface{} {
 
 	var result interface{}
 	if err := json.Unmarshal(rawResult, &result); err != nil {
-		utils.FormatError("failed to unmarshal result", err, utils.LogAttr("result", rawResult))
+		utils.FormatError("failed to unmarshal result", err, utils.LogAttr("result", CapStringLen(string(rawResult))))
 		return nil
 	}
 
@@ -585,7 +594,7 @@ func parseResponseByEncoding(rawResult []byte, encoding string) (string, error) 
 		}
 		hexBytes, err := hex.DecodeString(hexString)
 		if err != nil {
-			return "", utils.FormatError("tried decoding a hex response in parseResponseByEncoding but failed", err, utils.Attribute{Key: "data", Value: hexString})
+			return "", utils.FormatError("tried decoding a hex response in parseResponseByEncoding but failed", err, utils.Attribute{Key: "data", Value: CapStringLen(hexString)})
 		}
 		return base64.StdEncoding.EncodeToString(hexBytes), nil
 	default:
