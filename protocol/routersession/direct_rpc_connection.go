@@ -1966,7 +1966,7 @@ func (g *GRPCDirectRPCConnection) initialize(ctx context.Context) error {
 
 	utils.FormatDebug("gRPC direct connection initialized",
 		utils.LogAttr("endpoint", g.logName()),
-		utils.LogAttr("tls", parsedURL.Scheme == "grpcs"))
+		utils.LogAttr("tls", connectorNodeUrl.AuthConfig.UseTLS))
 
 	// Start the descriptor sweep behind this call. On the prewarmed path Prewarm has
 	// already started it and is waiting on it; this is the fallback for a connection
