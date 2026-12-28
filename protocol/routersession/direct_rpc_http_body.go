@@ -8,9 +8,9 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/klauspost/compress/gzip"
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/valyala/fasthttp"
 )
 
@@ -22,35 +22,6 @@ var errNoInflateLimit = errors.New("inflating gzip: no limit above zero")
 // a reader allocates ~37 KB and takes several times longer than inflating a reply
 // that size.
 var gzipReaders sync.Pool
-
-// maxInflatedReplyBytes bounds what the router inflates of a node's reply in a lone gzip under a
-// status below 400: 128 MiB, about twice the largest reply seen in production (61.4 MB, on Stellar's
-// REST). A reply under a status of 400 or more is inflated within maxDecodedBodyBytes instead
-// (readFailedGzipReply).
-const maxInflatedReplyBytes = 128 << 20
-
-// inflatedReplyBoundOverride, when not zero, replaces maxInflatedReplyBytes for every read
-// (inflatedReplyBound). Only tests set it, through SwapInflatedReplyBoundForTest. A test changes it
-// while relay goroutines an earlier test left running may still read it, so it is an atomic, as
-// benchAfterOverride is.
-var inflatedReplyBoundOverride atomic.Int64
-
-// inflatedReplyBound is the bound in force for a reply under a status below 400 in a lone gzip:
-// maxInflatedReplyBytes, or a test's override.
-func inflatedReplyBound() int {
-	if bound := inflatedReplyBoundOverride.Load(); bound != 0 {
-		return int(bound)
-	}
-	return maxInflatedReplyBytes
-}
-
-// SwapInflatedReplyBoundForTest makes bound the size the router inflates a reply under a status below
-// 400 in a lone gzip within, until the returned restore runs. For tests only, so a test past the bound
-// does not inflate 128 MiB. Zero clears the override.
-func SwapInflatedReplyBoundForTest(bound int) (restore func()) {
-	previous := inflatedReplyBoundOverride.Swap(int64(bound))
-	return func() { inflatedReplyBoundOverride.Store(previous) }
-}
 
 // readHTTPResponseBody reads resp's body, and inflates it when the upstream gzipped
 // it. net/http will not: it decodes only the gzip it asked for itself, and never
@@ -65,7 +36,7 @@ func SwapInflatedReplyBoundForTest(bound int) (restore func()) {
 // does when it decodes. The headers travel with the reply to the client, and have to
 // describe the bytes returned rather than the ones on the wire.
 //
-// A reply under a status below 400 is inflated within maxInflatedReplyBytes (128 MiB).
+// A reply under a status below 400 is inflated within common.MaxInflatedReplyBytes (128 MiB).
 // One that does not inflate within it is not read, as a stream that does not inflate is
 // not: the relay ranks it as no answer, and another provider is asked. A write's copy so
 // answered may have run.
@@ -83,7 +54,7 @@ func readHTTPResponseBody(resp *http.Response) ([]byte, error) {
 	if resp.StatusCode >= http.StatusBadRequest {
 		return readFailedGzipReply(resp)
 	}
-	body, err := gunzip(resp.Body, inflatedReplyBound())
+	body, err := gunzip(resp.Body, common.InflatedReplyBound())
 	if err != nil {
 		return nil, fmt.Errorf("inflating gzip reply: %w", err)
 	}

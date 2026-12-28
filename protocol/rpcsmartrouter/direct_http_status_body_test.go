@@ -126,8 +126,6 @@ func TestClassifyDirectRPCError_A5xxWithAnErrorAnotherProviderMayAnswerStillFail
 	}{
 		{"a node's log query limit", common.ChainFamilyEVM, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"query returned more than 10000 results"}}`},
 		{"a node's log response cap", common.ChainFamilyEVM, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"response is too big"}}`},
-		// Held at main's reading inside a 5xx until its ruling (common.ChainRowPendingInsideA5xx).
-		{"solana secondary index", common.ChainFamilySolana, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32010,"message":"excluded from account secondary indexes; this RPC method unavailable for key"}}`},
 		{"EIP-1474 transaction rejected", common.ChainFamilyEVM, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32003,"message":"transaction rejected"}}`},
 		{"execution reverted by text alone, under -32000", common.ChainFamilyEVM, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"execution reverted"}}`},
 		{"nonce too low", common.ChainFamilyEVM, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"nonce too low"}}`},
@@ -177,20 +175,24 @@ func TestClassifyDirectRPCError_A5xxWithAChainRowDecidesByTheBody(t *testing.T) 
 	}
 }
 
-// Solana's -32009 inside a 5xx fails over, as on main: since MAG-5279 its row is a retryable not-found
-// row, so its own verdict fails over, and common.ChainRowPendingInsideA5xx no longer holds it. The
-// body still decides the endpoint's health.
-func TestClassifyDirectRPCError_SolanasSlotMissingInsideA5xxFailsOver_MAG5248(t *testing.T) {
-	for _, body := range []string{
-		`{"jsonrpc":"2.0","id":1,"error":{"code":-32009,"message":"Slot 1 was skipped, or missing in long-term storage"}}`,
-		`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Slot 1 was skipped, or missing in long-term storage"}}`,
+// Solana's -32009 and -32010 inside a 5xx fail over by their own verdicts: -32009 is a retryable
+// not-found row (MAG-5279), -32010 a feature one node turned off (MAG-6298). The body decides the
+// endpoint's health, and neither blames it.
+func TestClassifyDirectRPCError_SolanasNodeLocalRowsInsideA5xxFailOver_MAG5248(t *testing.T) {
+	for body, want := range map[string]*common.RouterError{
+		`{"jsonrpc":"2.0","id":1,"error":{"code":-32009,"message":"Slot 1 was skipped, or missing in long-term storage"}}`:                          common.RouterErrorChainSolanaMissingLongTerm,
+		`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Slot 1 was skipped, or missing in long-term storage"}}`:                          common.RouterErrorChainSolanaMissingLongTerm,
+		`{"jsonrpc":"2.0","id":1,"error":{"code":-32010,"message":"excluded from account secondary indexes; this RPC method unavailable for key"}}`: common.RouterErrorChainSolanaExcludedFromIndex,
 	} {
 		for _, status := range []int{http.StatusInternalServerError, http.StatusServiceUnavailable} {
 			httpErr := &routersession.HTTPStatusError{StatusCode: status, Status: fmt.Sprintf("%d %s", status, http.StatusText(status)), Body: []byte(body)}
 			classified, wrapped := classifyDirectRPCError(httpErr, common.ChainFamilySolana, common.TransportJsonRPC)
-			assert.Same(t, common.RouterErrorChainSolanaMissingLongTerm, classified, "%d %s: health is decided by the body", status, body)
+			assert.Same(t, want, classified, "%d %s: health is decided by the body", status, body)
+			assert.Same(t, want, common.AsRouterError(wrapped), "%d %s: and so is the retry", status, body)
 			assert.True(t, chainlib.ShouldRetryError(wrapped), "%d %s: the relay fails over", status, body)
 			assert.False(t, endsRelay(common.AsRouterError(wrapped), httpErr), "%d %s: the read does not end", status, body)
+			unhealthy, _ := classifyEndpointHealth(healthVerdict(wrapped, common.ChainFamilySolana, common.TransportJsonRPC), false)
+			assert.False(t, unhealthy, "%d %s: the endpoint is not blamed", status, body)
 		}
 	}
 }

@@ -351,3 +351,70 @@ func TestOnTipObservation_CarriesURLAndRepeat(t *testing.T) {
 	m.RecordRelayObservation(url, gen, 101, stallBase.Add(4*time.Second))
 	require.Equal(t, repeatCall{url, 101, false}, sink.last(), "a higher block is an advance")
 }
+
+// MAG-6848: an answer above the ceiling, the highest block that can be a head of the chain now, is
+// only the url's last answer. It neither raises the highest block nor counts as a cycle, and it leaves
+// the clock of the head-stall grace alone. That holds on the three paths that note an answer.
+func TestStallEvidence_AnAnswerAboveTheCeilingIsOnlyTheLastAnswer(t *testing.T) {
+	const absurd = int64(6_238_095_088)
+	newMonitor := func(t *testing.T, ceiling *int64) (*EndpointMonitor, string, uint64) {
+		m := newGatedMonitor(t, time.Hour)
+		m.answerCeiling = func() (int64, bool) { return *ceiling, *ceiling > 0 }
+		url := "https://" + t.Name() + ".example"
+		return m, url, m.registerGenForTest(url)
+	}
+	want := func(t *testing.T, m *EndpointMonitor, url string, last, highest int64, since time.Time, cycles int) {
+		t.Helper()
+		o := obsOf(t, m, url)
+		require.Equal(t, last, o.LastAnsweredBlock)
+		require.Equal(t, highest, o.HighestBlockSeen)
+		require.Equal(t, since, o.HighestBlockSince)
+		require.Equal(t, cycles, o.SameBlockCycles)
+	}
+	at := func(s int) time.Time { return stallBase.Add(time.Duration(s) * time.Second) }
+
+	t.Run("poll", func(t *testing.T) {
+		ceiling := int64(200)
+		m, url, gen := newMonitor(t, &ceiling)
+		poll := func(block int64, s int) { m.recordPollObservation(url, gen, block, time.Millisecond, nil, at(s)) }
+		poll(100, 0)
+		poll(100, 1)
+		poll(absurd, 2)
+		want(t, m, url, absurd, 100, at(0), 1)
+		poll(100, 3)
+		want(t, m, url, 100, 100, at(0), 2)
+		poll(200, 4)
+		want(t, m, url, 200, 200, at(4), 0) // the ceiling itself is an answer like any other
+	})
+
+	t.Run("relay and the cycle it covers", func(t *testing.T) {
+		ceiling := int64(200)
+		m, url, gen := newMonitor(t, &ceiling)
+		m.recordPollObservation(url, gen, 100, time.Millisecond, nil, at(0))
+		m.RecordRelayObservation(url, gen, absurd, at(1))
+		want(t, m, url, absurd, 100, at(0), 0)
+		tip, ok := m.freshRelayTip(url, at(2))
+		require.True(t, ok)
+		require.Equal(t, absurd, tip.Block)
+		m.countRelayCoveredCycle(url, gen, tip)
+		want(t, m, url, absurd, 100, at(0), 0)
+	})
+
+	// Until a tip has been checked nothing gives a ceiling, and a pod's first answer can be the absurd
+	// one. It stands until there is a ceiling and an answer within it: the evidence starts over there.
+	t.Run("a highest block taken with no ceiling gives way", func(t *testing.T) {
+		ceiling := int64(0)
+		m, url, gen := newMonitor(t, &ceiling)
+		poll := func(block int64, s int) { m.recordPollObservation(url, gen, block, time.Millisecond, nil, at(s)) }
+		poll(absurd, 0)
+		poll(100, 1)
+		want(t, m, url, 100, absurd, at(0), 1)
+		ceiling = 200
+		poll(absurd, 2)
+		want(t, m, url, absurd, absurd, at(0), 1)
+		poll(101, 3)
+		want(t, m, url, 101, 101, at(3), 0)
+		poll(101, 4)
+		want(t, m, url, 101, 101, at(3), 1)
+	})
+}

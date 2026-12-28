@@ -100,6 +100,7 @@ func TestChainClaimsA500ByItsVerdict(t *testing.T) {
 		{"CANTO's gateway pruned height", ChainFamilyEVM, "height 1 is not available, lowest height is 26000000", RouterErrorChainStatePruned},
 		{"Sidecar unknown block hash", ChainFamilySubstrate, "Unable to retrieve header and parent from supplied hash", RouterErrorChainBlockNotFound},
 		{"MultiversX transaction not found", ChainFamilyMultiversX, "transaction not found", RouterErrorChainTxNotFound},
+		{"TON block past the head", ChainFamilyTON, "LITE_SERVER_NOTREADY: cannot find block (-1,8000000000000000) seqno=999999999: ltdb: block not found (last known masterchain block: 107225627)", RouterErrorChainBlockNotFound},
 		{"a chain with no family keeps every REST chain row", ChainFamilyUnknown, "height 1 is not available, lowest height is 26000000", RouterErrorChainStatePruned},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -132,6 +133,7 @@ func TestChainClaimsA500ByItsVerdict_OnlyAJSONAnswer(t *testing.T) {
 		{"a proxy's page", ChainFamilyCosmosSDK, 500, []byte("<html><body><h1>500 Internal Server Error</h1></body></html>"), "<html><body><h1>500 Internal Server Error</h1></body></html>"},
 		{"an error no row knows", ChainFamilyCosmosSDK, 500, jsonError("something the node never documented"), "something the node never documented"},
 		{"another node software's words", ChainFamilyCosmosSDK, 500, jsonError("transaction not found"), "transaction not found"},
+		{"TON's node did not answer", ChainFamilyTON, 500, jsonError("LITE_SERVER_NETWORK"), "LITE_SERVER_NETWORK"},
 		{"a family whose rows do not read it", ChainFamilyAptos, 500, jsonError(pruned), pruned},
 		{"an HTML page quoting a row's words", ChainFamilyMultiversX, 500, []byte("<html><body><pre>lookup failed: transaction not found</pre></body></html>"), "<html><body><pre>lookup failed: transaction not found</pre></body></html>"},
 		{"plain text quoting a row's words, no family", ChainFamilyUnknown, 500, []byte("upstream said: " + pruned), "upstream said: " + pruned},

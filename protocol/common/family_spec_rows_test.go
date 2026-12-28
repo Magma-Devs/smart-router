@@ -72,6 +72,7 @@ var interfaceTablesNotYetInSpecs = map[ChainFamily]map[TransportType]string{
 	ChainFamilyCosmosSDK:  {TransportREST: "the Cosmos SDK gRPC-gateway's REST rows"},
 	ChainFamilyEVM:        {TransportREST: "nodeos's REST row and the gRPC-gateway's REST rows, for EOS and CANTO"},
 	ChainFamilyMultiversX: {TransportREST: "the MultiversX gateway's REST row"},
+	ChainFamilyTON:        {TransportREST: "toncenter's REST rows"},
 	ChainFamilyUnknown:    {TransportREST: "every node software's REST rows, for a chain with no family"},
 }
 

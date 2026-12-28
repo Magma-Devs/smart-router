@@ -33,6 +33,16 @@ func TestSubscriptionUpstream_TookOver(t *testing.T) {
 		require.Equal(t, 3, record.Tries)
 	})
 
+	// The gRPC listener names the client's error by the record: a provider was asked for this client,
+	// by the walk it took over. With the walk left out of the record, the client was told NO_PROVIDERS,
+	// that there was none to ask.
+	t.Run("the client the walk's error goes to is told a provider was asked", func(t *testing.T) {
+		upstream := SubscriptionUpstreamFrom(WithSubscriptionUpstream(context.Background()))
+		require.Equal(t, RouterReplyNoProviders, grpcSubscriptionStartReply(refused, upstream.Record()).routerError, "premise: nothing recorded")
+		upstream.TookOver(walk)
+		require.Equal(t, RouterReplyNoProviderAnswer, grpcSubscriptionStartReply(refused, upstream.Record()).routerError)
+	})
+
 	t.Run("a walk that sent nothing records nothing", func(t *testing.T) {
 		upstream := SubscriptionUpstreamFrom(WithSubscriptionUpstream(context.Background()))
 		upstream.TookOver(SubscriptionUpstreamRecord{})

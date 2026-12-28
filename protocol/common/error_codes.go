@@ -836,11 +836,20 @@ var (
 		WriteAnswerForwarded: true,
 		RequestOrDataAnswer:  true,
 	})
+	// CHAIN_SOLANA_EXCLUDED_FROM_INDEX: a node whose operator left the key out of its account secondary
+	// indexes (agave's --account-index-exclude-key, or an --account-index-include-key list without it),
+	// so it can't look accounts up by that key. That is one node's setting, and a node that indexes the
+	// key answers: another provider is asked and the endpoint is not blamed (MAG-6298). The axis is data
+	// scope and not node capability, as it is for CHAIN_BITCOIN_INVALID_PARAMETER: the node serves the
+	// method, for other keys, and a capability refusal ends a request for a method the spec does not
+	// list (relaypolicy).
 	RouterErrorChainSolanaExcludedFromIndex = registerError(&RouterError{
 		Code: 3307, Name: "CHAIN_SOLANA_EXCLUDED_FROM_INDEX", Category: CategoryExternal,
-		Description: "Excluded from account secondary indexes (-32010)", Retryable: false,
-		Class:                spectypes.ErrorClassC2,
+		SubCategory: SubCategoryDataScope,
+		Description: "Excluded from account secondary indexes (-32010)", Retryable: true,
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonMethodOff,
 		WriteAnswerForwarded: true,
+		RequestOrDataAnswer:  true,
 	})
 	RouterErrorChainSolanaSignatureLengthMismatch = registerError(&RouterError{
 		Code: 3308, Name: "CHAIN_SOLANA_SIGNATURE_LENGTH_MISMATCH", Category: CategoryExternal,

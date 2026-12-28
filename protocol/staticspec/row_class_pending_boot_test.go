@@ -88,6 +88,69 @@ func TestStaticSpecLoadRowClassPendingAcceptsOnlyTheClassLessRow(t *testing.T) {
 	}
 }
 
+// excludedFromIndexRowID is lava-specs main's row naming CHAIN_SOLANA_EXCLUDED_FROM_INDEX, Solana's
+// -32010. It gives C2, written while the router declared that.
+const excludedFromIndexRowID = "solana.key_excluded_from_secondary_index"
+
+// MAG-6298 declares Solana's -32010 a feature one node turned off, C3 method_off, and lava-specs
+// main's row still gives C2 until the lava-specs change that follows the router. Booting on lava-specs
+// main's real Solana spec keeps the section for SOLANA and for the chains that import it: no fallback,
+// and the row resolves to the router's own verdict, which another provider is asked after. Without the
+// entry in common.RowClassesPendingInLavaSpecs the row fails §4.1 and the section is dropped whole.
+func TestStaticSpecLoadKeepsSolanasSectionWhoseIndexRowPredatesTheChange(t *testing.T) {
+	for _, chainID := range []string{"SOLANA", "SOLANAT", "SOLANAD"} {
+		t.Run(chainID, func(t *testing.T) {
+			inner, err := chainlib.NewChainParser(spectypes.APIInterfaceJsonRPC)
+			require.NoError(t, err)
+			parser := &recordingParser{ChainParser: inner}
+			report, err := Load(context.Background(), parser, []string{lavaSpecsMainDir},
+				routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceJsonRPC}, "", "")
+			require.NoError(t, err)
+			require.Len(t, parser.set, 1)
+			spec := parser.set[0]
+
+			require.False(t, report.Policy.Fallback(), "the section is kept: reason %q, findings %v", report.Policy.Reason, report.Policy.Findings)
+			require.False(t, spec.Errors.Refused())
+
+			policy := common.NewChainErrorPolicy(chainID, spec.Errors, false)
+			require.NotNil(t, policy)
+			found := false
+			for _, row := range spec.Errors.Rows {
+				if row.ID != excludedFromIndexRowID {
+					continue
+				}
+				found = true
+				require.Equal(t, spectypes.ErrorClassC2, row.Class, "lava-specs main's row still gives C2")
+				verdict := policy.VerdictOf(row)
+				require.Same(t, common.RouterErrorChainSolanaExcludedFromIndex, verdict, "a row naming a registered verdict resolves to the router's own")
+				require.True(t, verdict.Retryable, "another provider is asked, whatever class the row gives")
+			}
+			require.True(t, found, "the row is in the section")
+		})
+	}
+}
+
+// The row may give the class it had or the registered one, and nothing else.
+func TestStaticSpecLoadIndexRowPendingAcceptsTheOldClassAndTheNew(t *testing.T) {
+	const source = `"source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"`
+	for _, tc := range []struct {
+		name, class string
+		fallback    bool
+	}{
+		{"C2: the row predates the change", `"class": "C2", `, false},
+		{"C3 method_off: the registered class", `"class": "C3", "reason": "method_off", `, false},
+		{"C3 not_found", `"class": "C3", "reason": "not_found", `, true},
+		{"no class", ``, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := `{"id": "pol.a", "interface": "jsonrpc", "code": -32010, "error": "CHAIN_SOLANA_EXCLUDED_FROM_INDEX", ` + tc.class + source + `}`
+			report, spec := loadPolicy(t, "POLINDEX", policySpec("POLINDEX", "", `{"schema_version": 1, "rows": [`+row+`]}`))
+			require.Equal(t, tc.fallback, report.Policy.Fallback(), "findings %v", report.Policy.Findings)
+			require.Equal(t, tc.fallback, spec.Errors.Refused())
+		})
+	}
+}
+
 // pendingNotFoundRowIDs are lava-specs main's rows naming NEAR's UNKNOWN_BLOCK and UNKNOWN_CHUNK and
 // Starknet's codes 24 and 29 (lava-specs 966e7f6, near.json and starknet.json, unchanged), by chain.
 // Each gives C3 not_found, written while the router declared that.
