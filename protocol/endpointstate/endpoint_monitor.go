@@ -171,17 +171,16 @@ type EndpointMonitor struct {
 	hashPolling HashPollingReason
 
 	// relayGateFreshness is the maximum age of a relay-harvested tip that still suppresses
-	// a dedicated poll (MAG-2159 Topic B / Pass 2 — the "gate freshness threshold"). A
-	// relay observation younger than this means served traffic kept the tip at most ~one
-	// block stale, so this tick's dedicated poll is redundant and is borrowed instead of
-	// sent upstream (see freshRelayTip / EndpointPoller.relayGate). Always averageBlockTime:
-	// "~one block of staleness" is a property of the CHAIN, so it deliberately does NOT follow
-	// the poll divisor (poll_cadence.go). At the default divisor that is 2x the poll interval,
-	// ample margin to suppress consecutive ticks without flapping; at divisor 1 the margin is
-	// 1x, so an endpoint whose relays arrive around once per block time alternates skip/poll
-	// instead of reliably skipping. That costs one extra poll on a quiet endpoint, never
-	// correctness — the gate reads the RELAY tip's age, and a busy endpoint's tip is far
-	// fresher than either bound.
+	// a dedicated poll (MAG-2159 Topic B / Pass 2 — the "gate freshness threshold"), and of a
+	// peer pod's reading (freshPeerTip). A younger reading makes this tick's dedicated poll
+	// redundant, so it is borrowed instead of sent upstream (see freshRelayTip). The interval at
+	// which a pod publishes its own readings and their TTL are derived from it.
+	//
+	// One averageBlockTime, or the poll interval where that is longer and the operator asked for it
+	// (resolveGateWindow, GateFullIntervalFlagName). At the default divisor one block time is 2x
+	// the poll interval, ample margin to suppress consecutive ticks; at divisor 0.25 it is a
+	// quarter of the interval, so an endpoint is skipped only when a reading happens to land
+	// in the last quarter. That costs polls, never correctness.
 	relayGateFreshness time.Duration
 
 	// peerObservations is the fleet half of the traffic gate (MAG-2981): nil disables it. podID
@@ -270,6 +269,9 @@ type EndpointChainTrackerConfig struct {
 	// four block times. 0 selects DefaultPollDivisor; see poll_cadence.go for the bounds and
 	// for what actually constrains the slow end.
 	PollIntervalDivisor float64
+	// GateFullInterval lets a relay's or another pod's reading replace a poll for a full poll
+	// interval instead of one block time (GateFullIntervalFlagName).
+	GateFullInterval bool
 
 	// EnableForkDetection turns block-hash polling on. Off by default: the tracker then
 	// asks each endpoint only "what is your latest block?" and never fetches a hash. See
@@ -410,8 +412,8 @@ func NewEndpointMonitor(ctx context.Context, config EndpointChainTrackerConfig) 
 		blocksToSave:      blocksToSave,
 		retryMinDelay:     defaultTrackerStartRetryMin,
 		retryMaxDelay:     defaultTrackerStartRetryMax,
-		// One block of tip staleness suppresses a redundant poll (see field doc).
-		relayGateFreshness: avgBlockTime,
+		// How old a relay's or a peer's reading may be and still suppress a poll (see field doc).
+		relayGateFreshness: resolveGateWindow(avgBlockTime, chaintracker.HealthyPollInterval(flatPollInterval), config.GateFullInterval),
 		onFork:             config.OnFork,
 		onNewBlock:         config.OnNewBlock,
 		onFetchError:       config.OnFetchError,
@@ -492,6 +494,8 @@ func NewEndpointMonitor(ctx context.Context, config EndpointChainTrackerConfig) 
 		utils.LogAttr("pollInterval", chaintracker.HealthyPollInterval(flatPollInterval)),
 		utils.LogAttr("flatPollInterval", flatPollInterval),
 		utils.LogAttr("overridden", pollDivisor != DefaultPollDivisor),
+		// How old a relay's or another pod's reading may be and still replace a poll.
+		utils.LogAttr("gateWindow", manager.relayGateFreshness),
 		// The block time and divisor alone ask for a shorter interval than MinPollInterval.
 		utils.LogAttr("floored", float64(avgBlockTime)/pollDivisor < float64(MinPollInterval)),
 	)
@@ -1306,6 +1310,9 @@ func (m *EndpointMonitor) PollInterval() time.Duration {
 	}
 	return chaintracker.HealthyPollInterval(m.flatPollInterval)
 }
+
+// GateWindow is how old a relay's or another pod's reading may be and still replace a poll.
+func (m *EndpointMonitor) GateWindow() time.Duration { return m.relayGateFreshness }
 
 // WorstCaseGapBetweenPolls is the longest a tracker of this monitor can go between two real polls
 // while they succeed. The traffic gate skips a poll while a relay or another pod's poll keeps the

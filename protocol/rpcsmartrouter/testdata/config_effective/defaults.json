@@ -17,6 +17,7 @@
     "cache-max-entry-bytes": 0,
     "cache-timeout": "50ms",
     "cdn-cache-duration": "86400",
+    "chain-tracker-gate-full-interval": false,
     "chain-tracker-idle-after": "0s",
     "chain-tracker-idle-poll-interval": "0s",
     "chain-tracker-park-backups-after": "0s",

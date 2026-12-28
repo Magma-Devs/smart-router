@@ -251,12 +251,23 @@ func (m *EndpointMonitor) localPollHealthy(endpointURL string) bool {
 	return ok && o.ConsecutivePollFailures == 0
 }
 
+// aboveStoredTip reports whether block is higher than the tip this pod holds for the endpoint.
+func (m *EndpointMonitor) aboveStoredTip(endpointURL string, block int64) bool {
+	tip, ok := endpointtip.Default().Get(m.tipKey(endpointURL))
+	return !ok || block > tip.Block
+}
+
 // freshPeerTip is the peer half of the traffic gate. It reports true — and adopts the peer's
 // block into this endpoint's tip under SourcePeer — only when this pod's own last poll of the
 // endpoint succeeded, a live observation exists, it was published by ANOTHER pod, and it is
-// younger than the gate freshness window (the same "~one block of staleness" horizon the relay
-// gate uses). Any error or miss means "poll locally". gen is the tracker's observation
-// generation (see recordPollObservation).
+// inside the gate's window (relayGateFreshness, shared with the relay gate). Any error or miss means
+// "poll locally". gen is the tracker's observation generation (see recordPollObservation).
+//
+// Where the window is wider than a block time (GateFullInterval), the reading must also be above the
+// block this pod holds. Polls are then further apart than blocks, so a healthy endpoint has a higher
+// block at every cycle. A peer reading is no stall evidence (recordPeerObservation): borrowing the same
+// block again and again would hide a stuck node from this pod's head-stall rule. The rule holds at any
+// age, because pods whose cycles run close together exchange readings younger than a block time.
 func (m *EndpointMonitor) freshPeerTip(endpointURL string, gen uint64, now time.Time) (int64, bool) {
 	if m.peerObservations == nil {
 		return 0, false
@@ -281,6 +292,9 @@ func (m *EndpointMonitor) freshPeerTip(endpointURL string, gen uint64, now time.
 		return 0, false
 	}
 	if !found || block <= 0 || podID == m.podID || age > m.relayGateFreshness {
+		return 0, false
+	}
+	if m.relayGateFreshness > m.averageBlockTime && !m.aboveStoredTip(endpointURL, block) {
 		return 0, false
 	}
 	m.recordPeerObservation(endpointURL, gen, block, now.Add(-age))

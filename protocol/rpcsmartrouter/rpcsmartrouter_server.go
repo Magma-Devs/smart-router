@@ -380,6 +380,8 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 		// truncate 0.25 to 0 — which is the "unset" sentinel, so an operator asking for the
 		// largest relief would silently receive the default instead.
 		PollIntervalDivisor: viper.GetFloat64(endpointstate.PollDivisorFlagName),
+		// How long a relay's or another pod's reading replaces a poll; absent is false, one block time.
+		GateFullInterval: viper.GetBool(endpointstate.GateFullIntervalFlagName),
 		// Idle mode (endpointstate/idle.go): pause this chain+interface's dedicated polls once it
 		// has served no client relay for IdleAfter, optionally keeping a slow heartbeat. Both read
 		// from viper for the same reason as the flags above; 0 (absent) is off, the default.
