@@ -70,6 +70,7 @@ func (g *GRPCDirectRPCConnection) invokeTransaction(ctx context.Context, method 
 	protocols.SetUnencryptedHTTP2(true)
 	transport := &http.Transport{
 		Protocols: protocols,
+		HTTP2:     &http.HTTP2Config{MaxReadFrameSize: common.HTTP2MaxReadFrameSize},
 		Proxy:     http.ProxyFromEnvironment,
 		// The dial is the transport's own, reported to the url's observer (rpc_endpoint_connection*).
 		DialContext:        common.ObservedDial((&net.Dialer{}).DialContext),
