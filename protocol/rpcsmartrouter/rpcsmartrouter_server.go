@@ -394,6 +394,8 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 		// Every block a url answered this pod with, polls and relays, into the per-chain tip's
 		// freshness and its bound on a sole voter's jump (MAG-5080).
 		OnAnswer: rpcss.onEndpointAnswer,
+		// The highest block an answer can hold and still count for the head-stall rule (MAG-6848).
+		AnswerCeiling: rpcss.chainState.GetAnswerCeiling,
 		// Each url's head on rpc_endpoint_url_latest_block, on every answered poll (MAG-4204).
 		OnPollBlock: rpcss.onEndpointPollBlock,
 		// Every poll's outcome, for the refusal path: a refused poll is a refusal, a clean one

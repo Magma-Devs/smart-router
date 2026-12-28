@@ -1532,6 +1532,14 @@ nothing to be checked against, and a far-too-high block that comes then becomes 
 the tip is unchecked (`Provisional` in `/debug/chain-state`), or is not fresh, no URL is marked. The
 mark clears once the URL's block goes above the one it was stuck on.
 
+An answer the chain could not have reached does not count as the URL's highest block either. The
+limit is the outlier limit above the checked tip, plus the blocks the chain could have made since the
+tip last moved, at the most. So a URL that once answered a far-too-high block, went back to the real
+head and then froze is marked like any other. Such an answer shows as a `LastAnsweredBlock` above
+`HighestBlockSeen` in `/debug/endpoint-state`. While a URL's last answer is above its highest block,
+the URL is not marked, and one that was out comes back: it may be ahead of a tip that lags. If the
+answer was wrong, the URL is judged on its highest block again from its next answer.
+
 A URL that stands still on the tip's own block cannot hold the tip there while another URL climbs
 far ahead of it. When no majority of the URLs has agreed on a block and the tip has not moved, both
 for 10 average block times and never less than 30 seconds (100 minutes on Bitcoin, 2 minutes on
@@ -1553,8 +1561,8 @@ because a pod start is the same case. That picture needs a person to check the n
 frozen ones out of the config.
 
 When every url of a provider is out, `smartrouter_csm_provider_blocked` reads 1 for it. See
-`/debug/endpoint-state` fields `StateReasons`, `SameBlockCycles`, `HighestBlockSeen`,
-`HighestBlockSince`.
+`/debug/endpoint-state` fields `StateReasons`, `SameBlockCycles`, `LastAnsweredBlock`,
+`HighestBlockSeen`, `HighestBlockSince`.
 
 **Alert on the maximum over a window, not the instant value.** When every provider is blocked
 the failover cascade releases the whole blocked list so the pool has something left to serve
