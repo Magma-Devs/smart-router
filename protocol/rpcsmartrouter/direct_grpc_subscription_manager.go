@@ -822,7 +822,7 @@ func (dgm *DirectGRPCSubscriptionManager) replaceInBackground(hashedParams, meth
 			open, attemptErr = dgm.openStreamOn(ctx, attemptCtx, "", endpoint, methodPath, requestData, nil)
 			if attemptErr != nil {
 				missed.failed(endpoint.Url, attemptErr)
-				dgm.replacementFailed(ctx, endpoint.Url, attemptErr)
+				dgm.replacementFailed(ctx, endpoint.Url, failedOpenFeeds(feed, attemptErr), attemptErr)
 			}
 			return attemptErr
 		})
@@ -1599,6 +1599,25 @@ func refusedFeeds(feed subscriptionFeed, err error) subscriptionFeed {
 		codes.OK, codes.Canceled:
 		return feed
 	case codes.Unimplemented:
+		return subscriptionFeed{method: feed.method}
+	default:
+		return subscriptionFeed{}
+	}
+}
+
+// failedOpenFeeds is refusedFeeds for a replacement of feed that failed with err before its stream
+// opened (openStreamOn). The node's status is not in it yet:
+//
+//   - feed alone, when the method's definition does not read its request: it may read the others'.
+//   - every feed of its method, when the router got no definition of the method, the node having
+//     answered that it has none, or that it serves no reflection, or got one that does not stream. The
+//     url may still open a method whose definition the router holds.
+//   - every feed otherwise: the node was not reached, or the lookup failed or was refused.
+func failedOpenFeeds(feed subscriptionFeed, err error) subscriptionFeed {
+	switch {
+	case errors.Is(err, chainlib.ErrSubscriptionRequestNotValidJSON), errors.Is(err, chainlib.ErrSubscriptionRequestDoesNotDecode):
+		return feed
+	case errors.Is(err, chainlib.ErrSubscriptionMethodNotServerStreaming), routersession.NodeGivesNoDefinition(err):
 		return subscriptionFeed{method: feed.method}
 	default:
 		return subscriptionFeed{}

@@ -338,9 +338,7 @@ func (dwsm *DirectWSSubscriptionManager) EndSubscriptionsOutOfRotation(now time.
 		if urls[url] == nil {
 			urls[url] = make(map[subscriptionFeed]struct{})
 		}
-		// Without its params key: this manager holds a url off for replacements of every feed or none
-		// (replacementFailed), so one answer serves every feed of a method.
-		feed := subscriptionFeed{method: sub.subscribeMethod, xrplAccount: dwsm.rippledConvention() && sub.streams == nil}
+		feed := subscriptionFeed{method: sub.subscribeMethod, params: sub.paramsHash, xrplAccount: dwsm.rippledConvention() && sub.streams == nil}
 		urls[url][feed] = struct{}{}
 		live = append(live, leftRotationSubscription{hashedParams: hashedParams, sub: sub, url: url, feed: feed, isWrite: sub.isWrite})
 		if sub.isWrite {

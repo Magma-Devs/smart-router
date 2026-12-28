@@ -376,7 +376,7 @@ func TestReplacementFailed(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			endpoints := &subscriptionEndpoints{}
-			endpoints.replacementFailed(tt.ctx, url, tt.err)
+			endpoints.replacementFailed(tt.ctx, url, subscriptionFeed{}, tt.err)
 			require.Equal(t, tt.held, endpoints.heldOffForReplacements(url, subscriptionFeed{method: "events", params: "events"}))
 		})
 	}
@@ -502,7 +502,7 @@ func TestGRPCJoin_AStreamsFirstMessageClearsTheReplacementHoldOff(t *testing.T) 
 	strike := func(h *replacementHoldoffHarness) {
 		t.Helper()
 		feed := feedOf(t, h.manager, "h")
-		h.manager.replacementFailed(context.Background(), h.in.Url, errors.New("connection refused"))
+		h.manager.replacementFailed(context.Background(), h.in.Url, subscriptionFeed{}, errors.New("connection refused"))
 		h.manager.holdOffReplacements(h.in.Url, subscriptionFeed{method: feed.method})
 		h.manager.holdOffReplacements(h.in.Url, feed)
 		require.True(t, h.manager.heldOffForReplacements(h.in.Url, feed), "premise: the url is held off")
@@ -612,7 +612,7 @@ func TestReplacementHoldOffsAreNotCountedAsRateLimits(t *testing.T) {
 	require.Equal(t, before+1, recorded(limited), "premise: a rate limit is counted under its url's host")
 
 	endpoints, feed := &subscriptionEndpoints{}, subscriptionFeed{method: "method", params: "params"}
-	endpoints.replacementFailed(context.Background(), refusing, errors.New("connection refused"))
+	endpoints.replacementFailed(context.Background(), refusing, subscriptionFeed{}, errors.New("connection refused"))
 	endpoints.holdOffReplacements(refusing, feed)
 	require.True(t, endpoints.heldOffForReplacements(refusing, feed), "premise: the url is held off")
 	endpoints.replacementAnswered(refusing, feed)
