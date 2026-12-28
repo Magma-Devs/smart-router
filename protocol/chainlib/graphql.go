@@ -531,7 +531,7 @@ func (gcp *GraphQLChainProxy) SendNodeMsg(ctx context.Context, chainMessage Chai
 	// representation — so a non-JSON body did not come from a GraphQL endpoint.
 	if err := gcp.HandleJSONFormatError(reply.RelayReply.Data); err != nil {
 		return nil, utils.FormatError("GraphQL reply is neither a JSON object nor a JSON array of objects", nil,
-			utils.Attribute{Key: "reply.Data", Value: string(reply.RelayReply.Data)},
+			utils.Attribute{Key: "reply.Data", Value: parser.CapStringLen(string(reply.RelayReply.Data))},
 		)
 	}
 

@@ -73,6 +73,7 @@ func (bcp *BaseChainProxy) doHTTP(ctx context.Context, req *http.Request, nodeHe
 	}
 	// here we received a response that can be an error response with Code >300 or code < 200
 	if res.Body != nil {
+		common.BoundInflatedReply(res)
 		defer res.Body.Close()
 	}
 
