@@ -644,7 +644,8 @@ sending.
 
 A router that sees the claim go makes one ordinary lookup and serves what that lookup serves, as a
 hit of the primary tier. With no entry there the claim ran out: the router goes to a provider, and the
-wait is counted as `waited_out`. One that reads `-` goes to a provider, and takes no claim while the mark
+wait is counted as `waited_out`, or as `not_shared` when the claim was already gone at the router's
+first read. One that reads `-` goes to a provider, and takes no claim while the mark
 stays. One whose limit comes goes to a provider and leaves the claim as it is. The requests on a
 router's own process that wait for the request that talks to the store wait in memory, and add no
 store call.
