@@ -142,6 +142,7 @@ func wsClientHeaders(endpoint string, headers map[string]string) (string, http.H
 		header.Add("authorization", "Basic "+b64auth)
 		endpointURL.User = nil
 	}
+	common.SetDefaultUserAgent(header)
 	return endpointURL.String(), header, nil
 }
 

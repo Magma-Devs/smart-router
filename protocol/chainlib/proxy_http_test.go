@@ -10,6 +10,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
+	"github.com/magma-Devs/smart-router/protocol/common"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
@@ -178,6 +179,36 @@ func TestHTTPProxies_ReplyStatusAndHeaders(t *testing.T) {
 			} else {
 				require.Empty(t, reply.RelayReply.Metadata)
 			}
+		})
+	}
+}
+
+// TestHTTPProxies_SendTheRoutersUserAgent: the proxies the router's checks go through name the router
+// to a node, not Go's http client (MAG-6401), unless the message brings a User-Agent of its own.
+func TestHTTPProxies_SendTheRoutersUserAgent(t *testing.T) {
+	for _, tc := range []struct{ name, apiInterface, url, connectionType string }{
+		{"rest", spectypes.APIInterfaceRest, "/cosmos/base/tendermint/v1beta1/blocks/latest", http.MethodGet},
+		{"tendermintrpc uri", spectypes.APIInterfaceTendermintRPC, "status", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			node := &headerRecorder{body: `{"jsonrpc":"2.0","id":1,"result":{}}`}
+			chainParser, chainRouter, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "COSMOSHUB", tc.apiInterface, node.handler(), nil, "../../", nil)
+			require.NoError(t, err)
+			if closeServer != nil {
+				defer closeServer()
+			}
+			for _, headers := range [][]pairingtypes.Metadata{nil, {{Name: "User-Agent", Value: "message/1.0"}}} {
+				chainMessage, err := chainParser.ParseMsg(tc.url, nil, tc.connectionType, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
+				require.NoError(t, err)
+				appendMessageHeaders(t, chainMessage, headers)
+				_, _, _, err = chainRouter.SendNodeMsg(ctx, chainMessage, nil)
+				require.NoError(t, err)
+			}
+			received := node.received()
+			require.Len(t, received, 2)
+			require.Equal(t, []string{common.DefaultUserAgent()}, received[0]["User-Agent"])
+			require.Equal(t, []string{"message/1.0"}, received[1]["User-Agent"])
 		})
 	}
 }

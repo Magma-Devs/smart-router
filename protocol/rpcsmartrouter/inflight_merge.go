@@ -23,7 +23,8 @@ const (
 	mergeHold    = time.Second
 	mergeMaxHold = 30 * time.Second
 	// A flight that shared stays in the table until its cache write returns, and never longer than
-	// the write's own time limit.
+	// the write's own time limit, or than the cache would keep the entry when that is shorter
+	// (lingerOf).
 	mergeLinger = common.CacheWriteTimeout
 	// mergeMaxHeldKeys bounds the keys held at once. Past it a key that ends with nothing is not
 	// held, which costs its next duplicate one wait.
@@ -63,6 +64,7 @@ type mergeFlight struct {
 	closed   bool
 	shared   *mergedEntry // nil when the flight ended with nothing
 	sharedAt time.Time
+	linger   time.Duration // how long after sharedAt the flight answers new arrivals
 	waiters  int
 }
 
@@ -127,7 +129,7 @@ func (m *inflightMerge) join(key mergeKey, leader string, limit time.Duration) (
 			}
 			flight.waiters++
 			return flight, mergeWait
-		case now.Sub(flight.sharedAt) < mergeLinger:
+		case now.Sub(flight.sharedAt) < flight.linger:
 			// Shared, and kept until its cache write returns: the answer is on its way to the
 			// store, where a lookup does not find it yet.
 			return flight, mergeWait
@@ -201,25 +203,25 @@ func (m *inflightMerge) endUnasked(flight *mergeFlight) bool {
 	return true
 }
 
-// share ends flight with entry, which every request waiting on it is answered with. With linger the
-// flight stays in the table, answering new arrivals, until landed is called; without it the flight
-// is gone at once. False when the flight already shared or ended.
-func (m *inflightMerge) share(flight *mergeFlight, entry *mergedEntry, linger bool) bool {
+// share ends flight with entry, which every request waiting on it is answered with. The flight then
+// stays in the table, answering new arrivals, until landed is called and for linger at most; with
+// none it is gone at once. False when the flight already shared or ended.
+func (m *inflightMerge) share(flight *mergeFlight, entry *mergedEntry, linger time.Duration) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if flight.closed {
 		return false
 	}
-	flight.closed, flight.shared, flight.sharedAt = true, entry, m.now()
+	flight.closed, flight.shared, flight.sharedAt, flight.linger = true, entry, m.now(), linger
 	close(flight.done)
 	delete(m.held, flight.key)
-	if !linger && m.flights[flight.key] == flight {
+	if linger <= 0 && m.flights[flight.key] == flight {
 		delete(m.flights, flight.key)
 	}
 	return true
 }
 
-// landed removes a flight that shared with linger: its cache write returned, so from here a lookup
+// landed removes a flight that shared and stayed: its cache write returned, so from here a lookup
 // finds the entry, or the write failed and the next request leads again.
 func (m *inflightMerge) landed(flight *mergeFlight) {
 	m.mu.Lock()

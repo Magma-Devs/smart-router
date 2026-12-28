@@ -1139,9 +1139,9 @@ each request that waited, once, by the `layer` it waited on and how its wait end
 | `ending` | The request |
 | --- | --- |
 | `served` | was answered with the other request's reply and made no provider call. |
-| `not_shared` | waited until the other request ended with a reply the cache does not keep, or with no reply, and then went to a provider. On `layer="store"` also when the other process's claim ended and the store holds no entry: its write failed, or the claim expired first. |
+| `not_shared` | waited until the other request ended with a reply the cache does not keep, or with no reply, and then went to a provider. On `layer="store"` also when the other process's write of the entry failed, and when its claim was already gone, with no entry, at the request's first read of it. |
 | `failed_check` | was not handed the reply, because a lookup would not have served it the stored entry: the reply was taken at a block older than this request's caller has seen. On `layer="store"` it is the lookup itself that did not serve the entry it found. The request then went to a provider. |
-| `waited_out` | waited `--inflight-merge-wait`, or half its own attempt window when that is shorter, and then went to a provider. |
+| `waited_out` | waited until the other request had been out for `--inflight-merge-wait`, or for half its own attempt window when that is shorter, and then went to a provider. On `layer="store"` a wait ends when the other process's claim runs out or at this request's own limit, whichever comes first. The claim lives for that same time from when the other request took it, so a request that came late to it waits for less than the limit. A cache reset that removes the claim is counted here too. A rate that is high says that providers are often slower than the wait. |
 | `cancelled` | was ended by its own caller while it waited. |
 | `store_error` | waited on another router process until a call to the store failed, ran over its budget or was skipped by the backend's breaker, and then went to a provider. `layer="store"` only. |
 

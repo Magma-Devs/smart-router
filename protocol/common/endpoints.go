@@ -534,7 +534,8 @@ type GrpcConfig struct {
 
 	// AllowInsecure permits grpc:// (non-TLS) connections.
 	// Should only be enabled for local development/testing.
-	// Default: false (only grpcs:// allowed)
+	// Default: false (only grpcs://, or grpc:// with auth-config use-tls). A url that needs it and does
+	// not set it is refused at boot (routersession.GRPCConfigRefusals).
 	AllowInsecure bool `yaml:"allow-insecure,omitempty" json:"allow-insecure,omitempty" mapstructure:"allow-insecure"`
 }
 
