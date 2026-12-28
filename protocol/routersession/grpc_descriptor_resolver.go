@@ -1874,6 +1874,14 @@ func NodeSaysNotDescribed(err error) bool {
 	return definitelyNotDescribed(err) && !servesNoReflection(err)
 }
 
+// NodeGivesNoDefinition reports whether err is the router left without a method's definition
+// (ErrNoMethodDescriptor) by the node's own answer: its descriptor source does not describe the method
+// (NodeSaysNotDescribed), or it serves no reflection at all. The node was reached and did not refuse
+// the router. A lookup that failed (a timeout, an unreachable node, a refused key) is neither.
+func NodeGivesNoDefinition(err error) bool {
+	return errors.Is(err, ErrNoMethodDescriptor) && definitelyNotDescribed(err)
+}
+
 // servesNoReflection reports whether err is a node that does not serve reflection: grpcurl's
 // ErrReflectionNotSupported, or an Unimplemented status anywhere in the chain.
 func servesNoReflection(err error) bool {

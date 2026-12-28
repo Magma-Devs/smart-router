@@ -40,6 +40,13 @@ type LookupDetailBackend interface {
 	GetEntryDetailed(ctx context.Context, relayCacheGet *pairingtypes.RelayCacheGet) (reply *pairingtypes.CacheRelayReply, found string, err error)
 }
 
+// EntryLifetimeBackend is implemented by a backend that knows how long it keeps an entry it is given.
+// Optional, as LookupDetailBackend is: the lifetimes behind the gRPC cache-be client are the cache
+// server's own flags, which the client is not told.
+type EntryLifetimeBackend interface {
+	EntryLifetime(cacheSet *pairingtypes.RelayCacheSet) time.Duration
+}
+
 // BackendEndpointReporter is implemented by backends that can name the server
 // that served a cache hit. Optional on purpose: it is a debug affordance, so it
 // stays off the CacheBackend contract and call sites type-assert for it.

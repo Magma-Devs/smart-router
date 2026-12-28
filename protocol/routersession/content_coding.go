@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/valyala/fasthttp"
 )
 
@@ -14,15 +15,12 @@ import (
 var errContentCodingNotDecoded = errors.New("content coding the router does not decode")
 
 // maxDecodedBodyBytes bounds what the router decodes of a node's error body from its
-// Content-Encoding. The bound covers the whole decode, across its codings: every coding's output
-// counts against it, each coding decodes only what the codings decoded before it left, and a body
-// whose decode runs past the bound is one the router cannot decode (the decoder stops one byte past
-// what is left). However many codings a header names, one failed answer's decode produces no more
-// than the bound. 1 MiB is far above the failed answers seen in production, a few KiB at most, and
-// it holds a large batch's array of errors (a thousand elements of about 120 bytes); it is below
-// the 4 MiB a listener decodes of a request's body (fiber.DefaultBodyLimit, chainlib's
-// decodeRequestBody).
-const maxDecodedBodyBytes = 1 << 20
+// Content-Encoding (common.MaxDecodedErrorBodyBytes, which says why 1 MiB). The bound covers the whole
+// decode, across its codings: every coding's output counts against it, each coding decodes only what
+// the codings decoded before it left, and a body whose decode runs past the bound is one the router
+// cannot decode (the decoder stops one byte past what is left). However many codings a header names,
+// one failed answer's decode produces no more than the bound.
+const maxDecodedBodyBytes = common.MaxDecodedErrorBodyBytes
 
 // contentCodings is the content codings header's Content-Encoding names, in the order the upstream
 // applied them: its lines read as one list (RFC 9110 5.3), each coding in lower case, identity and

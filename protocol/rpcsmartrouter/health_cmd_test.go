@@ -270,8 +270,28 @@ direct-rpc:
         grpc-config:
           descriptor-source: "file"
 `)
-	require.Contains(t, logged, "the router will refuse this gRPC node url for its grpc-config")
+	require.Contains(t, logged, "the router will refuse this gRPC node url for its config")
 	require.Contains(t, logged, "descriptor-set-path is required")
+}
+
+// A url with no scheme is refused at boot for it (MAG-6219), and health says so. The probe itself dials
+// a bare host:port, as boot verification does, so its row alone would read healthy.
+func TestCollectHealthProviders_WarnsOfAGRPCNodeURLWithoutAScheme(t *testing.T) {
+	logged := healthConfigWarnings(t, `endpoints:
+  - chain-id: "COSMOSHUB"
+    api-interface: "grpc"
+    network-address: "127.0.0.1:0"
+direct-rpc:
+  - name: "cosmos-grpc"
+    chain-id: "COSMOSHUB"
+    api-interface: "grpc"
+    node-urls:
+      - url: "grpcs://cosmos-grpc.example:443"
+      - url: "cosmos-grpc-bare.example:443"
+`)
+	require.Contains(t, logged, "the router will refuse this gRPC node url for its config")
+	require.Contains(t, logged, "the url needs a grpcs:// scheme")
+	require.NotContains(t, logged, "cosmos-grpc-bare.example", "a log line names the node by its fingerprint")
 }
 
 // A chain every static gRPC url of which has an invalid grpc-config keeps them, as boot keeps them:
@@ -291,7 +311,7 @@ direct-rpc:
         grpc-config:
           descriptor-source: "file"
 `)
-	require.Contains(t, logged, "the router runs this gRPC node url other than its grpc-config reads")
+	require.Contains(t, logged, "the router runs this gRPC node url other than its config reads")
 	require.Contains(t, logged, "fails every request before dialing")
 	require.NotContains(t, logged, "will refuse")
 }
@@ -312,7 +332,7 @@ direct-rpc:
         grpc-config:
           descriptor-source: "hybrid"
 `)
-	require.Contains(t, logged, "the router runs this gRPC node url other than its grpc-config reads")
+	require.Contains(t, logged, "the router runs this gRPC node url other than its config reads")
 	require.Contains(t, logged, "runs as reflection alone")
 	require.NotContains(t, logged, "refuse")
 }

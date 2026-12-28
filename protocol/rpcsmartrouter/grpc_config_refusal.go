@@ -5,7 +5,7 @@ import (
 	"github.com/magma-Devs/smart-router/utils"
 )
 
-// grpcConfigVerdict is what boot does with a config's gRPC grpc-configs (MAG-5134): the node urls
+// grpcConfigVerdict is what boot does with a config's gRPC node urls (MAG-5134): the ones
 // it refuses (routersession.GRPCConfigRefusals), the ones it runs other than their config reads
 // (routersession.GRPCConfigWarnings), and the provider lists left.
 type grpcConfigVerdict struct {
@@ -14,7 +14,7 @@ type grpcConfigVerdict struct {
 	static, backup []*routersession.RPCStaticProviderEndpoint
 }
 
-// decideGRPCConfigs is what boot does with the provider lists' gRPC grpc-configs, without doing it:
+// decideGRPCConfigs is what boot does with the provider lists' gRPC node urls, without doing it:
 // smart-router health reports the same verdict the router boots with. Only a refused url leaves its
 // provider; a provider left with no url is left out. No chain loses every static gRPC url to a
 // refusal (routersession.GRPCConfigRefusals), so every listener the config has still starts.
@@ -38,7 +38,7 @@ func decideGRPCConfigs(static, backup []*routersession.RPCStaticProviderEndpoint
 func refuseGRPCConfigs(static, backup []*routersession.RPCStaticProviderEndpoint) ([]*routersession.RPCStaticProviderEndpoint, []*routersession.RPCStaticProviderEndpoint) {
 	verdict := decideGRPCConfigs(static, backup)
 	for _, warning := range verdict.warnings {
-		utils.FormatWarning("running a gRPC node url other than its grpc-config reads", nil,
+		utils.FormatWarning("running a gRPC node url other than its config reads", nil,
 			utils.LogAttr("chainID", warning.ChainID),
 			utils.LogAttr("provider", warning.Provider),
 			utils.LogAttr("endpoint", warning.Endpoint),
@@ -46,19 +46,19 @@ func refuseGRPCConfigs(static, backup []*routersession.RPCStaticProviderEndpoint
 		)
 	}
 	for _, refusal := range verdict.refusals {
-		utils.FormatError("refusing a gRPC node url for its grpc-config; the chain is served from its other urls", nil,
+		utils.FormatError("refusing a gRPC node url for its config; the chain is served from its other urls", nil,
 			utils.LogAttr("chainID", refusal.ChainID),
 			utils.LogAttr("provider", refusal.Provider),
 			utils.LogAttr("endpoint", refusal.Endpoint),
 			utils.LogAttr("reason", refusal.Reason),
-			utils.LogAttr("hint", "give the url a valid descriptor-source, descriptor-set-path and reflection-timeout"),
+			utils.LogAttr("hint", "give the url a grpc:// or grpcs:// scheme, and its grpc-config a valid descriptor-source, descriptor-set-path and reflection-timeout"),
 		)
 	}
 	return verdict.static, verdict.backup
 }
 
 // bootDirectRPCLists is what boot serves from the configured provider lists: the lists left once the
-// urls whose grpc-config the router cannot run are refused (refuseGRPCConfigs), and every provider
+// gRPC urls the router cannot run as configured are refused (refuseGRPCConfigs), and every provider
 // name as configured. The names are read first, so a router-select-provider name whose provider lost
 // every url to a refusal is unavailable, not unknown (Part I R-Q).
 func bootDirectRPCLists(static, backup []*routersession.RPCStaticProviderEndpoint) (keptStatic, keptBackup []*routersession.RPCStaticProviderEndpoint, names []string) {

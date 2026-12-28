@@ -2,6 +2,8 @@ package core
 
 import (
 	"time"
+
+	relaytypes "github.com/magma-Devs/smart-router/types/relay"
 )
 
 const (
@@ -102,6 +104,16 @@ func (p Policy) ForRelayEntry(finalized, isNodeError bool, averageBlockTime time
 		return p.Finalized
 	}
 	return p.ForChain(averageBlockTime)
+}
+
+// ForSet is the lifetime of the entry relayCacheSet writes: the one its kind has (ForRelayEntry), or
+// the longer one its writer asks for (KeptFor), which a node error is not given.
+func (p Policy) ForSet(relayCacheSet *relaytypes.RelayCacheSet) time.Duration {
+	ttl := p.ForRelayEntry(relayCacheSet.Finalized, relayCacheSet.IsNodeError, time.Duration(relayCacheSet.AverageBlockTime), relayCacheSet.BlockHash)
+	if relayCacheSet.IsNodeError {
+		return ttl
+	}
+	return p.KeptFor(ttl, time.Duration(relayCacheSet.KeepFor))
 }
 
 // KeptFor is the lifetime of an entry the policy gives ttl and whose writer asks for keepFor

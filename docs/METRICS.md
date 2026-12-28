@@ -1003,6 +1003,10 @@ WS and gRPC subscription paths and the per-url chain tracker key the registry by
 keys are reduced to `scheme://host` before they become a label, so a `sum by (provider)`
 shows a tracker's or a subscription's 429s under the host, not the provider name, because node URLs can embed
 API keys in their path or query and a credential must never reach a Prometheus series.
+A url the router holds off for replacement subscriptions alone, after one failed there (MAG-5405), is
+not rate-limited, and neither family counts it: the log shows it, at info (MAG-6835,
+[RATE-LIMIT-HOLDOFF.md](RATE-LIMIT-HOLDOFF.md#metrics)). A replacement the url refused for rate is
+counted, as a client's subscription is.
 
 ```promql
 # upstreams currently tripping their caps
@@ -1135,9 +1139,9 @@ each request that waited, once, by the `layer` it waited on and how its wait end
 | `ending` | The request |
 | --- | --- |
 | `served` | was answered with the other request's reply and made no provider call. |
-| `not_shared` | waited until the other request ended with a reply the cache does not keep, or with no reply, and then went to a provider. On `layer="store"` also when the other process's claim ended and the store holds no entry: its write failed, or the claim expired first. |
+| `not_shared` | waited until the other request ended with a reply the cache does not keep, or with no reply, and then went to a provider. On `layer="store"` also when the other process's write of the entry failed, and when its claim was already gone, with no entry, at the request's first read of it. |
 | `failed_check` | was not handed the reply, because a lookup would not have served it the stored entry: the reply was taken at a block older than this request's caller has seen. On `layer="store"` it is the lookup itself that did not serve the entry it found. The request then went to a provider. |
-| `waited_out` | waited `--inflight-merge-wait`, or half its own attempt window when that is shorter, and then went to a provider. |
+| `waited_out` | waited until the other request had been out for `--inflight-merge-wait`, or for half its own attempt window when that is shorter, and then went to a provider. On `layer="store"` a wait ends when the other process's claim runs out or at this request's own limit, whichever comes first. The claim lives for that same time from when the other request took it, so a request that came late to it waits for less than the limit. A cache reset that removes the claim is counted here too. A rate that is high says that providers are often slower than the wait. |
 | `cancelled` | was ended by its own caller while it waited. |
 | `store_error` | waited on another router process until a call to the store failed, ran over its budget or was skipped by the backend's breaker, and then went to a provider. `layer="store"` only. |
 
@@ -1532,6 +1536,14 @@ nothing to be checked against, and a far-too-high block that comes then becomes 
 the tip is unchecked (`Provisional` in `/debug/chain-state`), or is not fresh, no URL is marked. The
 mark clears once the URL's block goes above the one it was stuck on.
 
+An answer the chain could not have reached does not count as the URL's highest block either. The
+limit is the outlier limit above the checked tip, plus the blocks the chain could have made since the
+tip last moved, at the most. So a URL that once answered a far-too-high block, went back to the real
+head and then froze is marked like any other. Such an answer shows as a `LastAnsweredBlock` above
+`HighestBlockSeen` in `/debug/endpoint-state`. While a URL's last answer is above its highest block,
+the URL is not marked, and one that was out comes back: it may be ahead of a tip that lags. If the
+answer was wrong, the URL is judged on its highest block again from its next answer.
+
 A URL that stands still on the tip's own block cannot hold the tip there while another URL climbs
 far ahead of it. When no majority of the URLs has agreed on a block and the tip has not moved, both
 for 10 average block times and never less than 30 seconds (100 minutes on Bitcoin, 2 minutes on
@@ -1553,8 +1565,8 @@ because a pod start is the same case. That picture needs a person to check the n
 frozen ones out of the config.
 
 When every url of a provider is out, `smartrouter_csm_provider_blocked` reads 1 for it. See
-`/debug/endpoint-state` fields `StateReasons`, `SameBlockCycles`, `HighestBlockSeen`,
-`HighestBlockSince`.
+`/debug/endpoint-state` fields `StateReasons`, `SameBlockCycles`, `LastAnsweredBlock`,
+`HighestBlockSeen`, `HighestBlockSince`.
 
 **Alert on the maximum over a window, not the instant value.** When every provider is blocked
 the failover cascade releases the whole blocked list so the pool has something left to serve

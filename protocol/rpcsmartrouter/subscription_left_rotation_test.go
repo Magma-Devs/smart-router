@@ -36,6 +36,7 @@ const leftRotationTestGrace = 72 * time.Second
 // client ended with no such url left would be placed back on the url it just left.
 func TestLeftRotationForAnother(t *testing.T) {
 	const inRotation, headStalled, switchedOff = inRotationRank, 1, 2
+	thisFeed := subscriptionFeed{method: "this-method", params: "this-feed"}
 
 	scenarios := []struct {
 		name string
@@ -51,6 +52,9 @@ func TestLeftRotationForAnother(t *testing.T) {
 		// heldOffForReplacements names the endpoints held off for replacements after one failed
 		// there (replacementHoldoff).
 		heldOffForReplacements []string
+		// endedReplacement names the endpoints that just ended replacements, with the feeds each end
+		// spoke for (holdOffReplacements). The live subscription is to thisFeed.
+		endedReplacement map[string][]subscriptionFeed
 		// url is the endpoint the live subscription is on.
 		url  string
 		want bool
@@ -110,6 +114,28 @@ func TestLeftRotationForAnother(t *testing.T) {
 			url:                    "primary-1",
 		},
 		{
+			name:             "out of rotation while the only url in rotation just ended this feed's replacement",
+			ranks:            map[string]int{"primary-1": switchedOff, "primary-2": inRotation, "backup-1": switchedOff},
+			endedReplacement: map[string][]subscriptionFeed{"primary-2": {thisFeed}},
+			url:              "primary-1",
+		},
+		{
+			name:             "out of rotation while the only url in rotation just said it does not offer this feed's method",
+			ranks:            map[string]int{"primary-1": switchedOff, "primary-2": inRotation, "backup-1": switchedOff},
+			endedReplacement: map[string][]subscriptionFeed{"primary-2": {{method: thisFeed.method}}},
+			url:              "primary-1",
+		},
+		{
+			// The node did not serve those feeds, nor that method. It may serve this one. Several of
+			// them, since the registry holds a provider off once two of its urls are.
+			name:  "out of rotation while the only url in rotation just ended other feeds' replacements",
+			ranks: map[string]int{"primary-1": switchedOff, "primary-2": inRotation, "backup-1": switchedOff},
+			endedReplacement: map[string][]subscriptionFeed{"primary-2": {
+				{method: thisFeed.method, params: "another-feed"}, {method: thisFeed.method, params: "a-third-feed"}, {method: "another-method"},
+			}},
+			url: "primary-1", want: true,
+		},
+		{
 			name:     "out of rotation while one url in rotation refuses and another takes it",
 			ranks:    map[string]int{"primary-1": switchedOff, "primary-2": inRotation, "backup-1": inRotation},
 			refusing: []string{"primary-2"},
@@ -143,6 +169,11 @@ func TestLeftRotationForAnother(t *testing.T) {
 				for _, name := range scenario.heldOffForReplacements {
 					cascade.endpoints.replacementHoldoffs().RecordRateLimit(manager.url(name), manager.url(name), 0)
 				}
+				for name, feeds := range scenario.endedReplacement {
+					for _, feed := range feeds {
+						cascade.endpoints.holdOffReplacements(manager.url(name), feed)
+					}
+				}
 				named := func(names []string) func(url string) bool {
 					return func(url string) bool {
 						return slices.ContainsFunc(names, func(name string) bool { return manager.url(name) == url })
@@ -156,7 +187,7 @@ func TestLeftRotationForAnother(t *testing.T) {
 					cascade.endpoints.refusing = func(_ context.Context, url string) bool { return refusing(url) }
 				}
 
-				assert.Equal(t, scenario.want, cascade.endpoints.leftRotationForAnother(manager.url(scenario.url), subscriptionFeed{}))
+				assert.Equal(t, scenario.want, cascade.endpoints.leftRotationForAnother(manager.url(scenario.url), thisFeed))
 			})
 		}
 	}
