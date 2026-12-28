@@ -180,6 +180,7 @@ const (
 	CacheWriteSkipNeverCache         = "never_cache"
 	CacheWriteSkipForceRefresh       = "force_refresh"
 	CacheWriteSkipNodePin            = "node_pin"
+	CacheWriteSkipNodeExclusion      = "node_exclusion"
 	CacheWriteSkipNodeError          = "node_error"
 	CacheWriteSkipFailedBatchElement = "failed_batch_element"
 	CacheWriteSkipNotFoundAnswer     = "not_found_answer"
@@ -201,7 +202,7 @@ const (
 // CacheWriteSkipReasons lists the enum above.
 var CacheWriteSkipReasons = []string{
 	CacheWriteSkipUnverifiedURL, CacheWriteSkipDegradedExtension, CacheWriteSkipCompareField, CacheWriteSkipStateful, CacheWriteSkipNodeBound,
-	CacheWriteSkipNeverCache, CacheWriteSkipForceRefresh, CacheWriteSkipNodePin, CacheWriteSkipNodeError,
+	CacheWriteSkipNeverCache, CacheWriteSkipForceRefresh, CacheWriteSkipNodePin, CacheWriteSkipNodeExclusion, CacheWriteSkipNodeError,
 	CacheWriteSkipFailedBatchElement, CacheWriteSkipNotFoundAnswer, CacheWriteSkipNeverCachedAnswer,
 	CacheWriteSkipNoReply, CacheWriteSkipNoBlock, CacheWriteSkipStatus, CacheWriteSkipSize,
 	CacheWriteSkipEmptyResult, CacheWriteSkipNoAnswerForBlock, CacheWriteSkipGraphQLNotClean,

@@ -62,8 +62,8 @@ func postResetScoresRouter(mux http.Handler) *httptest.ResponseRecorder {
 	return rr
 }
 
-// TestDebugTimeWarp_SmartRouter_OffsetBoundaryValidation mirrors the rpcconsumer boundary
-// test for rpcsmartrouter — the handler is a verbatim copy and must enforce the same ceiling.
+// TestDebugTimeWarp_SmartRouter_OffsetBoundaryValidation: the handler takes an offset up to its
+// ceiling and refuses one past it.
 func TestDebugTimeWarp_SmartRouter_OffsetBoundaryValidation(t *testing.T) {
 	cases := []struct {
 		name           string

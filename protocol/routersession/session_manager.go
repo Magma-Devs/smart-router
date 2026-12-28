@@ -1264,16 +1264,28 @@ func (csm *SessionManager) providerLacksURLForMethod(address string, addon strin
 }
 
 // selectedProviderLacksURLForMethod reports whether the provider a router-select-provider header names
-// has no url for relayRoute's method in its config. The name is resolved as selection resolves it
-// (resolveSelectedProviderAddress, among the providers serving the add-on and extensions). A name
-// that matches no such provider, or more than one, is left to selection's own refusal.
+// has no url for relayRoute's method in its config. The name is resolved by the function selection
+// resolves a header with (resolveHeaderProviderLocked), among the primaries and the unblocked backups
+// serving the add-on and extensions (MAG-6802). A name selection would refuse is left to selection's
+// own refusal, so allow-retry never drops it and sends the request to the rest of the pool: a name
+// that matches no such provider or more than one, an exact name whose provider cannot take the
+// request, and a third spelling of a primary and a backup.
 func (csm *SessionManager) selectedProviderLacksURLForMethod(ctx context.Context, selectedProvider string, addon string, extensions []string, relayRoute *RelayRoute) bool {
 	if relayRoute.method() == "" {
 		return false
 	}
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
-	address, ambiguous := resolveSelectedProviderAddress(selectedProvider, csm.getValidAddresses(addon, extensions, ctx))
+	candidates := slices.Clone(csm.getValidAddresses(addon, extensions, ctx))
+	for backupAddress, backup := range csm.backupProviders {
+		if _, blocked := csm.blockedBackupProviders[backupAddress]; blocked {
+			continue
+		}
+		if backup.IsSupportingAddon(addon) && backup.IsSupportingExtensions(extensions, ctx) {
+			candidates = append(candidates, backupAddress)
+		}
+	}
+	address, ambiguous := csm.resolveHeaderProviderLocked(selectedProvider, candidates)
 	if address == "" || len(ambiguous) > 0 {
 		return false
 	}
@@ -1924,6 +1936,18 @@ func (csm *SessionManager) releaseCouldServeThisRequest(ignored map[string]struc
 	}
 
 	if selectedProvider != "" {
+		// A name that spells a backup exactly is that backup's (MAG-6802), and a release brings back
+		// primaries only: it cannot serve a pin on a blocked backup, and must not release the
+		// primary whose name differs from it only in case.
+		if _, backup := csm.backupProviders[selectedProvider]; backup {
+			return "", false
+		}
+		// A name that spells no provider exactly and matches one in each tier by case is refused by
+		// selection as matching more than one, so a release cannot serve it either: without this the
+		// primary of the two was released and answered.
+		if len(csm.caseTwinsAcrossTiersLocked(selectedProvider)) > 0 {
+			return "", false
+		}
 		// A release refills the pool with the capable pairing addresses, so resolve the pin against
 		// those, the way getValidProviderAddresses will resolve it once the pool is back. An exact
 		// spelling wins and a single case-insensitive match is accepted. A name that is not there,
@@ -2173,7 +2197,8 @@ func (csm *SessionManager) getSessionWithProviderOrError(ctx context.Context, wa
 			utils.FormatDebug("Successfully got session from blocked providers", utils.LogAttr("GUID", ctx))
 		} else if errors.Is(err, SelectedProviderUnavailableError) {
 			// A pinned request must never fall through to a provider the caller did not ask for, so
-			// neither the backup tier nor the blocked-provider walk applies here. But an empty pool
+			// neither the backup tier nor the blocked-provider walk applies here (a header naming a
+			// usable backup was served by it in selection, MAG-6802). But an empty pool
 			// still has to give the pinned provider back, as the old top-of-GetSessions reset did:
 			// without this, router-select-provider stops resolving the moment every provider is
 			// blocked, even though the pinned provider is sitting in that blocked list. Only that
@@ -2210,7 +2235,7 @@ type GetSessionsOptions struct {
 	// when it could not. Unlike a header pin it is the router's preference rather than the caller's
 	// demand: it never fails a request, never releases the blocked list, never outranks the caller's
 	// router-select-provider or router-stickiness, and is ignored under a group-diversity policy. It may
-	// name a backup, which a header pin cannot reach. Read-your-writes pins use it (MAG-4032).
+	// name a backup, as a header pin may (MAG-6802). Read-your-writes pins use it (MAG-4032).
 	PreferredProvider string
 	// MinGroups > 1 makes selection fan out across at least this many distinct provider groups so a
 	// group-diversity cross-validation policy can be satisfied. Default 0/1 means group-blind selection.
@@ -2352,6 +2377,12 @@ func (csm *SessionManager) GetSessions(ctx context.Context, wantedProviderNumber
 		selectedProvider = ""
 	}
 
+	// Read here, after the allow-retry drop above and before a sticky claim below can fill
+	// selectedProvider: a value still set at this point is the caller's own header. A claim only
+	// resolves when it is empty, also behind a header the drop above removed, so a claim is never
+	// taken for a header (MAG-6802).
+	selectedByHeader := selectedProvider != ""
+
 	// Cross-pod stickiness resolves BEFORE any lock is taken, because it may call the fleet
 	// store and no network round trip may happen while csm.lock is held.
 	//
@@ -2449,6 +2480,7 @@ func (csm *SessionManager) GetSessions(ctx context.Context, wantedProviderNumber
 		triedByThisRequest: maps.Clone(initUnwantedProviders),
 		currentEpoch:       csm.atomicReadCurrentEpoch(),
 		crossValidation:    len(opts) > 0 && opts[0].CrossValidation,
+		selectedByHeader:   selectedByHeader,
 	}
 	if len(opts) > 0 {
 		tempIgnoredProviders.requiredBlock = opts[0].RequiredBlock
@@ -2959,6 +2991,65 @@ func (csm *SessionManager) providerByAddress(address string) *ProviderSessions {
 	return csm.backupProviders[address]
 }
 
+// resolveHeaderProviderLocked resolves the name a router-select-provider header carries to one of
+// candidates, the providers that can take the request. Selection and the allow-retry method check
+// both call it, so the two cannot disagree on which provider a header names (MAG-6802). It is
+// resolveSelectedProviderAddress with two rules on top:
+//
+//   - A name that spells a provider of this router exactly is that provider or nothing. When that
+//     provider is not among candidates (it is blocked, or lacks the add-on or the method), a provider
+//     whose name differs from it only in case, a primary or a backup, is not the one the caller asked
+//     for: the name resolves to nothing, and is not folded. This holds for two primaries with such
+//     names too, where the other one used to answer.
+//   - A name that spells no provider exactly and matches one in each tier by case is returned as
+//     ambiguous, whatever their state. candidates leave out a provider that cannot take the request,
+//     so with one of the two blocked the other would be the only match and would answer: the node
+//     that answers would follow which one is healthy.
+//
+// csm must be rlocked here.
+func (csm *SessionManager) resolveHeaderProviderLocked(name string, candidates []string) (address string, ambiguous []string) {
+	address, ambiguous = resolveSelectedProviderAddress(name, candidates)
+	if address != name && csm.providerByAddress(name) != nil {
+		return "", nil
+	}
+	if twins := csm.caseTwinsAcrossTiersLocked(name); len(twins) > 0 {
+		return "", twins
+	}
+	return address, ambiguous
+}
+
+// caseTwinsAcrossTiersLocked returns the providers whose names equal name ignoring case, sorted, when
+// name spells none of them exactly and they are spread over both tiers: at least one primary and at
+// least one backup. Every provider of the route counts, blocked or not, so the answer does not move
+// with their health (MAG-6802). It returns nil otherwise, also for names that differ only in case
+// inside one tier, which resolveSelectedProviderAddress judges among the providers that can take the
+// request, as before.
+//
+// csm must be rlocked here.
+func (csm *SessionManager) caseTwinsAcrossTiersLocked(name string) []string {
+	if csm.providerByAddress(name) != nil {
+		return nil
+	}
+	var twins []string
+	primaries := 0
+	for address := range csm.pairing {
+		if strings.EqualFold(address, name) {
+			twins = append(twins, address)
+			primaries++
+		}
+	}
+	for address := range csm.backupProviders {
+		if strings.EqualFold(address, name) {
+			twins = append(twins, address)
+		}
+	}
+	if primaries == 0 || primaries == len(twins) {
+		return nil
+	}
+	sort.Strings(twins)
+	return twins
+}
+
 // SetConfiguredProviderNames records every provider name in the router's config, on any chain or
 // interface, primary and backup, healthy or not. csm.pairing and csm.backupProviders hold only this
 // route's providers that passed verification, so they cannot tell a name that is not configured at
@@ -3206,7 +3297,7 @@ func (csm *SessionManager) filterRateLimitedProviders(ctx context.Context, valid
 // to every address returned, so a write selected here is broadcast to all of them. The selection's
 // "Choosing providers" line goes to choices (providerChoices.record).
 func (csm *SessionManager) getValidProviderAddresses(ctx context.Context, wantedProviders int, ignoredProvidersList map[string]struct{}, triedByThisRequest map[string]struct{}, cu uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32, stickiness string, selectedProvider string, choices *providerChoices) (addresses []string, err error) {
-	return csm.selectProviderAddresses(ctx, wantedProviders, ignoredProvidersList, triedByThisRequest, cu, requestedBlock, addon, extensions, relayRoute, stateful, stickiness, selectedProvider, false, choices)
+	return csm.selectProviderAddresses(ctx, wantedProviders, ignoredProvidersList, triedByThisRequest, cu, requestedBlock, addon, extensions, relayRoute, stateful, stickiness, selectedProvider, false, false, choices)
 }
 
 // providerChoice is one "Choosing providers" line: what a selection chose among, copied while
@@ -3273,7 +3364,11 @@ func writeChoosingProviders(ctx context.Context, choice providerChoice) {
 // pickOne is not wantedProviders == 1: the refill in getValidProviderSessions passes 1
 // for a broadcast too, and a broadcast ignores wantedProviders, so the refill of a write must still
 // skip the hold-off.
-func (csm *SessionManager) selectProviderAddresses(ctx context.Context, wantedProviders int, ignoredProvidersList map[string]struct{}, triedByThisRequest map[string]struct{}, cu uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32, stickiness string, selectedProvider string, pickOne bool, choices *providerChoices) (addresses []string, err error) {
+//
+// selectedByHeader says selectedProvider is the caller's own router-select-provider name, which may
+// resolve to a backup provider, and not a sticky claim carried in the same value, which may not
+// (MAG-6802).
+func (csm *SessionManager) selectProviderAddresses(ctx context.Context, wantedProviders int, ignoredProvidersList map[string]struct{}, triedByThisRequest map[string]struct{}, cu uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32, stickiness string, selectedProvider string, selectedByHeader bool, pickOne bool, choices *providerChoices) (addresses []string, err error) {
 	// cs.Lock must be Rlocked here.
 	ignoredProvidersListLength := len(ignoredProvidersList)
 	// A provider with no url the request's method may take by its configuration cannot serve it, as
@@ -3288,7 +3383,29 @@ func (csm *SessionManager) selectProviderAddresses(ctx context.Context, wantedPr
 	if selectedProvider != "" {
 		// Resolve to the router's own spelling first, so every check below — and everything
 		// downstream — keys on the canonical address rather than on what the header said.
-		providerAddress, ambiguous := resolveSelectedProviderAddress(selectedProvider, validAddresses)
+		//
+		// A name the caller's own router-select-provider header carries is resolved among the
+		// primaries and the backups that can take this request, as one list (MAG-6802): a backup is
+		// reachable by name while the primaries are healthy, and names that differ only in case are
+		// told apart across both tiers. A blocked backup is not in the list, so a header naming it
+		// is refused as unavailable and the backup stays blocked. A sticky claim under
+		// --shared-state travels in selectedProvider too, and it only ever names a primary: it is
+		// resolved among the primaries alone, so a claim whose primary is blocked here cannot land
+		// on a backup whose name differs from it only in case.
+		pinCandidates := validAddresses
+		if selectedByHeader {
+			pinCandidates = append(slices.Clone(validAddresses), csm.eligibleBackupAddresses(addon, extensions, relayRoute, nil, ctx)...)
+		}
+		var providerAddress string
+		var ambiguous []string
+		if selectedByHeader {
+			// A header gets two more rules than a claim (resolveHeaderProviderLocked): an exact name is
+			// that provider or a refusal, and a third spelling of a primary and a backup is refused
+			// whatever their state.
+			providerAddress, ambiguous = csm.resolveHeaderProviderLocked(selectedProvider, pinCandidates)
+		} else {
+			providerAddress, ambiguous = resolveSelectedProviderAddress(selectedProvider, pinCandidates)
+		}
 
 		if len(ambiguous) > 0 {
 			// Providers whose names differ only in case, and a header matching none of them
@@ -3325,7 +3442,7 @@ func (csm *SessionManager) selectProviderAddresses(ctx context.Context, wantedPr
 				sentence,
 				SelectedProviderUnavailableError,
 				utils.LogAttr("selectedProvider", selectedProvider),
-				utils.LogAttr("validProviders", validAddresses),
+				utils.LogAttr("validProviders", pinCandidates),
 				utils.LogAttr("addon", addon),
 				utils.LogAttr("extensions", extensions),
 				utils.LogAttr("GUID", ctx),
@@ -3982,7 +4099,7 @@ func (csm *SessionManager) getValidProviderSessions(ctx context.Context, wantedP
 				utils.LogAttr("GUID", ctx),
 			)
 		}
-		providerAddresses, err = csm.getValidProviderAddresses(ctx, wantedProviderNumber, ignoredProviders.providers, ignoredProviders.triedByThisRequest, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful, stickiness, selectedProvider, &choices)
+		providerAddresses, err = csm.selectProviderAddresses(ctx, wantedProviderNumber, ignoredProviders.providers, ignoredProviders.triedByThisRequest, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful, stickiness, selectedProvider, ignoredProviders.selectedByHeader, false, &choices)
 		if err != nil {
 			utils.FormatDebug(csm.rpcEndpoint.ChainID+" could not get a provider addresses", utils.LogAttr("error", err), utils.LogAttr("GUID", ctx))
 			return nil, err
@@ -4053,7 +4170,7 @@ func (csm *SessionManager) getValidProviderSessions(ctx context.Context, wantedP
 		// Carrying it through routes the refill into the "selected provider already failed in
 		// this request" guard, so the request fails instead — which is what pinning means. The
 		// first fetch above has always passed it; only this one did not.
-		providerAddresses, err = csm.getValidProviderAddresses(ctx, 1, ignoredProviders.providers, ignoredProviders.triedByThisRequest, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful, stickiness, selectedProvider, &choices)
+		providerAddresses, err = csm.selectProviderAddresses(ctx, 1, ignoredProviders.providers, ignoredProviders.triedByThisRequest, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful, stickiness, selectedProvider, ignoredProviders.selectedByHeader, false, &choices)
 
 		// If error exists but we have providers, return them
 		if err != nil && len(sessionWithProviderMap) != 0 {
@@ -4748,7 +4865,6 @@ func (csm *SessionManager) OnSessionDone(
 	latestServicedBlock int64,
 	specComputeUnits uint64,
 	currentLatency time.Duration,
-	expectedLatency time.Duration,
 	syncGap int64,
 	numOfProviders int,
 	providersCount uint64,
@@ -4802,7 +4918,7 @@ func (csm *SessionManager) OnSessionDone(
 	session.ConsecutiveErrors = []error{}
 	session.LatestBlock = latestServicedBlock // update latest serviced block
 	// calculate QoS - syncGap is the difference between expected and actual block height (0 if not tracked)
-	csm.qosManager.CalculateQoS(csm.atomicReadCurrentEpoch(), session.SessionId, session.Parent.PublicAddress, currentLatency, expectedLatency, syncGap, numOfProviders, int64(providersCount))
+	csm.qosManager.CalculateQoS(csm.atomicReadCurrentEpoch(), session.SessionId, session.Parent.PublicAddress, syncGap, numOfProviders, int64(providersCount))
 	if !isHangingApi {
 		// Append relay data only for non-hanging apis. Two composed fixes:
 		//
@@ -5541,7 +5657,7 @@ func (csm *SessionManager) stickyCandidate(ctx context.Context, cuNeededForSessi
 	}
 	// A single pick even for a write: the claim pins the whole session to the first address, so it
 	// is chosen among providers the hold-off is not holding off, as a read's provider is.
-	addresses, err := csm.selectProviderAddresses(ctx, 1, outOfRotation, nil, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful, "", "", true, &choices)
+	addresses, err := csm.selectProviderAddresses(ctx, 1, outOfRotation, nil, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful, "", "", false, true, &choices)
 	if err != nil {
 		return "", err
 	}

@@ -80,13 +80,12 @@ import (
 // [4] A write's own reply is built where the write is judged (rpcsmartrouter's writeOutcomeReply)
 // and forwarded as an answer; this row is the listener's fallback for one that reaches it bare.
 // [5] A block of every provider the request could be sent to is no refused request: Part I R-C and
-// R-Q read it as a provider that cannot be asked, PROVIDER_UNAVAILABLE, not_sent on a write (Part I,
-// "lava-providers-block blocks every provider the request could be sent to ... PROVIDER_UNAVAILABLE
-// (not_sent on a write)"). A write gets the router's 200 not-sent write reply, which the write path
-// builds with this code; a read gets this row's reply, at the status the pin's PROVIDER_UNAVAILABLE
-// gets, [3]: R-C names no status for it, and its list of statuses (400, 405, 429, 503, 504, 502, 500)
-// has no row for it. REST answers the block with 400 REQUEST_REFUSED instead: that is #919's merged
-// behaviour (ticket 5255), not one of the questions Avi decided on it, and it differs from R-C.
+// R-Q read it as a provider that cannot be asked, PROVIDER_UNAVAILABLE, not_sent on a write. A write
+// gets the router's 200 not-sent write reply, which the write path builds with this code; a read gets
+// this row's reply, at the status the pin's PROVIDER_UNAVAILABLE gets, [3]: R-C names no status for
+// it, and its list of statuses (400, 405, 429, 503, 504, 502, 500) has no row for it. REST answers the
+// block with 400 REQUEST_REFUSED instead: that is #919's merged behaviour (ticket 5255), not
+// one of the questions Avi decided on it, and it differs from R-C.
 //
 // Every other reply of the router's own, one that answers a request it relayed, answers each
 // request of a batch that has an id, under that id, in the batch's order (jsonRPCReplyTo). A
@@ -525,8 +524,8 @@ const everyProviderThrottledMessage = "Every provider asked is rate-limiting req
 //     5), whose clients read the error object;
 //   - the relay's verdict that every provider asked refused the request for rate, when none sent back
 //     an answer to forward (RelayProcessor's buildFailureResult puts 429 on such a result: a 429 on a
-//     WebSocket handshake), keeps its 429, as a forwarded 429 does (Part I client contract, "A 429,
-//     401, 402 or 403 with Lava-Provider-Address"), with NO_PROVIDER_ANSWER beside it: the router's
+//     WebSocket handshake), keeps its 429, as a forwarded 429 does (Part I client contract: a 429,
+//     401, 402 or 403 with Router-Provider-Address), with NO_PROVIDER_ANSWER beside it: the router's
 //     own 429 code, CLIENT_RATE_LIMITED, is for its own per-client limit alone (decided 22 Oct, Q30);
 //   - a router-providers-block that excludes every provider the request could be sent to is
 //     PROVIDER_UNAVAILABLE (table note [5]), where REST refuses it.
