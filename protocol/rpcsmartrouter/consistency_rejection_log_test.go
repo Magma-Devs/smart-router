@@ -31,9 +31,9 @@ func TestConsistencyRejectionLine(t *testing.T) {
 
 	endpoint := &routersession.Endpoint{NetworkAddress: "http://behind:8545"}
 	seedEndpointTip("ETH1", "jsonrpc", "http://behind:8545", 700)
-	sessions := routersession.ConsumerSessionsMap{
+	sessions := routersession.SessionsMap{
 		"provider@behind": &routersession.SessionInfo{
-			Session: &routersession.SingleConsumerSession{
+			Session: &routersession.SingleSession{
 				Connection: &routersession.DirectRPCSessionConnection{Endpoint: endpoint},
 			},
 		},
@@ -46,7 +46,7 @@ func TestConsistencyRejectionLine(t *testing.T) {
 	protocolMsg := &MockProtocolMessage{
 		api:            &spectypes.Api{Name: "eth_getBalance"},
 		requestedBlock: spectypes.LATEST_BLOCK,
-		userData:       common.UserData{DappId: "test", ConsumerIp: "1.2.3.4"},
+		userData:       common.UserData{DappId: "test", ClientIp: "1.2.3.4"},
 	}
 
 	_, failed, err := rpcss.filterEndpointsByConsistency(context.Background(), sessions, protocolMsg)

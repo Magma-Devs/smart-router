@@ -13,14 +13,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// hitCountingCache answers every lookup with a hit and counts the lookups and the writes. It serves
-// as the primary (CacheBackend) or the secondary (CacheReader).
-type hitCountingCache struct{ gets, sets atomic.Int64 }
+// hitCountingCache answers every lookup with a hit, or with nothing when empty, and counts the lookups
+// and the writes. It serves as the primary (CacheBackend) or the secondary (CacheReader).
+type hitCountingCache struct {
+	gets, sets atomic.Int64
+	// empty makes every lookup find nothing.
+	empty bool
+}
 
 func (c *hitCountingCache) CacheActive() bool { return true }
 
 func (c *hitCountingCache) GetEntry(context.Context, *pairingtypes.RelayCacheGet) (*pairingtypes.CacheRelayReply, error) {
 	c.gets.Add(1)
+	if c.empty {
+		return &pairingtypes.CacheRelayReply{}, nil
+	}
 	return &pairingtypes.CacheRelayReply{Reply: &pairingtypes.RelayReply{Data: []byte(`{"jsonrpc":"2.0","id":1,"result":"0xcac4e"}`)}}, nil
 }
 
@@ -39,7 +46,7 @@ func (c *hitCountingCache) Close() error { return nil }
 func TestCacheIsReadAtEveryLogLevel(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	chainParser := ethJsonRPCParser(t)
 	t.Cleanup(func() { utils.SetGlobalLoggingLevel("debug") }) // utils' package default

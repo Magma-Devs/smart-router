@@ -123,7 +123,7 @@ func TestMayHaveReachedNodeClassification(t *testing.T) {
 // It also guards the redaction step: that function runs every client-facing error through
 // RedactSecrets, and a message mangled there would reach the customer mangled.
 func TestUnknownWriteOutcomeReachesTheClientVerbatim(t *testing.T) {
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 
 	envelope := logger.GetUniqueGuidResponseForError(errUnknownWriteOutcome, "1234567890")

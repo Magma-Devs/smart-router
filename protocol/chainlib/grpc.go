@@ -49,7 +49,7 @@ type GrpcNodeErrorResponse = routersession.GRPCNodeErrorResponse
 type GrpcChainParser struct {
 	BaseChainParser
 
-	// codecMu orders the writes of registry and codec (setupForConsumer, setupForProvider) against
+	// codecMu orders the writes of registry and codec (setupForListener, setupForProvider) against
 	// their reads: the chain's verification retry loop can clone the parser (cloneForValidation)
 	// while its listener is still setting it up, as soon as the chain's store gains a definition a
 	// held url lacked (MAG-5134).
@@ -216,11 +216,11 @@ func (apip *GrpcChainParser) methodListed(method string) bool {
 	return ok
 }
 
-// setupForConsumer builds the listener's registry for block parsing on the router's
+// setupForListener builds the listener's registry for block parsing on the router's
 // upstream reflection snapshots. It never relays reflection: the relay path refuses
 // it as a streaming method (MAG-4217). Without a source no descriptor resolves, and
 // binary requests parse as NOT_APPLICABLE.
-func (apip *GrpcChainParser) setupForConsumer(reflectionSource grpcproxy.ReflectionSource) {
+func (apip *GrpcChainParser) setupForListener(reflectionSource grpcproxy.ReflectionSource) {
 	apip.setCodecs(dyncodec.NewRegistry(dyncodec.NewSnapshotRemote(reflectionSource)))
 }
 
@@ -307,7 +307,9 @@ func HydrateGrpcResponseParsing(chainMessage ChainMessageForSend, methodDescript
 	if err != nil {
 		return utils.FormatError("HydrateGrpcResponseParsing: failed building descriptor source", err)
 	}
-	_, formatter, err := grpcurl.RequestParserAndFormatter(grpcurl.FormatJSON, descriptorSource, nil, grpcurl.FormatOptions{
+	// Only the formatter is used. grpcurl still builds its request decoder over the reader, and
+	// encoding/json panics on a nil one, so it gets an empty reader.
+	_, formatter, err := grpcurl.RequestParserAndFormatter(grpcurl.FormatJSON, descriptorSource, bytes.NewReader(nil), grpcurl.FormatOptions{
 		EmitJSONDefaultFields: false,
 		IncludeTextSeparator:  false,
 		AllowUnknownFields:    true,
@@ -437,7 +439,7 @@ func NewGrpcChainListener(
 	listenEndpoint *routersession.RPCEndpoint,
 	relaySender RelaySender,
 	healthReporter HealthReporter,
-	rpcConsumerLogs *metrics.RPCConsumerLogs,
+	rpcLogs *metrics.RPCLogs,
 	chainParser ChainParser,
 ) (chainListener *GrpcChainListener) {
 	// Create a new instance of GrpcChainListener
@@ -446,7 +448,7 @@ func NewGrpcChainListener(
 			endpoint:       listenEndpoint,
 			relaySender:    relaySender,
 			healthReporter: healthReporter,
-			logger:         rpcConsumerLogs,
+			logger:         rpcLogs,
 		},
 		chainParser: chainParser.(*GrpcChainParser),
 	}
@@ -469,8 +471,15 @@ func logGrpcRelayReceived(ctx context.Context, method string, headers []pairingt
 	)
 }
 
+// grpcReplyIsServed reports whether result's Data is the method's own reply: the gRPC sender and the
+// cache write that as HTTP 200, and 0 is gRPC's OK. Any other status is the node's gRPC code, and
+// Data is then that status in JSON (GrpcNodeErrorResponse).
+func grpcReplyIsServed(result *common.RelayResult) bool {
+	return result.StatusCode == http.StatusOK || result.StatusCode == int(codes.OK)
+}
+
 // Serve http server for GrpcChainListener
-func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.ConsumerCmdFlags) {
+func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.CmdFlags) {
 	// Guard that the GrpcChainListener instance exists
 	if apil == nil {
 		return
@@ -494,8 +503,8 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 		logGrpcRelayReceived(ctx, method, grpcHeaders)
 		metricsData := metrics.NewRelayAnalytics(dappID, apil.endpoint.ChainID, apiInterface)
 		metricsData.SetProcessingTimestampBeforeRelay(startTime)
-		consumerIp := common.GetIpFromGrpcContext(ctx)
-		relayResult, err := apil.relaySender.SendRelay(ctx, method, string(reqBody), "", dappID, consumerIp, metricsData, grpcHeaders)
+		clientIp := common.GetIpFromGrpcContext(ctx)
+		relayResult, err := apil.relaySender.SendRelay(ctx, method, string(reqBody), "", dappID, clientIp, metricsData, grpcHeaders)
 		relayReply := relayResult.GetReply()
 		apil.logger.AddMetricForGrpc(metricsData, err, &metadataValues)
 
@@ -611,14 +620,17 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 		headersToReply := convertRelayMetaDataToMDMetaData(relayReply.Metadata)
 		trailersToReply := convertRelayMetaDataToMDMetaData(relayReply.Trailers)
 
-		// try checking for node errors.
-		nodeError := &GrpcNodeErrorResponse{}
-		unMarshalingError := json.Unmarshal(relayReply.Data, nodeError)
-		if unMarshalingError == nil {
-			// The node's status as it answered: code, message and details, the router's credentials
-			// withheld (MAG-5129). A node's refusal of the router (PermissionDenied, Unauthenticated)
-			// passes the same way: a node's reply is never rewritten.
-			return nil, headersToReply, trailersToReply, nodeError.Status().Err()
+		// The relay's status says whether Data is the method's reply or a node's error status in JSON.
+		// The bytes cannot: a protobuf reply can read as JSON too (a CosmWasm query's, whose field 1
+		// holds the contract's JSON).
+		if !grpcReplyIsServed(relayResult) {
+			nodeError := &GrpcNodeErrorResponse{}
+			if json.Unmarshal(relayReply.Data, nodeError) == nil {
+				// The node's status as it answered: code, message and details, the router's credentials
+				// withheld (MAG-5129). A node's refusal of the router (PermissionDenied, Unauthenticated)
+				// passes the same way: a node's reply is never rewritten.
+				return nil, headersToReply, trailersToReply, nodeError.Status().Err()
+			}
 		}
 		return relayReply.Data, headersToReply, trailersToReply, nil
 	}
@@ -663,7 +675,7 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 	apil.httpServer = httpServer
 
 	// setup chain parser
-	apil.chainParser.setupForConsumer(reflectionSource)
+	apil.chainParser.setupForListener(reflectionSource)
 	// The address is published once the parser can read a request, so a caller that waits for
 	// it never parses against a registry that is still being built.
 	addr := lis.Addr().String()
@@ -822,7 +834,7 @@ func (apil *GrpcChainListener) unservedCallReason(method string, servesSubscript
 }
 
 // makeStreamRelayCallback builds the gRPC listener's server-streaming entry point
-// (MAG-2643). It mirrors what ConsumerWebsocketManager does for eth_subscribe: parse
+// (MAG-2643). It mirrors what ClientWebsocketManager does for eth_subscribe: parse
 // the request, recognise it as a subscription, start (or join) the upstream stream,
 // and hand back the per-client channel — except the client connection here is the
 // gRPC stream itself, which grpcproxy holds open and pumps.
@@ -835,10 +847,10 @@ func (apil *GrpcChainListener) makeStreamRelayCallback(subscriptionManager GRPCS
 		metadataValues, _ := metadata.FromIncomingContext(ctx)
 		ctx = utils.ExtractWantedHeadersFromCachedMap(metadataValues, ctx)
 		dappID := extractDappIDFromGrpcHeader(metadataValues)
-		consumerIp := common.GetIpFromGrpcContext(ctx)
+		clientIp := common.GetIpFromGrpcContext(ctx)
 
 		parseStart := time.Now()
-		protocolMessage, err := apil.relaySender.ParseRelay(ctx, method, string(reqBody), "", dappID, consumerIp, convertToMetadataMapOfSlices(metadataValues))
+		protocolMessage, err := apil.relaySender.ParseRelay(ctx, method, string(reqBody), "", dappID, clientIp, convertToMetadataMapOfSlices(metadataValues))
 		if err != nil {
 			// Not this callback's error to report: an unknown or malformed method must
 			// keep producing exactly the error the unary path already produces for it.
@@ -861,7 +873,7 @@ func (apil *GrpcChainListener) makeStreamRelayCallback(subscriptionManager GRPCS
 		// client) see every stream as a new client and so never bind for gRPC — the
 		// global subscription cap is what bounds this interface.
 		connectionUniqueId := strconv.FormatUint(guid, 10)
-		clientKey := subscriptionManager.ClientKey(dappID, consumerIp, connectionUniqueId)
+		clientKey := subscriptionManager.ClientKey(dappID, clientIp, connectionUniqueId)
 
 		startTime := time.Now()
 		metricsData := metrics.NewRelayAnalytics(dappID, apil.endpoint.ChainID, apil.endpoint.ApiInterface)
@@ -877,7 +889,7 @@ func (apil *GrpcChainListener) makeStreamRelayCallback(subscriptionManager GRPCS
 		)
 
 		ctx = WithSubscriptionUpstream(ctx)
-		firstReply, repliesChan, err := subscriptionManager.StartSubscription(ctx, protocolMessage, dappID, consumerIp, connectionUniqueId, metricsData)
+		firstReply, repliesChan, err := subscriptionManager.StartSubscription(ctx, protocolMessage, dappID, clientIp, connectionUniqueId, metricsData)
 		if reporter, ok := apil.relaySender.(SubscriptionRelayReporter); ok {
 			reporter.ReportSubscriptionRelay(ctx, protocolMessage, parseStart, err)
 		}
@@ -888,7 +900,7 @@ func (apil *GrpcChainListener) makeStreamRelayCallback(subscriptionManager GRPCS
 		// Snapshot before the emit goroutine starts. AddMetricForGrpc writes Success and
 		// Origin on the struct it is handed, and the per-delivery emits work from these
 		// same fields for the life of the subscription — so each side needs its own
-		// copy. ConsumerWebsocketManager copies for the same reason.
+		// copy. ClientWebsocketManager copies for the same reason.
 		subscriptionFields := *metricsData
 		apil.logger.AddMetricForGrpc(metricsData, err, &metadataValues)
 		if err != nil {
@@ -1304,7 +1316,9 @@ func (cp *GrpcChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMes
 
 	msgFactory := dynamic.NewMessageFactoryWithDefaults()
 
-	var reader io.Reader
+	// A request with no body is never parsed, but grpcurl builds its decoder over the reader
+	// either way, and encoding/json panics on a nil one. So the reader starts out empty, not nil.
+	var reader io.Reader = bytes.NewReader(nil)
 	msg := msgFactory.NewMessage(methodDescriptor.GetInputType())
 	formatMessage := false
 	if len(nodeMessage.Msg) > 0 {

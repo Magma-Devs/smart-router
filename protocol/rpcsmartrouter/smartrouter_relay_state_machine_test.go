@@ -77,7 +77,7 @@ func (srsm *SmartRouterRelaySenderMock) ParseRelay(
 	req string,
 	connectionType string,
 	dappID string,
-	consumerIp string,
+	clientIp string,
 	metadata []pairingtypes.Metadata,
 ) (protocolMessage chainlib.ProtocolMessage, err error) {
 	foundArchive := false
@@ -110,11 +110,11 @@ func (srsm *SmartRouterRelaySenderMock) ParseRelay(
 		return nil, err
 	}
 	relayRequestData := relayprotocol.NewRelayData(ctx, connectionType, url, []byte(req), 0, -2, spectypes.APIInterfaceJsonRPC, chainMsg.GetRPCMessage().GetHeaders(), chainlib.GetAddon(chainMsg), common.GetExtensionNames(chainMsg.GetExtensions()))
-	protocolMessage = chainlib.NewProtocolMessage(chainMsg, nil, relayRequestData, dappID, consumerIp)
+	protocolMessage = chainlib.NewProtocolMessage(chainMsg, nil, relayRequestData, dappID, clientIp)
 	return protocolMessage, nil
 }
 
-func TestConsumerStateMachineHappyFlow(t *testing.T) {
+func TestSmartRouterStateMachineHappyFlow(t *testing.T) {
 	t.Run("happy", func(t *testing.T) {
 		ctx := context.Background()
 		serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -130,8 +130,8 @@ func TestConsumerStateMachineHappyFlow(t *testing.T) {
 		chainMsg, err := chainParser.ParseMsg("/cosmos/base/tendermint/v1beta1/blocks/17", nil, http.MethodGet, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 		require.NoError(t, err)
 		dappId := "dapp"
-		consumerIp := "123.11"
-		protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, dappId, consumerIp)
+		clientIp := "123.11"
+		protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, dappId, clientIp)
 		usedProviders := routersession.NewUsedProviders(nil)
 		stateMachine, err := NewSmartRouterRelayStateMachine(ctx, usedProviders, &SmartRouterRelaySenderMock{retValue: nil}, protocolMessage, nil, false)
 		require.NoError(t, err)
@@ -144,7 +144,7 @@ func TestConsumerStateMachineHappyFlow(t *testing.T) {
 		require.Nil(t, canUse)
 		require.Zero(t, usedProviders.CurrentlyUsed())
 		require.Zero(t, usedProviders.SessionsLatestBatch())
-		consumerSessionsMap := routersession.ConsumerSessionsMap{"provider@test": &routersession.SessionInfo{}, "provider@test2": &routersession.SessionInfo{}}
+		sessionsMap := routersession.SessionsMap{"provider@test": &routersession.SessionInfo{}, "provider@test2": &routersession.SessionInfo{}}
 
 		relayTaskChannel, err := relayProcessor.GetRelayTaskChannel()
 		require.NoError(t, err)
@@ -153,22 +153,22 @@ func TestConsumerStateMachineHappyFlow(t *testing.T) {
 			switch taskNumber {
 			case 0:
 				require.False(t, task.IsDone())
-				usedProviders.AddUsed(consumerSessionsMap, nil)
+				usedProviders.AddUsed(sessionsMap, nil)
 				relayProcessor.UpdateBatch(nil)
 				relaycoretest.SendProtocolError(relayProcessor, "provider@test", time.Millisecond*1, fmt.Errorf("bad"))
 			case 1:
 				require.False(t, task.IsDone())
-				usedProviders.AddUsed(consumerSessionsMap, nil)
+				usedProviders.AddUsed(sessionsMap, nil)
 				relayProcessor.UpdateBatch(nil)
 				relaycoretest.SendNodeError(relayProcessor, "provider2@test", time.Millisecond*1)
 			case 2:
 				require.False(t, task.IsDone())
-				usedProviders.AddUsed(consumerSessionsMap, nil)
+				usedProviders.AddUsed(sessionsMap, nil)
 				relayProcessor.UpdateBatch(nil)
 				relaycoretest.SendNodeError(relayProcessor, "provider2@test", time.Millisecond*1)
 			case 3:
 				require.False(t, task.IsDone())
-				usedProviders.AddUsed(consumerSessionsMap, nil)
+				usedProviders.AddUsed(sessionsMap, nil)
 				relayProcessor.UpdateBatch(nil)
 				relaycoretest.SendSuccessResp(relayProcessor, "provider4@test", time.Millisecond*1)
 			case 4:
@@ -186,7 +186,7 @@ func TestConsumerStateMachineHappyFlow(t *testing.T) {
 	})
 }
 
-func TestConsumerStateMachineExhaustRetries(t *testing.T) {
+func TestSmartRouterStateMachineExhaustRetries(t *testing.T) {
 	t.Run("retries", func(t *testing.T) {
 		ctx := context.Background()
 		serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -202,8 +202,8 @@ func TestConsumerStateMachineExhaustRetries(t *testing.T) {
 		chainMsg, err := chainParser.ParseMsg("/cosmos/base/tendermint/v1beta1/blocks/17", nil, http.MethodGet, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 		require.NoError(t, err)
 		dappId := "dapp"
-		consumerIp := "123.11"
-		protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, dappId, consumerIp)
+		clientIp := "123.11"
+		protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, dappId, clientIp)
 		usedProviders := routersession.NewUsedProviders(nil)
 		stateMachine, err := NewSmartRouterRelayStateMachine(ctx, usedProviders, &SmartRouterRelaySenderMock{retValue: nil, tickerValue: 10 * time.Second}, protocolMessage, nil, false)
 		require.NoError(t, err)
@@ -273,12 +273,12 @@ func TestSmartRouterStateMachineRetryKeepsTheRequestIntact(t *testing.T) {
 		chainMsg, err := chainParser.ParseMsg("", jsonData, http.MethodPost, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 		require.NoError(t, err)
 		dappId := "dapp"
-		consumerIp := "123.11"
+		clientIp := "123.11"
 		reqBlock, _ := chainMsg.RequestedBlock()
 		var seenBlock int64 = 0
 
 		relayRequestData := relayprotocol.NewRelayData(ctx, http.MethodPost, "", jsonData, seenBlock, reqBlock, spectypes.APIInterfaceJsonRPC, chainMsg.GetRPCMessage().GetHeaders(), chainlib.GetAddon(chainMsg), common.GetExtensionNames(chainMsg.GetExtensions()))
-		protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, relayRequestData, dappId, consumerIp)
+		protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, relayRequestData, dappId, clientIp)
 		usedProviders := routersession.NewUsedProviders(nil)
 		stateMachine, err := NewSmartRouterRelayStateMachine(
 			ctx,
@@ -305,7 +305,7 @@ func TestSmartRouterStateMachineRetryKeepsTheRequestIntact(t *testing.T) {
 		require.Zero(t, usedProviders.CurrentlyUsed())
 		require.Zero(t, usedProviders.SessionsLatestBatch())
 
-		consumerSessionsMap := routersession.ConsumerSessionsMap{"provider@test": &routersession.SessionInfo{}, "provider@test2": &routersession.SessionInfo{}}
+		sessionsMap := routersession.SessionsMap{"provider@test": &routersession.SessionInfo{}, "provider@test2": &routersession.SessionInfo{}}
 		relayTaskChannel, err := relayProcessor.GetRelayTaskChannel()
 		require.NoError(t, err)
 		taskNumber := 0
@@ -313,7 +313,7 @@ func TestSmartRouterStateMachineRetryKeepsTheRequestIntact(t *testing.T) {
 			switch taskNumber {
 			case 0:
 				require.False(t, task.IsDone())
-				usedProviders.AddUsed(consumerSessionsMap, nil)
+				usedProviders.AddUsed(sessionsMap, nil)
 				relayProcessor.UpdateBatch(nil)
 				relaycoretest.SendNodeErrorJsonRpc(relayProcessor, "provider2@test", time.Millisecond*1)
 			case 1:
@@ -324,7 +324,7 @@ func TestSmartRouterStateMachineRetryKeepsTheRequestIntact(t *testing.T) {
 						func(predicate *spectypes.Extension) bool { return predicate.Name == "archive" }),
 					"the retry must carry the caller's request unchanged, not a speculative archive upgrade",
 				)
-				usedProviders.AddUsed(consumerSessionsMap, nil)
+				usedProviders.AddUsed(sessionsMap, nil)
 				relayProcessor.UpdateBatch(nil)
 				relaycoretest.SendSuccessRespJsonRpc(relayProcessor, "provider4@test", time.Millisecond*1)
 			case 2:
@@ -359,8 +359,8 @@ func TestSmartRouterStateMachineCircuitBreakerOnPairingErrors(t *testing.T) {
 		chainMsg, err := chainParser.ParseMsg("/cosmos/base/tendermint/v1beta1/blocks/17", nil, http.MethodGet, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 		require.NoError(t, err)
 		dappId := "dapp"
-		consumerIp := "123.11"
-		protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, dappId, consumerIp)
+		clientIp := "123.11"
+		protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, dappId, clientIp)
 		usedProviders := routersession.NewUsedProviders(nil)
 		stateMachine, err := NewSmartRouterRelayStateMachine(ctx, usedProviders, &SmartRouterRelaySenderMock{retValue: nil}, protocolMessage, nil, false)
 		require.NoError(t, err)
@@ -408,8 +408,8 @@ func TestSmartRouterStateMachineCircuitBreakerResetsOnSuccess(t *testing.T) {
 		chainMsg, err := chainParser.ParseMsg("/cosmos/base/tendermint/v1beta1/blocks/17", nil, http.MethodGet, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 		require.NoError(t, err)
 		dappId := "dapp"
-		consumerIp := "123.11"
-		protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, dappId, consumerIp)
+		clientIp := "123.11"
+		protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, dappId, clientIp)
 		usedProviders := routersession.NewUsedProviders(nil)
 		stateMachine, err := NewSmartRouterRelayStateMachine(ctx, usedProviders, &SmartRouterRelaySenderMock{retValue: nil}, protocolMessage, nil, false)
 		require.NoError(t, err)
@@ -421,7 +421,7 @@ func TestSmartRouterStateMachineCircuitBreakerResetsOnSuccess(t *testing.T) {
 		require.NoError(t, ctx.Err())
 		require.Nil(t, canUse)
 
-		consumerSessionsMap := routersession.ConsumerSessionsMap{"provider@test": &routersession.SessionInfo{}}
+		sessionsMap := routersession.SessionsMap{"provider@test": &routersession.SessionInfo{}}
 
 		relayTaskChannel, err := relayProcessor.GetRelayTaskChannel()
 		require.NoError(t, err)
@@ -435,7 +435,7 @@ func TestSmartRouterStateMachineCircuitBreakerResetsOnSuccess(t *testing.T) {
 			case 1:
 				// Success - should reset counter
 				require.False(t, task.IsDone())
-				usedProviders.AddUsed(consumerSessionsMap, nil)
+				usedProviders.AddUsed(sessionsMap, nil)
 				relayProcessor.UpdateBatch(nil)
 				relaycoretest.SendSuccessResp(relayProcessor, "provider@test", time.Millisecond*1)
 			case 2:
@@ -464,8 +464,8 @@ func TestSmartRouterStateMachineCircuitBreakerResetsOnDifferentError(t *testing.
 		chainMsg, err := chainParser.ParseMsg("/cosmos/base/tendermint/v1beta1/blocks/17", nil, http.MethodGet, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 		require.NoError(t, err)
 		dappId := "dapp"
-		consumerIp := "123.11"
-		protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, dappId, consumerIp)
+		clientIp := "123.11"
+		protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, dappId, clientIp)
 		usedProviders := routersession.NewUsedProviders(nil)
 		stateMachine, err := NewSmartRouterRelayStateMachine(ctx, usedProviders, &SmartRouterRelaySenderMock{retValue: nil}, protocolMessage, nil, false)
 		require.NoError(t, err)
@@ -523,8 +523,8 @@ func TestProcessingContextTimeoutEnforcement(t *testing.T) {
 		chainMsg, err := chainParser.ParseMsg("/cosmos/base/tendermint/v1beta1/blocks/17", nil, http.MethodGet, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 		require.NoError(t, err)
 		dappId := "dapp"
-		consumerIp := "123.11"
-		protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, dappId, consumerIp)
+		clientIp := "123.11"
+		protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, dappId, clientIp)
 		usedProviders := routersession.NewUsedProviders(nil)
 
 		// Create mock with SHORT processing timeout (100ms) to test timeout enforcement
@@ -542,7 +542,7 @@ func TestProcessingContextTimeoutEnforcement(t *testing.T) {
 		require.NoError(t, ctx.Err())
 		require.Nil(t, canUse)
 
-		consumerSessionsMap := routersession.ConsumerSessionsMap{"provider@test": &routersession.SessionInfo{}}
+		sessionsMap := routersession.SessionsMap{"provider@test": &routersession.SessionInfo{}}
 
 		relayTaskChannel, err := relayProcessor.GetRelayTaskChannel()
 		require.NoError(t, err)
@@ -560,7 +560,7 @@ func TestProcessingContextTimeoutEnforcement(t *testing.T) {
 			}
 
 			// Add provider and simulate failure (no results)
-			usedProviders.AddUsed(consumerSessionsMap, nil)
+			usedProviders.AddUsed(sessionsMap, nil)
 			relayProcessor.UpdateBatch(nil)
 
 			// Simulate various errors to trigger retries
@@ -619,8 +619,8 @@ func TestProcessingContextStillValidAllowsRetries(t *testing.T) {
 		chainMsg, err := chainParser.ParseMsg("/cosmos/base/tendermint/v1beta1/blocks/17", nil, http.MethodGet, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 		require.NoError(t, err)
 		dappId := "dapp"
-		consumerIp := "123.11"
-		protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, dappId, consumerIp)
+		clientIp := "123.11"
+		protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, dappId, clientIp)
 		usedProviders := routersession.NewUsedProviders(nil)
 
 		// LONG processing timeout (10 seconds) - retries should continue
@@ -634,7 +634,7 @@ func TestProcessingContextStillValidAllowsRetries(t *testing.T) {
 		require.NoError(t, ctx.Err())
 		require.Nil(t, canUse)
 
-		consumerSessionsMap := routersession.ConsumerSessionsMap{"provider@test": &routersession.SessionInfo{}}
+		sessionsMap := routersession.SessionsMap{"provider@test": &routersession.SessionInfo{}}
 
 		relayTaskChannel, err := relayProcessor.GetRelayTaskChannel()
 		require.NoError(t, err)
@@ -646,7 +646,7 @@ func TestProcessingContextStillValidAllowsRetries(t *testing.T) {
 
 			if taskNumber >= 5 {
 				// After 5 retries, send success to end the test
-				usedProviders.AddUsed(consumerSessionsMap, nil)
+				usedProviders.AddUsed(sessionsMap, nil)
 				relayProcessor.UpdateBatch(nil)
 				relaycoretest.SendSuccessResp(relayProcessor, "provider@test", time.Millisecond*1)
 				time.Sleep(20 * time.Millisecond)
@@ -665,7 +665,7 @@ func TestProcessingContextStillValidAllowsRetries(t *testing.T) {
 			}
 
 			// Simulate failure to trigger retry
-			usedProviders.AddUsed(consumerSessionsMap, nil)
+			usedProviders.AddUsed(sessionsMap, nil)
 			relayProcessor.UpdateBatch(nil)
 			relaycoretest.SendNodeError(relayProcessor, "provider@test", time.Millisecond*1)
 			time.Sleep(10 * time.Millisecond)
@@ -697,8 +697,8 @@ func TestProcessingContextRaceCondition(t *testing.T) {
 		chainMsg, err := chainParser.ParseMsg("/cosmos/base/tendermint/v1beta1/blocks/17", nil, http.MethodGet, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 		require.NoError(t, err)
 		dappId := "dapp"
-		consumerIp := "123.11"
-		protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, dappId, consumerIp)
+		clientIp := "123.11"
+		protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, dappId, clientIp)
 		usedProviders := routersession.NewUsedProviders(nil)
 
 		// Short timeout (200ms) to create the race condition
@@ -716,7 +716,7 @@ func TestProcessingContextRaceCondition(t *testing.T) {
 		require.NoError(t, ctx.Err())
 		require.Nil(t, canUse)
 
-		consumerSessionsMap := routersession.ConsumerSessionsMap{"provider@test": &routersession.SessionInfo{}}
+		sessionsMap := routersession.SessionsMap{"provider@test": &routersession.SessionInfo{}}
 
 		relayTaskChannel, err := relayProcessor.GetRelayTaskChannel()
 		require.NoError(t, err)
@@ -744,7 +744,7 @@ func TestProcessingContextRaceCondition(t *testing.T) {
 			}
 
 			// Rapidly fail to create the race condition
-			usedProviders.AddUsed(consumerSessionsMap, nil)
+			usedProviders.AddUsed(sessionsMap, nil)
 			relayProcessor.UpdateBatch(nil)
 			relaycoretest.SendNodeError(relayProcessor, "provider@test", time.Millisecond*1)
 			// Small sleep to let WaitForResults return
@@ -791,8 +791,8 @@ func TestSmartRouterStateMachineBatchRequestRetryCondition(t *testing.T) {
 		require.True(t, chainMsg.IsBatch(), "expected batch message")
 
 		dappId := "dapp"
-		consumerIp := "123.11"
-		protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, dappId, consumerIp)
+		clientIp := "123.11"
+		protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, dappId, clientIp)
 		usedProviders := routersession.NewUsedProviders(nil)
 
 		// Create the state machine
@@ -1076,7 +1076,7 @@ func TestSmartRouterStateMachineRetryLimit(t *testing.T) {
 			require.NoError(t, err)
 			relayProcessor := relaycore.NewRelayProcessor(ctx, nil, relaycoretest.RelayProcessorMetrics, relaycoretest.RelayProcessorMetrics, stateMachine)
 
-			consumerSessionsMap := routersession.ConsumerSessionsMap{"provider@test": &routersession.SessionInfo{}}
+			sessionsMap := routersession.SessionsMap{"provider@test": &routersession.SessionInfo{}}
 
 			relayTaskChannel, err := relayProcessor.GetRelayTaskChannel()
 			require.NoError(t, err)
@@ -1088,7 +1088,7 @@ func TestSmartRouterStateMachineRetryLimit(t *testing.T) {
 						"%s: too many tasks before Done", tc.description)
 					return
 				}
-				usedProviders.AddUsed(consumerSessionsMap, nil)
+				usedProviders.AddUsed(sessionsMap, nil)
 				relayProcessor.UpdateBatch(nil)
 				tc.sendError(relayProcessor)
 				taskNumber++

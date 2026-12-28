@@ -270,6 +270,7 @@ type relayEndCrossValidation struct {
 	minGroups          int
 	perGroupQuorum     bool
 	groups             []string // the provider groups the caller named (router-cross-validation-groups); nil when it named none
+	compareField       string   // the path of the one reply field compared; "" for the whole reply
 	asked              int
 	answers            int
 	nodeErrors         int
@@ -287,6 +288,9 @@ func (cv *relayEndCrossValidation) MarshalZerologObject(event *zerolog.Event) {
 		Bool("per_group_quorum", cv.perGroupQuorum)
 	if len(cv.groups) > 0 {
 		event.Strs("groups", cv.groups)
+	}
+	if cv.compareField != "" {
+		event.Str("compare_field", cv.compareField)
 	}
 	event.Int("asked", cv.asked).
 		Int("answers", cv.answers).
@@ -325,6 +329,7 @@ func relayEndCrossValidationOf(processor *relaycore.RelayProcessor, result *comm
 		minGroups:          max(params.MinGroups, 1),
 		perGroupQuorum:     params.PerGroupQuorum,
 		groups:             params.Groups,
+		compareField:       params.CompareField,
 		asked:              asked,
 		answers:            len(successes),
 		nodeErrors:         len(nodeErrors),
@@ -732,11 +737,9 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 		// A request whose own router-providers-block emptied the pool: REST refuses it (400
 		// REQUEST_REFUSED, #919's merged behaviour for ticket 5255), so its line names the caller's
 		// error, as the reply does. JSON-RPC and Tendermint RPC answer it PROVIDER_UNAVAILABLE, a read
-		// at the pin's status and a write with the router's 200 not-sent write reply (Part I R-C, R-Q:
-		// "lava-providers-block blocks every provider the request could be sent to ...
-		// PROVIDER_UNAVAILABLE (not_sent on a write)"; MAG-5247), and the line names the code the
-		// pinned case names, PROTOCOL_PROVIDER_UNAVAILABLE. The other interfaces still answer it as a
-		// router with no provider.
+		// at the pin's status and a write with the router's 200 not-sent write reply (Part I R-C, R-Q;
+		// MAG-5247), and the line names the code the pinned case names, PROTOCOL_PROVIDER_UNAVAILABLE.
+		// The other interfaces still answer it as a router with no provider.
 		//
 		// It counts against neither a provider nor the router (Part I R-0.3's rule for the caller's own
 		// doing): no provider was asked, so no attempt is scored or counted against one, and it is no
@@ -1141,7 +1144,7 @@ func relayEndErrorCode(cause error, result *common.RelayResult, attempts relayEn
 		switch result.CrossValidationFailureReason {
 		case common.CrossValidationReasonInsufficientCapacity, common.CrossValidationReasonInsufficientGroups:
 			return common.RouterErrorInsufficientProviders.Name
-		case common.CrossValidationReasonNoAgreement, common.CrossValidationReasonDiversityUnmet, common.CrossValidationReasonGroupQuorumUnmet:
+		case common.CrossValidationReasonNoAgreement, common.CrossValidationReasonDiversityUnmet, common.CrossValidationReasonGroupQuorumUnmet, common.CrossValidationReasonCompareFieldMissing:
 			return common.RouterErrorHashConsensusError.Name
 		}
 	}

@@ -40,7 +40,7 @@ var pinOverrideUpstreams = []string{"alice", "bob", "carol"}
 func TestCrossValidationOverridesPin_ThroughTheSendPath(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -130,15 +130,15 @@ func TestCrossValidationOverridesPin_ThroughTheSendPath(t *testing.T) {
 // newPinOverrideServer builds a router whose session manager pairs pinOverrideUpstreams, each a
 // local upstream that answers every request and counts it. With policy set, an operator policy
 // enables cross-validation on eth_getBalance with its defaults.
-func newPinOverrideServer(t *testing.T, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, policy bool) (*[3]int64, *RPCSmartRouterServer) {
+func newPinOverrideServer(t *testing.T, chainParser chainlib.ChainParser, logs *metrics.RPCLogs, policy bool) (*[3]int64, *RPCSmartRouterServer) {
 	t.Helper()
 	ctx := context.Background()
 	hits := &[3]int64{}
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "ETH1")
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 
-	providers := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(pinOverrideUpstreams))
+	providers := make(map[uint64]*routersession.ProviderSessions, len(pinOverrideUpstreams))
 	for i, name := range pinOverrideUpstreams {
 		counter := &hits[i]
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -150,7 +150,7 @@ func newPinOverrideServer(t *testing.T, chainParser chainlib.ChainParser, logs *
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-		provider := routersession.NewConsumerSessionWithProvider(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		providers[uint64(i)] = provider
 	}

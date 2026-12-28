@@ -369,7 +369,7 @@ func TestCacheDecisions_EveryBypassRuleIsCounted(t *testing.T) {
 		},
 		{
 			"a request that excludes a node", balanceRequest("0x64"), header(common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME, "node-b"), common.CacheBypassNodeSteering,
-			map[string]any{"lookup": "bypassed", "bypass": "node_steering", "write": "finalized"},
+			map[string]any{"lookup": "bypassed", "bypass": "node_steering", "write": "skipped", "write_skip": "node_exclusion"},
 		},
 		{
 			"a request pinned to a node", balanceRequest("0x64"), header(common.SELECT_PROVIDER_HEADER_NAME, "node-a"), common.CacheBypassNodeSteering,

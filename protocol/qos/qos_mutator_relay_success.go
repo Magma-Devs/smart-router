@@ -2,9 +2,7 @@ package qos
 
 import (
 	"math"
-	"sort"
 	"strconv"
-	"time"
 
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	"github.com/magma-Devs/smart-router/utils"
@@ -13,8 +11,6 @@ import (
 // Mutator for relay success
 type QoSMutatorRelaySuccess struct {
 	*QoSMutatorBase
-	latency          time.Duration
-	expectedLatency  time.Duration
 	blockHeightDiff  int64
 	numOfProviders   int
 	servicersToCount int64
@@ -45,26 +41,6 @@ func (qoSMutatorRelaySuccess *QoSMutatorRelaySuccess) Mutate(report *QoSReport) 
 			utils.LogAttr("provider", qoSMutatorRelaySuccess.providerAddress),
 		)
 	}
-
-	if qoSMutatorRelaySuccess.latency == 0 {
-		qoSMutatorRelaySuccess.latency = 1 * time.Microsecond
-	}
-
-	latencyScore := math.Min(1.0, float64(qoSMutatorRelaySuccess.expectedLatency)/float64(qoSMutatorRelaySuccess.latency))
-
-	insertSorted := func(list []float64, value float64) []float64 {
-		index := sort.Search(len(list), func(i int) bool {
-			return list[i] >= value
-		})
-		if len(list) == index { // nil or empty slice or after last element
-			return append(list, value)
-		}
-		list = append(list[:index+1], list[index:]...) // index < len(a)
-		list[index] = value
-		return list
-	}
-	report.latencyScoreList = insertSorted(report.latencyScoreList, latencyScore)
-	report.lastQoSReport.Latency = report.latencyScoreList[int(float64(len(report.latencyScoreList))*PercentileToCalculateLatency)]
 
 	// checking if we have enough information to calculate the sync score for the providers, if we haven't talked
 	// with enough providers we don't have enough information and we will wait to have more information before setting the sync score

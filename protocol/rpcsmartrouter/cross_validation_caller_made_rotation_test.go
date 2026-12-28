@@ -83,7 +83,7 @@ func TestCrossValidationAProviderOutOfRotationIsNeverTheCallersRefusal(t *testin
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+			logs, err := metrics.NewRPCLogs(nil, nil, nil)
 			require.NoError(t, err)
 			hits, server := newOutOfRotationServer(t, chainParser, logs, tc.labels, "carol")
 			if tc.policy != nil {
@@ -113,7 +113,7 @@ func TestCrossValidationAProviderOutOfRotationIsNeverTheCallersRefusal(t *testin
 // upstream that answers every request and counts it, with the group labels given (none by default). The
 // providers named in switchedOff start with their only endpoint out of rotation, so selection blocks
 // each one when it reaches it. No cross-validation policy is set.
-func newOutOfRotationServer(t *testing.T, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, labels map[string]string, switchedOff ...string) (map[string]*atomic.Int64, *RPCSmartRouterServer) {
+func newOutOfRotationServer(t *testing.T, chainParser chainlib.ChainParser, logs *metrics.RPCLogs, labels map[string]string, switchedOff ...string) (map[string]*atomic.Int64, *RPCSmartRouterServer) {
 	t.Helper()
 	ctx := context.Background()
 	out := make(map[string]bool, len(switchedOff))
@@ -122,11 +122,11 @@ func newOutOfRotationServer(t *testing.T, chainParser chainlib.ChainParser, logs
 	}
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "ETH1")
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 
 	names := []string{"alice", "bob", "carol"}
 	hits := make(map[string]*atomic.Int64, len(names))
-	providers := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(names))
+	providers := make(map[uint64]*routersession.ProviderSessions, len(names))
 	for i, name := range names {
 		counter := &atomic.Int64{}
 		hits[name] = counter
@@ -139,7 +139,7 @@ func newOutOfRotationServer(t *testing.T, chainParser chainlib.ChainParser, logs
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: !out[name], DirectConnections: []routersession.DirectRPCConnection{connection}}
-		provider := routersession.NewConsumerSessionWithProvider(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		provider.GroupLabel = labels[name]
 		providers[uint64(i)] = provider

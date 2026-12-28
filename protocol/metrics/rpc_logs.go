@@ -23,65 +23,65 @@ const (
 	OriginHeaderKey       = "Origin"
 )
 
-type RPCConsumerLogs struct {
-	consumerMetricsManager ConsumerMetricsManagerInf
-	usageSink              UsageEventSink
+type RPCLogs struct {
+	metricsManager MetricsManagerInf
+	usageSink      UsageEventSink
 	// usageSinkEnabled is false for the NoopUsageSink default, so AddMetricFor* can skip
 	// building a RelayUsageEvent that would only be discarded (MAG-4244).
-	usageSinkEnabled           bool
-	consumerOptimizerQoSClient *ConsumerOptimizerQoSClient
+	usageSinkEnabled   bool
+	optimizerQoSClient *OptimizerQoSClient
 }
 
-func NewRPCConsumerLogs(consumerMetricsManager ConsumerMetricsManagerInf, usageSink UsageEventSink, consumerOptimizerQoSClient *ConsumerOptimizerQoSClient) (*RPCConsumerLogs, error) {
-	consumerMetricsManager = SafeMetrics(consumerMetricsManager)
+func NewRPCLogs(metricsManager MetricsManagerInf, usageSink UsageEventSink, optimizerQoSClient *OptimizerQoSClient) (*RPCLogs, error) {
+	metricsManager = SafeMetrics(metricsManager)
 	if usageSink == nil {
 		usageSink = NoopUsageSink{}
 	}
 	_, noopSink := usageSink.(NoopUsageSink)
-	return &RPCConsumerLogs{
-		consumerMetricsManager:     consumerMetricsManager,
-		usageSink:                  usageSink,
-		usageSinkEnabled:           !noopSink,
-		consumerOptimizerQoSClient: consumerOptimizerQoSClient,
+	return &RPCLogs{
+		metricsManager:     metricsManager,
+		usageSink:          usageSink,
+		usageSinkEnabled:   !noopSink,
+		optimizerQoSClient: optimizerQoSClient,
 	}, nil
 }
 
-func (rpccl *RPCConsumerLogs) SetWebSocketConnectionActive(chainId string, apiInterface string, add bool) {
-	rpccl.consumerMetricsManager.SetWebSocketConnectionActive(chainId, apiInterface, add)
+func (rpccl *RPCLogs) SetWebSocketConnectionActive(chainId string, apiInterface string, add bool) {
+	rpccl.metricsManager.SetWebSocketConnectionActive(chainId, apiInterface, add)
 }
 
-func (rpccl *RPCConsumerLogs) SetRelaySentToProviderMetric(providerAddress, chainId, apiInterface string) {
-	rpccl.consumerOptimizerQoSClient.SetRelaySentToProvider(providerAddress, chainId)
+func (rpccl *RPCLogs) SetRelaySentToProviderMetric(providerAddress, chainId, apiInterface string) {
+	rpccl.optimizerQoSClient.SetRelaySentToProvider(providerAddress, chainId)
 }
 
 // SetProviderRefusalMetric counts a reply in which a provider refused the router itself (HTTP 401, 402
 // or 403, MAG-5248 item 1).
-func (rpccl *RPCConsumerLogs) SetProviderRefusalMetric(chainId, apiInterface, providerAddress string, status int) {
+func (rpccl *RPCLogs) SetProviderRefusalMetric(chainId, apiInterface, providerAddress string, status int) {
 	if providerAddress == "" {
 		return
 	}
-	rpccl.consumerMetricsManager.SetProviderRefusalMetric(chainId, apiInterface, providerAddress, status)
+	rpccl.metricsManager.SetProviderRefusalMetric(chainId, apiInterface, providerAddress, status)
 }
 
-func (rpccl *RPCConsumerLogs) SetRelayNodeErrorMetric(chainId, apiInterface, providerAddress, method string) {
+func (rpccl *RPCLogs) SetRelayNodeErrorMetric(chainId, apiInterface, providerAddress, method string) {
 	if providerAddress == "" {
 		// skip if provider address is empty
 		return
 	}
 
-	rpccl.consumerMetricsManager.SetRelayNodeErrorMetric(chainId, apiInterface, providerAddress, method)
-	rpccl.consumerOptimizerQoSClient.SetNodeErrorToProvider(providerAddress, chainId)
+	rpccl.metricsManager.SetRelayNodeErrorMetric(chainId, apiInterface, providerAddress, method)
+	rpccl.optimizerQoSClient.SetNodeErrorToProvider(providerAddress, chainId)
 }
 
-func (rpccl *RPCConsumerLogs) SetRelayNodeResultMetric(chainId, apiInterface, providerAddress, method string) {
+func (rpccl *RPCLogs) SetRelayNodeResultMetric(chainId, apiInterface, providerAddress, method string) {
 	if providerAddress == "" {
 		// a reply with no provider (the cache) is not an endpoint's answer
 		return
 	}
-	rpccl.consumerMetricsManager.SetRelayNodeResultMetric(chainId, apiInterface, providerAddress, method)
+	rpccl.metricsManager.SetRelayNodeResultMetric(chainId, apiInterface, providerAddress, method)
 }
 
-func (rpccl *RPCConsumerLogs) SetCrossValidationMetric(
+func (rpccl *RPCLogs) SetCrossValidationMetric(
 	chainId, apiInterface, method string,
 	success bool,
 	agreeingProviders, disagreeingProviders []string,
@@ -89,37 +89,37 @@ func (rpccl *RPCConsumerLogs) SetCrossValidationMetric(
 	if rpccl == nil {
 		return
 	}
-	rpccl.consumerMetricsManager.SetCrossValidationMetric(chainId, apiInterface, method, success, agreeingProviders, disagreeingProviders)
+	rpccl.metricsManager.SetCrossValidationMetric(chainId, apiInterface, method, success, agreeingProviders, disagreeingProviders)
 }
 
 // SetCrossValidationFailureMetric records a cross-validation failure broken down by reason (the bounded
 // failures_total series). Sits alongside SetCrossValidationMetric so the server emits both at every failure
 // site; a no-reason call is a no-op.
-func (rpccl *RPCConsumerLogs) SetCrossValidationFailureMetric(chainId, apiInterface, method, reason string) {
+func (rpccl *RPCLogs) SetCrossValidationFailureMetric(chainId, apiInterface, method, reason string) {
 	if rpccl == nil {
 		return
 	}
-	rpccl.consumerMetricsManager.SetCrossValidationFailureMetric(chainId, apiInterface, method, reason)
+	rpccl.metricsManager.SetCrossValidationFailureMetric(chainId, apiInterface, method, reason)
 }
 
-func (rpccl *RPCConsumerLogs) GetMessageSeed() string {
+func (rpccl *RPCLogs) GetMessageSeed() string {
 	return "GUID_" + strconv.Itoa(rand.Intn(10000000000))
 }
 
-func (rpccl *RPCConsumerLogs) RecordIncidentRetry(chainId string, apiInterface string, method string, count uint64, success bool) {
-	rpccl.consumerMetricsManager.RecordIncidentRetry(chainId, apiInterface, method, count, success)
+func (rpccl *RPCLogs) RecordIncidentRetry(chainId string, apiInterface string, method string, count uint64, success bool) {
+	rpccl.metricsManager.RecordIncidentRetry(chainId, apiInterface, method, count, success)
 }
 
-func (rpccl *RPCConsumerLogs) RecordIncidentConsistency(chainId string, apiInterface string, method string, success bool) {
-	rpccl.consumerMetricsManager.RecordIncidentConsistency(chainId, apiInterface, method, success)
+func (rpccl *RPCLogs) RecordIncidentConsistency(chainId string, apiInterface string, method string, success bool) {
+	rpccl.metricsManager.RecordIncidentConsistency(chainId, apiInterface, method, success)
 }
 
-func (rpccl *RPCConsumerLogs) RecordIncidentHedgeResult(chainId string, apiInterface string, method string, count uint64, success bool) {
-	rpccl.consumerMetricsManager.RecordIncidentHedgeResult(chainId, apiInterface, method, count, success)
+func (rpccl *RPCLogs) RecordIncidentHedgeResult(chainId string, apiInterface string, method string, count uint64, success bool) {
+	rpccl.metricsManager.RecordIncidentHedgeResult(chainId, apiInterface, method, count, success)
 }
 
 // Input will be masked with a random GUID if returnMaskedErrors is set to true
-func (rpccl *RPCConsumerLogs) GetUniqueGuidResponseForError(responseError error, msgSeed string) string {
+func (rpccl *RPCLogs) GetUniqueGuidResponseForError(responseError error, msgSeed string) string {
 	message := ""
 	if ReturnMaskedErrors == "false" {
 		// Every client-facing error envelope — jsonrpc, tendermint, rest, grpc and
@@ -140,13 +140,13 @@ func (rpccl *RPCConsumerLogs) GetUniqueGuidResponseForError(responseError error,
 // address and secret in it withheld (common.RedactAddresses), as in every envelope the router
 // writes, since a router sentence can quote the client's request; responseError goes to the line
 // written for it, under the request's GUID. The caller chooses a message that suits masked errors.
-func (rpccl *RPCConsumerLogs) GetUniqueGuidResponseWithMessage(responseError error, message, msgSeed string) string {
+func (rpccl *RPCLogs) GetUniqueGuidResponseWithMessage(responseError error, message, msgSeed string) string {
 	return rpccl.uniqueGuidResponse(responseError, common.RedactAddresses(message), msgSeed)
 }
 
 // uniqueGuidResponse writes responseError's line under the request's GUID, msgSeed, and returns the
 // envelope the client reads: the GUID and message, when there is one.
-func (rpccl *RPCConsumerLogs) uniqueGuidResponse(responseError error, message, msgSeed string) string {
+func (rpccl *RPCLogs) uniqueGuidResponse(responseError error, message, msgSeed string) string {
 	type ErrorData struct {
 		Error_GUID string `json:"Error_GUID"`
 		Error      string `json:"Error,omitempty"`
@@ -171,7 +171,7 @@ func (rpccl *RPCConsumerLogs) uniqueGuidResponse(responseError error, message, m
 // Websocket healthy disconnections throw "websocket: close 1005 (no status)" error,
 // We don't want to alert error monitoring for that purpses.
 // msg is the frame as LogRequestAndResponse writes it on the failure line.
-func (rpccl *RPCConsumerLogs) AnalyzeWebSocketErrorAndGetFormattedMessage(webSocketAddr string, err error, msgSeed string, msg string, rpcType string, timeTaken time.Duration) []byte {
+func (rpccl *RPCLogs) AnalyzeWebSocketErrorAndGetFormattedMessage(webSocketAddr string, err error, msgSeed string, msg string, rpcType string, timeTaken time.Duration) []byte {
 	if err != nil {
 		errMessage := err.Error()
 		if strings.Contains(errMessage, webSocketCloseMessage) {
@@ -195,7 +195,7 @@ func (rpccl *RPCConsumerLogs) AnalyzeWebSocketErrorAndGetFormattedMessage(webSoc
 // level when the relay failed and at debug otherwise. The failure line carries req as given, so a
 // listener passes the cut form its own request line logs (whole only under --debug-relays); resp is
 // capped here.
-func (rpccl *RPCConsumerLogs) LogRequestAndResponse(module string, hasError bool, method, path, req, resp, msgSeed string, timeTaken time.Duration, err error) {
+func (rpccl *RPCLogs) LogRequestAndResponse(module string, hasError bool, method, path, req, resp, msgSeed string, timeTaken time.Duration, err error) {
 	if hasError && err != nil {
 		utils.FormatError(module, err, []utils.Attribute{{Key: "GUID", Value: msgSeed}, {Key: "timeTaken", Value: timeTaken}, {Key: "request", Value: req}, {Key: "response", Value: parser.CapStringLen(resp)}, {Key: "method", Value: method}, {Key: "path", Value: path}, {Key: "HasError", Value: hasError}}...)
 		return
@@ -208,22 +208,22 @@ func (rpccl *RPCConsumerLogs) LogRequestAndResponse(module string, hasError bool
 	utils.FormatDebug(module, []utils.Attribute{{Key: "GUID", Value: msgSeed}, {Key: "timeTaken", Value: timeTaken}, {Key: "request", Value: req}, {Key: "response", Value: parser.CapStringLen(resp)}, {Key: "method", Value: method}, {Key: "path", Value: path}, {Key: "HasError", Value: hasError}}...)
 }
 
-func (rpccl *RPCConsumerLogs) RecordEndToEndLatency(chainId string, apiInterface string, method string, latencyMs float64) {
-	rpccl.consumerMetricsManager.RecordEndToEndLatency(chainId, apiInterface, method, latencyMs)
+func (rpccl *RPCLogs) RecordEndToEndLatency(chainId string, apiInterface string, method string, latencyMs float64) {
+	rpccl.metricsManager.RecordEndToEndLatency(chainId, apiInterface, method, latencyMs)
 }
 
-func (rpccl *RPCConsumerLogs) RecordCacheResult(chainId, apiInterface, method, cacheTier, outcome string, latencyMs float64) {
-	rpccl.consumerMetricsManager.RecordCacheResult(chainId, apiInterface, method, cacheTier, outcome, latencyMs)
+func (rpccl *RPCLogs) RecordCacheResult(chainId, apiInterface, method, cacheTier, outcome string, latencyMs float64) {
+	rpccl.metricsManager.RecordCacheResult(chainId, apiInterface, method, cacheTier, outcome, latencyMs)
 }
 
-func (rpccl *RPCConsumerLogs) RecordProviderLatency(chainId string, apiInterface string, providerAddress string, method string, latencyMs float64) {
-	rpccl.consumerMetricsManager.RecordProviderLatency(chainId, apiInterface, providerAddress, method, latencyMs)
+func (rpccl *RPCLogs) RecordProviderLatency(chainId string, apiInterface string, providerAddress string, method string, latencyMs float64) {
+	rpccl.metricsManager.RecordProviderLatency(chainId, apiInterface, providerAddress, method, latencyMs)
 }
 
-func (rpccl *RPCConsumerLogs) AddMetricForHttp(data *RelayMetrics, err error, headers map[string][]string) {
+func (rpccl *RPCLogs) AddMetricForHttp(data *RelayMetrics, err error, headers map[string][]string) {
 	// Set Success before SetRelayMetrics and Emit: both read it.
 	data.Success = err == nil
-	rpccl.consumerMetricsManager.SetRelayMetrics(data, err)
+	rpccl.metricsManager.SetRelayMetrics(data, err)
 	// headers must hold owned strings: this runs in a goroutine after the reply, and strings.Join
 	// of a single value returns that value itself rather than a copy. The HTTP listeners pass
 	// chainlib's detached map (MAG-3881).
@@ -233,20 +233,20 @@ func (rpccl *RPCConsumerLogs) AddMetricForHttp(data *RelayMetrics, err error, he
 
 // emitUsage hands the relay to the usage sink, unless the sink is the no-op default: then
 // there is nothing to build the event for.
-func (rpccl *RPCConsumerLogs) emitUsage(data *RelayMetrics) {
+func (rpccl *RPCLogs) emitUsage(data *RelayMetrics) {
 	if !rpccl.usageSinkEnabled {
 		return
 	}
 	rpccl.usageSink.Emit(NewRelayUsageEvent(data))
 }
 
-func (rpccl *RPCConsumerLogs) AddMetricForWebSocket(data *RelayMetrics, err error) {
+func (rpccl *RPCLogs) AddMetricForWebSocket(data *RelayMetrics, err error) {
 	data.Success = err == nil
-	rpccl.consumerMetricsManager.SetRelayMetrics(data, err)
+	rpccl.metricsManager.SetRelayMetrics(data, err)
 	rpccl.emitUsage(data)
 }
 
-func (rpccl *RPCConsumerLogs) AddMetricForGrpc(data *RelayMetrics, err error, metadataValues *metadata.MD) {
+func (rpccl *RPCLogs) AddMetricForGrpc(data *RelayMetrics, err error, metadataValues *metadata.MD) {
 	getMetadataHeaderOrDefault := func(headerKey string) string {
 		headerValues := metadataValues.Get(headerKey)
 		headerValue := ""
@@ -256,7 +256,7 @@ func (rpccl *RPCConsumerLogs) AddMetricForGrpc(data *RelayMetrics, err error, me
 		return headerValue
 	}
 	data.Success = err == nil
-	rpccl.consumerMetricsManager.SetRelayMetrics(data, err)
+	rpccl.metricsManager.SetRelayMetrics(data, err)
 	// Origin crosses into the async OTel emit path, so it must be an owned string. It is one
 	// already on every listener: the HTTP listeners hand over chainlib's detached copy of fiber's
 	// zero-copy headers, and grpc-go's transport allocates a string for every metadata value it
@@ -265,7 +265,7 @@ func (rpccl *RPCConsumerLogs) AddMetricForGrpc(data *RelayMetrics, err error, me
 	rpccl.emitUsage(data)
 }
 
-func (rpccl *RPCConsumerLogs) LogTestMode(fiberCtx *fiber.Ctx) {
+func (rpccl *RPCLogs) LogTestMode(fiberCtx *fiber.Ctx) {
 	headers := fiberCtx.GetReqHeaders()
 	st := "Test Mode Log: new request\n"
 	st += "Full URI: " + fiberCtx.Request().URI().String() + "\n"

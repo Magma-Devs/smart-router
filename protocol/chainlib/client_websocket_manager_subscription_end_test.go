@@ -39,7 +39,7 @@ func dialSubscriptionListener(t *testing.T, manager WSSubscriptionManager) *webs
 	t.Helper()
 	serveCtx, cancelServe := context.WithCancel(context.Background())
 	t.Cleanup(cancelServe)
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	listener, addr := startTestJsonRPCListenerWithSubscriptions(t, serveCtx, common.DEFAULT_HEALTH_PATH, newWSSubscribeRelay(), logger, manager)
 	t.Cleanup(func() {
@@ -58,14 +58,14 @@ const subscribeFrame = `{"jsonrpc":"2.0","method":"eth_subscribe","params":["new
 // MAG-4242: a subscription the manager ended because the client did not keep up closes the
 // client's socket with 1013 (try again later), through the connection's writer, so the client
 // reconnects instead of waiting on a socket nothing will push to again.
-func TestConsumerWebsocketManager_SlowSubscriberIsClosedWithTryAgainLater(t *testing.T) {
+func TestClientWebsocketManager_SlowSubscriberIsClosedWithTryAgainLater(t *testing.T) {
 	requireClosedWithTryAgainLater(t, ErrSubscriptionClientTooSlow)
 }
 
 // MAG-5022: a subscription the router gave up (it was lost and could not be restored) closes the
 // client's socket the same way, with the reason the gRPC manager ends such a stream with. Before,
 // the client kept a socket nothing would ever push on again.
-func TestConsumerWebsocketManager_GivenUpSubscriptionIsClosedWithTryAgainLater(t *testing.T) {
+func TestClientWebsocketManager_GivenUpSubscriptionIsClosedWithTryAgainLater(t *testing.T) {
 	requireClosedWithTryAgainLater(t, ErrSubscriptionUpstreamLost)
 }
 
@@ -90,7 +90,7 @@ func requireClosedWithTryAgainLater(t *testing.T, endErr error) {
 }
 
 // Every other end of a subscription leaves the socket open: the client subscribes again on it.
-func TestConsumerWebsocketManager_OrdinarySubscriptionEndKeepsTheSocket(t *testing.T) {
+func TestClientWebsocketManager_OrdinarySubscriptionEndKeepsTheSocket(t *testing.T) {
 	for _, endErr := range []error{nil, errors.New("some other end")} {
 		client := dialSubscriptionListener(t, endingSubscriptions{endErr: endErr})
 		for round := range 2 {

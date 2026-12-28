@@ -21,7 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The two gates that stand before the write function, on routers booted the way the binary boots
+// Two of the three gates that stand before the write function, on routers booted the way the binary boots
 // them. Each keeps a reply out of the cache and is counted under its own reason.
 
 // bootedCounter reads a counter of a booted router, whose metrics are on the default registry: the
@@ -267,7 +267,7 @@ func TestStart_AdditionalCacheMetricsFollowTheFlag(t *testing.T) {
 			rpsr := &RPCSmartRouter{}
 			require.NoError(t, rpsr.Start(ctx, &rpcSmartRouterStartOptions{
 				strategy:                 provideroptimizer.StrategyBalanced,
-				cmdFlags:                 common.ConsumerCmdFlags{RelaysHealthIntervalFlag: time.Minute},
+				cmdFlags:                 common.CmdFlags{RelaysHealthIntervalFlag: time.Minute},
 				analyticsServerAddresses: AnalyticsServerAddresses{AdditionalCacheMetrics: tc.on},
 				specCatalog:              catalog,
 			}))

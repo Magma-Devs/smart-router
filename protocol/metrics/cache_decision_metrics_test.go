@@ -151,14 +151,14 @@ func TestCacheDecisionSeries_AreBoundedByTheEnums(t *testing.T) {
 	m, registry := additionalCacheMetricsManager(t)
 	before := countSeries(t, registry)
 	recordEveryCacheDecision(m, listeners, methods)
-	const keys, results, bypasses, skips, spellings = 5, 9, 9, 23, 7
+	const keys, results, bypasses, skips, spellings = 5, 9, 9, 25, 7
 	require.Len(t, common.CacheKeyKinds, keys)
 	require.Len(t, common.CacheLookupResults, results)
 	require.Len(t, common.CacheBypassReasons, bypasses)
 	require.Len(t, common.CacheWriteSkipReasons, skips)
 	require.Len(t, common.CacheSpellings, spellings)
 	const perMethod = keys*2 + keys*results + bypasses + skips + 1 + spellings
-	require.Equal(t, 95, perMethod)
+	require.Equal(t, 97, perMethod)
 	require.Equal(t, listeners*methods*perMethod, countSeries(t, registry)-before)
 }
 

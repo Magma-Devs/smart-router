@@ -170,15 +170,17 @@ const (
 
 // Why a reply the router served is not written to its cache: CacheWriteDecision.Skip, the reason
 // label of smartrouter_cache_write_skipped_total and relay_end's cache.write_skip. A closed enum,
-// in the order the gates are tested: the two before tryCacheWriteResolved, then its own.
+// in the order the gates are tested: the three before tryCacheWriteResolved, then its own.
 const (
 	CacheWriteSkipUnverifiedURL      = "unverified_url"
 	CacheWriteSkipDegradedExtension  = "degraded_extension"
+	CacheWriteSkipCompareField       = "compare_field"
 	CacheWriteSkipStateful           = "stateful"
 	CacheWriteSkipNodeBound          = "node_bound"
 	CacheWriteSkipNeverCache         = "never_cache"
 	CacheWriteSkipForceRefresh       = "force_refresh"
 	CacheWriteSkipNodePin            = "node_pin"
+	CacheWriteSkipNodeExclusion      = "node_exclusion"
 	CacheWriteSkipNodeError          = "node_error"
 	CacheWriteSkipFailedBatchElement = "failed_batch_element"
 	CacheWriteSkipNotFoundAnswer     = "not_found_answer"
@@ -199,8 +201,8 @@ const (
 
 // CacheWriteSkipReasons lists the enum above.
 var CacheWriteSkipReasons = []string{
-	CacheWriteSkipUnverifiedURL, CacheWriteSkipDegradedExtension, CacheWriteSkipStateful, CacheWriteSkipNodeBound,
-	CacheWriteSkipNeverCache, CacheWriteSkipForceRefresh, CacheWriteSkipNodePin, CacheWriteSkipNodeError,
+	CacheWriteSkipUnverifiedURL, CacheWriteSkipDegradedExtension, CacheWriteSkipCompareField, CacheWriteSkipStateful, CacheWriteSkipNodeBound,
+	CacheWriteSkipNeverCache, CacheWriteSkipForceRefresh, CacheWriteSkipNodePin, CacheWriteSkipNodeExclusion, CacheWriteSkipNodeError,
 	CacheWriteSkipFailedBatchElement, CacheWriteSkipNotFoundAnswer, CacheWriteSkipNeverCachedAnswer,
 	CacheWriteSkipNoReply, CacheWriteSkipNoBlock, CacheWriteSkipStatus, CacheWriteSkipSize,
 	CacheWriteSkipEmptyResult, CacheWriteSkipNoAnswerForBlock, CacheWriteSkipGraphQLNotClean,
