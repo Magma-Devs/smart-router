@@ -1426,6 +1426,7 @@ func (h *HTTPDirectRPCConnection) DoHTTPRequest(
 //     POST collection overrides it to application/x-www-form-urlencoded (Horizon rejects
 //     anything else on /transactions with 415). This matches the chainlib REST proxy;
 //   - the caller's headers, where an empty value deletes the header (the spec's nullify);
+//   - the router's User-Agent, for a request none of these gave one;
 //   - Accept-Encoding last, so no caller header can override it.
 func (h *HTTPDirectRPCConnection) do(
 	ctx context.Context,
@@ -1461,6 +1462,7 @@ func (h *HTTPDirectRPCConnection) do(
 			req.Header.Set(header.Name, header.Value)
 		}
 	}
+	common.SetDefaultUserAgent(req.Header)
 	// Accept-Encoding is the url's own (NodeUrl.AcceptEncoding): identity unless
 	// the operator opted it in to gzip. Setting any value keeps Go's http client
 	// from adding `gzip` and decoding it on its own. That path cost the eth router

@@ -2116,7 +2116,8 @@ func (cf *ChainFetcher) readHead(ctx context.Context, router ChainRouter, chainP
 	return block, nil
 }
 
-// verifyWithRetries gives a check several chances, for a node still starting up.
+// verifyWithRetries gives a check several chances, for a node still starting up. An attempt that met a
+// null round is followed by one for the epoch before (headPastNullRound).
 func (cf *ChainFetcher) verifyWithRetries(ctx context.Context, router ChainRouter, chainParser ChainParser, verification VerificationContainer, latestBlock uint64) error {
 	var err error
 	for attempts := 0; attempts < 3; attempts++ {
@@ -2124,6 +2125,7 @@ func (cf *ChainFetcher) verifyWithRetries(ctx context.Context, router ChainRoute
 		if stopValidateRetries(err) || ctx.Err() != nil {
 			break
 		}
+		latestBlock = headPastNullRound(err, verification, latestBlock)
 	}
 	return deadlineContext(ctx, err)
 }
@@ -2213,6 +2215,9 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 	// made of the reply, for the refusal path (NodeRefusal, MAG-6269).
 	var refusal *NodeRefusal
 	defer func() { err = refusedBy(refusal, err) }()
+	// So is a node that answered that the height is a null round (headPastNullRound, MAG-6400).
+	nullRound := false
+	defer func() { err = atNullRound(nullRound, err) }()
 	parsing := &verification.ParseDirective
 
 	collectionType := verification.ConnectionType
@@ -2283,6 +2288,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 			utils.LogAttr("APIInterface", cf.endpoint.ApiInterface),
 		))
 	}
+	nullRound = isNullRoundReply(reply.RelayReply.Data)
 
 	// A reply the check cannot read is the node's error when the interface's checker says the node
 	// answered with one (a JSON-RPC error object, an error status).
