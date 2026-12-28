@@ -3,7 +3,6 @@ package chainlib
 import (
 	"bufio"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -91,7 +90,7 @@ func TestReadFailure(t *testing.T) {
 		err  error
 		want *fiber.Error
 	}{
-		{fmt.Errorf("reading: %w", &fasthttp.ErrSmallBuffer{}), fiber.ErrRequestHeaderFieldsTooLarge},
+		{&fasthttp.ErrSmallBuffer{}, fiber.ErrRequestHeaderFieldsTooLarge}, // as fasthttp hands it to the error handler
 		{&net.OpError{Op: "read", Err: os.ErrDeadlineExceeded}, fiber.ErrRequestTimeout},
 		{&net.OpError{Op: "read", Err: errors.New("connection reset by peer")}, fiber.ErrBadGateway},
 		{fasthttp.ErrBodyTooLarge, fiber.ErrRequestEntityTooLarge},
