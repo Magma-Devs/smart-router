@@ -1741,8 +1741,10 @@ func buildDebugMux(deps debugMuxDeps) *http.ServeMux {
 					// sees — Enabled AND no state reason. StateReasons lists head-stalled
 					// with when it was added and the block it was stuck on; SameBlockCycles
 					// and HighestBlockSince (how long the highest block has stood still,
-					// MAG-5243) are the evidence that adds it, and a HighestBlockSeen above
-					// the stuck block removes it.
+					// MAG-5243) are the evidence that adds it, and a HighestBlockSeen or a
+					// LastAnsweredBlock above the stuck block removes it. A LastAnsweredBlock
+					// above HighestBlockSeen is an answer too far above the chain tip to be
+					// taken as the url's highest block (MAG-6848).
 					"Usable":            health.Usable,
 					"StateReasons":      debugStateReasons(health.StateReasons),
 					"SameBlockCycles":   obs.SameBlockCycles,
