@@ -254,6 +254,7 @@ func (hc *httpConn) doRequest(ctx context.Context, msg interface{}, isJsonRPC bo
 	hc.mu.Lock()
 	req.Header = hc.headers.Clone()
 	hc.mu.Unlock()
+	common.SetDefaultUserAgent(req.Header)
 
 	// do request
 	resp, err := hc.client.Do(req)
