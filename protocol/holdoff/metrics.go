@@ -76,17 +76,26 @@ func providerLabel(provider string) string {
 	return u.Scheme + "://" + u.Host
 }
 
-func metricRecorded(provider string, applied time.Duration) {
+func (r *Registry) metricRecorded(provider string, applied time.Duration) {
+	if r.unmetered {
+		return
+	}
 	label := providerLabel(provider)
 	holdoffEvents.WithLabelValues(label, eventRecorded).Inc()
 	holdoffDurations.WithLabelValues(label).Observe(applied.Seconds())
 }
 
-func metricEscalated(provider string) {
+func (r *Registry) metricEscalated(provider string) {
+	if r.unmetered {
+		return
+	}
 	holdoffEvents.WithLabelValues(providerLabel(provider), eventEscalated).Inc()
 }
 
-func metricCleared(provider string) {
+func (r *Registry) metricCleared(provider string) {
+	if r.unmetered {
+		return
+	}
 	holdoffEvents.WithLabelValues(providerLabel(provider), eventCleared).Inc()
 }
 
@@ -96,6 +105,9 @@ func metricCleared(provider string) {
 // is how hard the vendor kept refusing while the router was already backing off: the requests
 // already in flight when the hold-off began, and any sent past it. The value is Part I R-H's:
 // "They are counted (smartrouter_rate_limit_holdoffs_total{event="suppressed"}), not punished."
-func metricSuppressed(provider string) {
+func (r *Registry) metricSuppressed(provider string) {
+	if r.unmetered {
+		return
+	}
 	holdoffEvents.WithLabelValues(providerLabel(provider), eventSuppressed).Inc()
 }

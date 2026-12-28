@@ -188,7 +188,7 @@ errors, successes, not by time.
 | `response_hash` | string | On a cross-validated request (`selection` `cross_validation`), on an `ok` attempt: the hash of its answer, SHA-256 in 64 lowercase hex digits, by the rule the round compares answers with. Attempts with one `response_hash` gave the same answer, so on a failed round they show which providers agreed and which differed. On an agreed round a different `response_hash` is not always an outvoted provider: an answer that holds the served reply's values and adds or leaves out fields agrees with it (see `contained` under [cross_validation](#cross_validation)), and the `cross-validation record` line's `endpoints` give each provider's outcome. The answer is hashed with its JSON objects' keys sorted and its whitespace dropped, so two providers that write one answer in a different key order share a hash; a reply that is not one JSON value is hashed as it came. It is the `digest` the `cross-validation record` line gives the same provider, and the cross-validation outlier line's `consensusHashHex` and `outlierHashHex` are its first 16 digits (MAG-5347). Absent on every other request, on an attempt that is not `ok` (a node error is no answer the round compares), and on an answer with an empty body. |
 | `retryable` | boolean | The router's verdict on the attempt's error, the registry's `Retryable` flag that the narrative lines print as `retryable`: `true` when another upstream may succeed where this one failed. Present when `error_code` is set. |
 | `batch` | number | The batch the attempt went out in, counted from 0. A write's broadcast sends every upstream in one batch; each retry or hedge is the next batch, so a relay with more than one batch was retried. A batch that was taken and then not sent, such as one the consistency check emptied, leaves its number unused. Absent on an attempt that was not sent: a cache hit, or a `not_sent` attempt. |
-| `sent_ms` | number | Milliseconds from the relay's start, the origin of the event's `latency_ms`, to when the attempt was taken for sending. The attempt ended at `sent_ms` plus its `latency_ms`. Absent on an attempt that was not sent: a cache hit, or a `not_sent` attempt. |
+| `sent_ms` | number | Milliseconds from the relay's start, the origin of the event's `latency_ms`, to when the attempt was taken for sending. The attempt ended at `sent_ms` plus its `latency_ms`. Negative on an attempt a subscription request took over from a replacement that sent it before the request began (MAG-6835; see [Subscription requests](#subscription-requests)). Absent on an attempt that was not sent: a cache hit, or a `not_sent` attempt. |
 | `stale_fallback` | boolean | `true` on an attempt sent although the consistency check had passed its upstream over, because no other upstream was left: its answer may be stale. Absent otherwise. |
 | `latency_ms` | number | How long the attempt took. Absent when unknown: a cache hit, or an attempt with no result. |
 | `returned_to_client` | boolean | `true` for the one attempt whose reply the client got. `false` on every attempt when the client got an error. |
@@ -397,8 +397,12 @@ A client that waited on a replacement the router opened in the background (MAG-5
 replacement opened nothing, goes on from where the replacement's walk ended, and its event counts
 that walk's attempts as its own, as a failover's earlier attempts are: its attempt is the walk's last
 one until an attempt of its own replaces it. A client the walk took to the relay retry limit is
-`no_answer`, with the walk's last attempt, not `rejected_before_dispatch` with none (MAG-6553). The
-replacement writes no event of its own.
+`no_answer`, with the walk's last attempt, not `rejected_before_dispatch` with none, and its reply
+says a provider was asked too: over `grpc`, `NO_PROVIDER_ANSWER`, not `NO_PROVIDERS` (MAG-6553). That
+attempt's `sent_ms` is negative when the replacement sent it before the client's request began.
+Several clients that waited on one replacement can name the same attempt, so counting attempts over
+these events can count it more than once. The replacement writes no event of its own, and the log
+lines of its earlier attempts carry no client's `GUID`.
 
 A gRPC stream the node ends before its first message moves to the next endpoint after the event is
 written (MAG-5849). The event its subscribe wrote stays as it is: `ok`, naming the node that ended

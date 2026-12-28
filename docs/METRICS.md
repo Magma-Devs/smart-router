@@ -1003,6 +1003,10 @@ WS and gRPC subscription paths and the per-url chain tracker key the registry by
 keys are reduced to `scheme://host` before they become a label, so a `sum by (provider)`
 shows a tracker's or a subscription's 429s under the host, not the provider name, because node URLs can embed
 API keys in their path or query and a credential must never reach a Prometheus series.
+A url the router holds off for replacement subscriptions alone, after one failed there (MAG-5405), is
+not rate-limited, and neither family counts it: the log shows it, at info (MAG-6835,
+[RATE-LIMIT-HOLDOFF.md](RATE-LIMIT-HOLDOFF.md#metrics)). A replacement the url refused for rate is
+counted, as a client's subscription is.
 
 ```promql
 # upstreams currently tripping their caps

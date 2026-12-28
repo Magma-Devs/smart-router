@@ -140,9 +140,12 @@ func TestGRPCLeftRotation_OnlyTheStreamsAnotherURLMayTakeAreEnded(t *testing.T) 
 	manager, ranks := newMethodsListGRPCManager(t, tier, nil)
 
 	ranks.Store(&map[string]int{tier[1].Url: 2}) // both streams open on the first node
-	subscribeHostFrom(t, manager, "feed", "stream-feed")
-	subscribeHostFrom(t, manager, "other", "stream-other")
+	feedReplies := subscribeHostFrom(t, manager, "feed", "stream-feed")
+	otherReplies := subscribeHostFrom(t, manager, "other", "stream-other")
 	require.Eventually(t, func() bool { return first.totalOpened() == 2 }, 5*time.Second, 10*time.Millisecond)
+	// The listener reads a stream's method at its first message, so the rename waits for that one.
+	awaitStreamPayload(t, feedReplies)
+	awaitStreamPayload(t, otherReplies)
 	renamed := manager.ClientKey("dapp", "1.1.1.1", "stream-other")
 	manager.lock.Lock()
 	for _, sub := range manager.activeSubscriptions {
