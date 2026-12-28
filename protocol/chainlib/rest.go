@@ -721,7 +721,7 @@ func (rcp *RestChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMe
 		// checking if rest reply data is in json format
 		err = rcp.HandleJSONFormatError(reply.RelayReply.Data)
 		if err != nil {
-			return nil, utils.FormatError("Rest reply is neither a JSON object nor a JSON array of objects", nil, utils.Attribute{Key: "reply.Data", Value: string(reply.RelayReply.Data)})
+			return nil, utils.FormatError("Rest reply is neither a JSON object nor a JSON array of objects", nil, utils.Attribute{Key: "reply.Data", Value: parser.CapStringLen(string(reply.RelayReply.Data))})
 		}
 	}
 

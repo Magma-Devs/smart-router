@@ -2326,7 +2326,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 	parserError := parsedInput.GetParserError()
 	if parserError != "" {
 		return nodeFailure(unreadable, utils.FormatWarning("[-] parser returned an error", nil,
-			utils.LogAttr("error", parserError),
+			utils.LogAttr("error", parser.CapStringLen(parserError)),
 			utils.LogAttr("chainId", chainId),
 			utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 			utils.LogAttr("Method", parsing.GetApiName()),
@@ -2341,7 +2341,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 				utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 				utils.LogAttr("Method", parsing.GetApiName()),
 				utils.LogAttr("Response", parser.CapStringLen(string(reply.RelayReply.Data))),
-				utils.LogAttr("rawParsedData", parsedInput.GetRawParsedData()),
+				utils.LogAttr("rawParsedData", parser.CapStringLen(parsedInput.GetRawParsedData())),
 			))
 		}
 		uint64ParsedResultAsNumber := uint64(parsedResultAsNumber)
@@ -2372,7 +2372,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 			return failedFor(ReasonMismatch, utils.FormatWarning("[-] verify failed expected and received are different", nil,
 				utils.LogAttr("chainId", chainId),
 				utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
-				utils.LogAttr("rawParsedBlock", rawData),
+				utils.LogAttr("rawParsedBlock", parser.CapStringLen(rawData)),
 				utils.LogAttr("verification.Value", verification.Value),
 				utils.LogAttr("Method", parsing.GetApiName()),
 				utils.LogAttr("Extension", verification.Extension),
@@ -2387,7 +2387,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 		utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 		utils.LogAttr("verification", verification.Name),
 		utils.LogAttr("block", parsedInput.GetBlock()),
-		utils.LogAttr("rawData", parsedInput.GetRawParsedData()),
+		utils.LogAttr("rawData", parser.CapStringLen(parsedInput.GetRawParsedData())),
 		utils.LogAttr("verificationKey", verification.VerificationKey),
 		utils.LogAttr("apiInterface", cf.endpoint.ApiInterface),
 		utils.LogAttr("internalPath", proxyUrl.InternalPath),

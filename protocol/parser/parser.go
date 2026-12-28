@@ -149,7 +149,7 @@ func parseRawEarliestBlock(rpcInput RPCInput, parsedInput *ParsedInput) {
 
 func parseInputWithLegacyBlockParser(rpcInput RPCInput, blockParser spectypes.BlockParser, dataSource int) (string, bool, error) {
 	if rpcInput.GetError() != nil {
-		return "", false, utils.FormatError("blockParsing - rpcInput is error", nil, utils.LogAttr("rpcInput.GetError()", rpcInput.GetError()))
+		return "", false, utils.FormatError("blockParsing - rpcInput is error", nil, utils.LogAttr("rpcInput.GetError()", CapStringLen(rpcInput.GetError().Error())))
 	}
 
 	result, usedDefaultValue, err := legacyParse(rpcInput, blockParser, dataSource)
