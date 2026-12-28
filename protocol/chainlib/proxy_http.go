@@ -39,10 +39,10 @@ type nodeHTTPReply struct {
 }
 
 // doHTTP sends req to the proxy's node: it applies the message's headers (an empty value deletes
-// the header), the url's auth headers and IP forwarding, then logRequest if set, and sends. A
-// transport failure is classified by HandleNodeError; a status the error handler rejects comes
-// back as an error carrying the node's Retry-After. The caller builds req, Content-Type
-// included, so a message header can still override it.
+// the header), the url's auth headers and IP forwarding, the router's User-Agent where none of them
+// gave one, then logRequest if set, and sends. A transport failure is classified by HandleNodeError;
+// a status the error handler rejects comes back as an error carrying the node's Retry-After. The
+// caller builds req, Content-Type included, so a message header can still override it.
 func (bcp *BaseChainProxy) doHTTP(ctx context.Context, req *http.Request, nodeHeaders []pairingtypes.Metadata, disableErrorHandling bool, apiName string, logRequest func(http.Header)) (*nodeHTTPReply, error) {
 	for _, header := range nodeHeaders {
 		if header.Value == "" {
@@ -53,6 +53,7 @@ func (bcp *BaseChainProxy) doHTTP(ctx context.Context, req *http.Request, nodeHe
 	}
 	bcp.NodeUrl.SetAuthHeaders(ctx, req.Header.Set)
 	bcp.NodeUrl.SetIpForwardingIfNecessary(ctx, req.Header.Set)
+	common.SetDefaultUserAgent(req.Header)
 	if logRequest != nil {
 		logRequest(req.Header)
 	}
@@ -72,6 +73,7 @@ func (bcp *BaseChainProxy) doHTTP(ctx context.Context, req *http.Request, nodeHe
 	}
 	// here we received a response that can be an error response with Code >300 or code < 200
 	if res.Body != nil {
+		common.BoundInflatedReply(res)
 		defer res.Body.Close()
 	}
 
