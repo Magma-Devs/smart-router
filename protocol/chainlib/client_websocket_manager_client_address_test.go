@@ -17,7 +17,7 @@ import (
 // the subscribe's context carries, and the address its connection came from.
 type subscribeOrigin struct {
 	clientAddress string
-	consumerIp    string
+	clientIp      string
 }
 
 // originRecordingSubscriptions acknowledges every subscribe and records its origin.
@@ -26,8 +26,8 @@ type originRecordingSubscriptions struct {
 	origins chan subscribeOrigin
 }
 
-func (m originRecordingSubscriptions) StartSubscription(ctx context.Context, _ ProtocolMessage, _, consumerIp, _ string, _ *metrics.RelayMetrics) (*pairingtypes.RelayReply, <-chan *pairingtypes.RelayReply, error) {
-	m.origins <- subscribeOrigin{clientAddress: SubscriptionClientAddressFrom(ctx), consumerIp: consumerIp}
+func (m originRecordingSubscriptions) StartSubscription(ctx context.Context, _ ProtocolMessage, _, clientIp, _ string, _ *metrics.RelayMetrics) (*pairingtypes.RelayReply, <-chan *pairingtypes.RelayReply, error) {
+	m.origins <- subscribeOrigin{clientAddress: SubscriptionClientAddressFrom(ctx), clientIp: clientIp}
 	return &pairingtypes.RelayReply{Data: []byte(`{"jsonrpc":"2.0","id":1,"result":"0x1"}`)}, nil, nil
 }
 
@@ -39,7 +39,7 @@ func (originRecordingSubscriptions) UnsubscribeAll(context.Context, string, stri
 // trusted gateway's X-Forwarded-For, and without a port. The subscription manager counts a client's
 // subscriptions against it, with the client's dApp, on every connection the client opens: the
 // connection's own address is the gateway's behind one, and its port differs on each connection.
-func TestConsumerWebsocketManager_ASubscribeCarriesTheClientsAddress(t *testing.T) {
+func TestClientWebsocketManager_ASubscribeCarriesTheClientsAddress(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		forwardedFor string
@@ -52,7 +52,7 @@ func TestConsumerWebsocketManager_ASubscribeCarriesTheClientsAddress(t *testing.
 			manager := originRecordingSubscriptions{origins: make(chan subscribeOrigin, 1)}
 			serveCtx, cancelServe := context.WithCancel(context.Background())
 			t.Cleanup(cancelServe)
-			logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+			logger, err := metrics.NewRPCLogs(nil, nil, nil)
 			require.NoError(t, err)
 			listener, addr := startTestJsonRPCListenerWithSubscriptions(t, serveCtx, common.DEFAULT_HEALTH_PATH, newWSSubscribeRelay(), logger, manager)
 			t.Cleanup(func() {
@@ -72,7 +72,7 @@ func TestConsumerWebsocketManager_ASubscribeCarriesTheClientsAddress(t *testing.
 			select {
 			case origin := <-manager.origins:
 				require.Equal(t, tc.want, origin.clientAddress)
-				require.Contains(t, origin.consumerIp, "127.0.0.1:", "the connection's own address, with its port")
+				require.Contains(t, origin.clientIp, "127.0.0.1:", "the connection's own address, with its port")
 			case <-time.After(5 * time.Second):
 				t.Fatal("the subscribe never reached the subscription manager")
 			}

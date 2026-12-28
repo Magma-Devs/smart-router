@@ -29,7 +29,8 @@ import (
 //
 // The cost is a null or [] that IS the answer, such as eth_getLogs over blocks with no logs: fetched
 // from a node on every request instead of from the cache. That direction costs a cache hit; the other
-// hands every caller a gap the chain does not have.
+// hands every caller a gap the chain does not have. One [] is kept: a single read's list of a block's
+// traces, for a block the request names (emptyBlockAnswerKept).
 //
 // A batch is judged element by element: the batch is one entry under one key, so one element that
 // answers with nothing would be replayed to every caller of the batch. Only the result member is
@@ -50,12 +51,53 @@ import (
 //
 // chainMessage is the request the reply answers; one that is no batch, or nil, is held to the first
 // rule only.
-func uncachedReplyReason(chainMessage chainlib.ChainMessageForSend, apiInterface string, data []byte) string {
+func uncachedReplyReason(chainMessage chainlib.ChainMessage, apiInterface string, data []byte) string {
 	requested := -1
 	if elements, isBatch := chainlib.BatchElements(chainMessage); isBatch {
 		requested = len(elements)
 	}
-	return replyCacheRefusal(apiInterface, data, requested)
+	what := replyCacheRefusal(apiInterface, data, requested)
+	if what == emptyListRefusal && requested < 0 && emptyBlockAnswerKept(chainMessage, apiInterface) {
+		return ""
+	}
+	return what
+}
+
+// emptyListRefusal is replyCacheRefusal's answer for a single reply whose result is [].
+const emptyListRefusal = "the result is " + emptyListResult
+
+// blockTraceMethods are the EVM reads that run one block again and answer with one element for each
+// of its transactions, so a block with no transactions answers []. A node that lacks the block, or the
+// state to run it on, has nothing to run and answers an error: go-ethereum, BSC, Bor, core-geth, Erigon,
+// Nethermind and Reth.
+//
+// Two reads whose [] looks the same are not here, because a node looks their answer up in a table it
+// can lack while it holds the block. eth_getBlockReceipts: Reth before v2.5.0 answers [] for a block
+// with transactions whose receipts it pruned (paradigmxyz/reth#25186). eth_getLogs: a node that has not
+// written the block's logs yet says that no log matched.
+var blockTraceMethods = map[string]struct{}{
+	"debug_traceBlockByNumber": {},
+	"debug_traceBlockByHash":   {},
+}
+
+// emptyBlockAnswerKept reports whether a [] that answers chainMessage is about a block with no
+// transactions, and so is kept like any other answer of its method. The request has to name its
+// block: by number, or by the hash debug_traceBlockByHash takes. For a tag it does not say which
+// block the [] is about, and the reply carries no number to tell: a node behind the router's tip
+// would have its older block's [] filed under the tip.
+func emptyBlockAnswerKept(chainMessage chainlib.ChainMessage, apiInterface string) bool {
+	if chainMessage == nil || apiInterface != spectypes.APIInterfaceJsonRPC {
+		return false
+	}
+	method := chainMessage.GetApi().GetName()
+	if _, blockTrace := blockTraceMethods[method]; !blockTrace {
+		return false
+	}
+	if heldByHash(method) {
+		return true
+	}
+	requestedBlock, _ := chainMessage.RequestedBlock()
+	return requestedBlock >= 0
 }
 
 // replyCacheRefusal is uncachedReplyReason's one read of data. requested is the
@@ -110,6 +152,9 @@ func batchReplyRefusal(batch []byte, requested int) string {
 	return ""
 }
 
+// emptyListResult is emptyResult's name for a result of [].
+const emptyListResult = "an empty list"
+
 // emptyResult reports whether obj is a single JSON-RPC reply whose top-level result member is null
 // ("null") or an empty list ("an empty list"), and "" for every other value. It reads only the members
 // in front of result (resultValueIndex) and the first bytes of the value, so a block-sized reply
@@ -142,7 +187,7 @@ func emptyResult(obj []byte) string {
 		}
 	case '[':
 		if j := rpcInterfaceMessages.SkipJSONWhitespace(value, 1); j < len(value) && value[j] == ']' {
-			return "an empty list"
+			return emptyListResult
 		}
 	}
 	return ""

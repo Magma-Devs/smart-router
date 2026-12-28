@@ -483,7 +483,9 @@ func TestGRPCJoin_AReplacementItsLastClientLeftIsNotAFailedAttempt(t *testing.T)
 	feed := feedOf(t, h.manager, "h")
 	require.Never(t, func() bool { return h.manager.heldOffForReplacements(h.in.Url, feed) }, 100*time.Millisecond, 5*time.Millisecond)
 	h.join("next")
-	require.Equal(t, int32(2), in.opened.Load())
+	// The open returns before the node's handler runs, so the node counts the stream a moment later.
+	require.Eventually(t, func() bool { return in.opened.Load() == 2 }, 5*time.Second, 5*time.Millisecond,
+		"the next client's replacement did not open on the url")
 }
 
 // TestGRPCJoin_AStreamsFirstMessageClearsTheReplacementHoldOff pins where the gRPC side clears a

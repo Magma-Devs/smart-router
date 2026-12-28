@@ -118,7 +118,7 @@ const (
 // is no longer one of the routes — until section 3's cooldown, the ways back are the health prober,
 // a last-resort trial from the blocked list, and the epoch rebuild.
 //
-// Guarded by ConsumerSessionManager.lock, like the blocked lists it describes.
+// Guarded by SessionManager.lock, like the blocked lists it describes.
 type BlockRecord struct {
 	// Reason is why the provider was blocked. Never empty in production.
 	Reason BlockReason

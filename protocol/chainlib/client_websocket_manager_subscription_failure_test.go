@@ -61,7 +61,7 @@ func dialFailingSubscriptions(t *testing.T, manager WSSubscriptionManager) *webs
 	}
 	serveCtx, cancelServe := context.WithCancel(context.Background())
 	t.Cleanup(cancelServe)
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	listener, addr := startTestJsonRPCListenerWithSubscriptions(t, serveCtx, "/health", relay, logger, manager)
 	t.Cleanup(func() {
@@ -176,8 +176,10 @@ func TestWebSocketSubscriptionFailure_IsAnsweredWithTheRoutersSentence(t *testin
 					want = c.masked
 				}
 				require.Equal(t, want, message, raw)
+				// The GUID is a random number, whose digits can hold a port's.
+				withoutGUID := strings.ReplaceAll(raw, guid, "")
 				for _, text := range []string{"192.0.2.10", "7001", "upstream.invalid", "192.0.2.20", "not available", "broken pipe", "retry after"} {
-					require.NotContains(t, raw, text)
+					require.NotContains(t, withoutGUID, text)
 				}
 			})
 		}

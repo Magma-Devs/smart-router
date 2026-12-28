@@ -14,7 +14,7 @@ var benchTestConfiguredNames = []string{"provider@primary0", "provider@primary1"
 
 // configureFromPairing records every provider the session manager holds as configured, the way the
 // router records its config at boot when every configured provider passed verification.
-func configureFromPairing(csm *ConsumerSessionManager) {
+func configureFromPairing(csm *SessionManager) {
 	csm.lock.RLock()
 	names := []string{}
 	for address := range csm.pairing {
@@ -49,7 +49,7 @@ func TestSelectedProvider_ANameNoProviderCarriesIsNotConfigured(t *testing.T) {
 // The other ways a pinned request is refused are not the caller's mistake, so they keep today's
 // SelectedProviderUnavailableError alone (owner's decision on MAG-3800): a configured provider that
 // is blocked, one that is out of rotation, one that does not serve the request's add-on, and a
-// backup provider, which a pin cannot be served by today.
+// backup provider that is blocked (a pin reaches a usable backup, MAG-6802).
 func TestSelectedProvider_AConfiguredProviderThatCannotServeIsNotMarked(t *testing.T) {
 	t.Run("blocked", func(t *testing.T) {
 		csm := setupBenchTestCSM(t, true)
@@ -84,8 +84,8 @@ func TestSelectedProvider_AConfiguredProviderThatCannotServeIsNotMarked(t *testi
 		pinned := mkProviderForBenchTest("provider@primary0")
 		capable := mkProviderForBenchTest("provider@primary1")
 		capable.Endpoints[0].Addons = map[string]struct{}{addon: {}}
-		csm := CreateConsumerSessionManager()
-		require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, map[uint64]*ConsumerSessionsWithProvider{0: pinned, 1: capable}, nil))
+		csm := CreateSessionManager()
+		require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, map[uint64]*ProviderSessions{0: pinned, 1: capable}, nil))
 		csm.SetConfiguredProviderNames([]string{"provider@primary0", "provider@primary1"})
 
 		_, err := csm.GetSessions(context.Background(), 1, cuForFirstRequest, NewUsedProviders(nil), servicedBlockNumber, addon, nil, common.NO_STATE, 0, "", "provider@primary0")
@@ -94,9 +94,10 @@ func TestSelectedProvider_AConfiguredProviderThatCannotServeIsNotMarked(t *testi
 		require.NotErrorIs(t, err, SelectedProviderNotConfiguredError)
 	})
 
-	t.Run("a backup provider", func(t *testing.T) {
+	t.Run("a blocked backup provider", func(t *testing.T) {
 		csm := setupBenchTestCSM(t, true)
 		csm.SetConfiguredProviderNames(benchTestConfiguredNames)
+		require.NoError(t, csm.blockProvider(context.Background(), "provider@backup0", BlockReasonExplicitSignal, false, firstEpochHeight, 0, 0, nil))
 
 		_, err := csm.GetSessions(context.Background(), 1, cuForFirstRequest, NewUsedProviders(nil), servicedBlockNumber, "", nil, common.NO_STATE, 0, "", "PROVIDER@BACKUP0")
 

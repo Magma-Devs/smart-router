@@ -35,7 +35,7 @@ func benchAfter(t *testing.T, value uint64) {
 // directRelayHarness wires one endpoint to one upstream through the real relay path.
 type directRelayHarness struct {
 	rpcss    *RPCSmartRouterServer
-	session  *routersession.SingleConsumerSession
+	session  *routersession.SingleSession
 	endpoint *routersession.Endpoint
 	// lostBroadcast is handed to relayInnerDirect as is; nil is a relay outside a broadcast.
 	lostBroadcast func(answeredWithNodeError bool) bool
@@ -100,7 +100,7 @@ func newDirectRelayHarnessServing(t *testing.T, handler http.HandlerFunc) *direc
 		Enabled:           true,
 		DirectConnections: []routersession.DirectRPCConnection{directConn},
 	}
-	cswp := &routersession.ConsumerSessionsWithProvider{
+	cswp := &routersession.ProviderSessions{
 		PublicAddress: "upstream-under-test",
 		PairingEpoch:  100,
 		Endpoints:     []*routersession.Endpoint{endpoint},
@@ -112,7 +112,7 @@ func newDirectRelayHarnessServing(t *testing.T, handler http.HandlerFunc) *direc
 		rpcss: &RPCSmartRouterServer{
 			listenEndpoint: &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
 		},
-		session: &routersession.SingleConsumerSession{
+		session: &routersession.SingleSession{
 			Parent: cswp,
 			Connection: &routersession.DirectRPCSessionConnection{
 				DirectConnection: directConn,

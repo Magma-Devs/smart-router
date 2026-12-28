@@ -320,6 +320,37 @@
       "notes": ""
     },
     {
+      "name": "rpc_endpoint_parked",
+      "type": "gauge",
+      "help": "Whether a backup provider is parked (1=unused within --chain-tracker-park-backups-after, polled on the slow heartbeat, its latest block up to one heartbeat old; 0=polled at the normal cadence).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_parked_checks_total",
+      "type": "counter",
+      "help": "Total times a request picked a backup whose latest block was from before it was parked, by what its poll had given when the request was routed (answered, failed, timeout, rate_limited, not_run, not_awaited).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "result"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "rpc_endpoint_requests_in_flight",
       "type": "gauge",
       "help": "Current number of in-flight relays for this RPC endpoint, by function.",
@@ -422,7 +453,7 @@
     {
       "name": "rpc_endpoint_tracker_gate_skips_total",
       "type": "counter",
-      "help": "Total per-endpoint tracker poll cycles suppressed by the traffic gate, by source (relay, peer, idle).",
+      "help": "Total per-endpoint tracker poll cycles suppressed by the traffic gate, by source (relay, peer, idle, parked).",
       "labels": [
         "spec",
         "apiInterface",
@@ -505,7 +536,7 @@
     {
       "name": "rpc_endpoint_url_out_of_rotation",
       "type": "gauge",
-      "help": "1 while one node url of a provider is out of rotation, labelled with why: unreachable (requests got no answer), node-error (the node answered with its own failure), access-refused (the url refused the router, 401/402/403 or gRPC 7/16, and so did the probe sent at once), head-stalled (it answers, but its block stopped moving while another url moved on), unspecified (should not appear). A url out for two reasons has two series. The series exists only while the url is out. Written once per probe cycle. url and internal_path as rpc_endpoint_url_latest_block.",
+      "help": "1 while one node url of a provider is out of rotation, labelled with why: unreachable (requests got no answer), node-error (the node answered with its own failure), access-refused (the url refused the router, 401/402/403 or gRPC 7/16, and so did the probe sent at once), head-stalled (it answers, but its block stopped moving while the chain moved on), unspecified (should not appear). A url out for two reasons has two series. The series exists only while the url is out. Written once per probe cycle. url and internal_path as rpc_endpoint_url_latest_block.",
       "labels": [
         "spec",
         "apiInterface",
@@ -882,7 +913,7 @@
     {
       "name": "smartrouter_cross_validation_failures_total",
       "type": "counter",
-      "help": "Cross-validation failures by reason (CrossValidationReason* enum: insufficient-responses, no-agreement, diversity-unmet, group-quorum-unmet, insufficient-capacity, insufficient-groups). Bounded — the reason set is a closed enum.",
+      "help": "Cross-validation failures by reason (CrossValidationReason* enum: insufficient-responses, no-agreement, diversity-unmet, group-quorum-unmet, compare-field-missing, insufficient-capacity, insufficient-groups). Bounded — the reason set is a closed enum.",
       "labels": [
         "spec",
         "apiInterface",
@@ -2888,6 +2919,11 @@
             {
               "name": "groups",
               "type": "array",
+              "always": false
+            },
+            {
+              "name": "compare_field",
+              "type": "string",
               "always": false
             },
             {

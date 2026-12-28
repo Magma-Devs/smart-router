@@ -99,11 +99,11 @@ func TestOTelUsageSink_BadEndpoint_DoesNotPanic(t *testing.T) {
 
 	// Optimizer-QoS path: also non-blocking, no panics, counters advance.
 	report := OptimizerQoSReportToSend{
-		Timestamp:        time.Now(),
-		ProviderAddress:  "provider@p",
-		ConsumerHostname: "host01",
-		ChainId:          "eth",
-		Epoch:            1234,
+		Timestamp:       time.Now(),
+		ProviderAddress: "provider@p",
+		Hostname:        "host01",
+		ChainId:         "eth",
+		Epoch:           1234,
 	}
 	require.NotPanics(t, func() {
 		for i := 0; i < 16; i++ {

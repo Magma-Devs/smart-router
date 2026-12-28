@@ -80,8 +80,8 @@ func TestSlowPolledWebSocketURL_IsNotJudgedByTheAgeOfItsReading(t *testing.T) {
 			NetworkAddress: url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{conn},
 		})
 	}
-	require.NoError(t, f.csm.UpdateAllProviders(f.epoch, map[uint64]*routersession.ConsumerSessionsWithProvider{
-		0: routersession.NewConsumerSessionWithProvider("node", endpoints, 999999, f.epoch, int64(1)),
+	require.NoError(t, f.csm.UpdateAllProviders(f.epoch, map[uint64]*routersession.ProviderSessions{
+		0: routersession.NewProviderSessions("node", endpoints, 999999, f.epoch, int64(1)),
 	}, nil))
 	f.server.reconcileChainTrackers(ctx, true)
 

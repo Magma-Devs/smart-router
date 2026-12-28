@@ -63,7 +63,7 @@ func newSuiLookupParser(t *testing.T) chainlib.ChainParser {
 func TestSuiGraphQLRelay_NullTransactionAsksAnotherProvider(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	chainParser := newSuiLookupParser(t)
 
@@ -143,7 +143,7 @@ func TestSuiGraphQLRelay_NullTransactionAsksAnotherProvider(t *testing.T) {
 // failed the quorum with HTTP 500 "insufficient-responses" instead of reaching the client as the null.
 func TestSuiGraphQLRelay_NullTransactionUnderCrossValidation(t *testing.T) {
 	rand.InitRandomSeed()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	chainParser := newSuiLookupParser(t)
 
@@ -185,7 +185,7 @@ func TestSuiGraphQLRelay_NullTransactionUnderCrossValidation(t *testing.T) {
 // included.
 func TestSuiGraphQLRelay_NullTransactionAsksOneMoreProvider(t *testing.T) {
 	rand.InitRandomSeed()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	chainParser := newSuiLookupParser(t)
 	null4 := []string{suiLookupNull, suiLookupNull, suiLookupNull, suiLookupNull}
@@ -227,15 +227,15 @@ func TestSuiGraphQLRelay_NullTransactionAsksOneMoreProvider(t *testing.T) {
 }
 
 // newSuiLookupServer is Sui GraphQL upstreams, primaries then backups, each answering its reply.
-func newSuiLookupServer(t *testing.T, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, primaries, backups []string) ([]int64, *RPCSmartRouterServer) {
+func newSuiLookupServer(t *testing.T, chainParser chainlib.ChainParser, logs *metrics.RPCLogs, primaries, backups []string) ([]int64, *RPCSmartRouterServer) {
 	t.Helper()
 	ctx := context.Background()
 	replies := append(append([]string{}, primaries...), backups...)
 	hits := make([]int64, len(replies))
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "SUI", ApiInterface: spectypes.APIInterfaceGraphQL}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "SUI")
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
-	tiers := []map[uint64]*routersession.ConsumerSessionsWithProvider{{}, {}}
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	tiers := []map[uint64]*routersession.ProviderSessions{{}, {}}
 	for i, reply := range replies {
 		counter := &hits[i]
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -247,7 +247,7 @@ func newSuiLookupServer(t *testing.T, chainParser chainlib.ChainParser, logs *me
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL + "/graphql"}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("sui-%d", i), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(fmt.Sprintf("sui-%d", i), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		tier := 0
 		if i >= len(primaries) {

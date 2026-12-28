@@ -38,7 +38,7 @@ var blockedFallbackUpstreams = []string{"alice", "bob", "carol"}
 func TestCrossValidation_NeverFallsBackToABlockedProvider(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -99,7 +99,7 @@ func TestCrossValidation_NeverFallsBackToABlockedProvider(t *testing.T) {
 // local upstream that answers every request and counts it. The ones named in switchedOff start with
 // their only endpoint out of rotation. With crossValidated set, an operator policy enables
 // cross-validation on eth_getBalance with its defaults.
-func newBlockedFallbackServer(t *testing.T, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, crossValidated bool, switchedOff []string) (map[string]*atomic.Int64, *RPCSmartRouterServer) {
+func newBlockedFallbackServer(t *testing.T, chainParser chainlib.ChainParser, logs *metrics.RPCLogs, crossValidated bool, switchedOff []string) (map[string]*atomic.Int64, *RPCSmartRouterServer) {
 	t.Helper()
 	ctx := context.Background()
 	out := make(map[string]bool, len(switchedOff))
@@ -108,10 +108,10 @@ func newBlockedFallbackServer(t *testing.T, chainParser chainlib.ChainParser, lo
 	}
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "ETH1")
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 
 	hits := make(map[string]*atomic.Int64, len(blockedFallbackUpstreams))
-	providers := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(blockedFallbackUpstreams))
+	providers := make(map[uint64]*routersession.ProviderSessions, len(blockedFallbackUpstreams))
 	for i, name := range blockedFallbackUpstreams {
 		counter := &atomic.Int64{}
 		hits[name] = counter
@@ -124,7 +124,7 @@ func newBlockedFallbackServer(t *testing.T, chainParser chainlib.ChainParser, lo
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: !out[name], DirectConnections: []routersession.DirectRPCConnection{connection}}
-		provider := routersession.NewConsumerSessionWithProvider(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		providers[uint64(i)] = provider
 	}
@@ -158,7 +158,7 @@ func newBlockedFallbackServer(t *testing.T, chainParser chainlib.ChainParser, lo
 func TestCrossValidation_TheCapacityGuardCountsOnlyProvidersWithAUrlForTheMethod(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)

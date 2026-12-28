@@ -315,6 +315,7 @@ func (m *EndpointMonitor) recordPeerObservation(endpointURL string, gen uint64, 
 	if _, exists := m.observations[endpointURL]; !exists {
 		m.observations[endpointURL] = EndpointObservation{}
 	}
+	defer m.noteReading(endpointURL) // once the store below has the block
 	// A peer pod's view never touches this pod's stall evidence (MAG-3986, D14), but its vote on
 	// the tip carries the same repeat flag so the router can drop it for a stalled endpoint.
 	repeat := m.tipRepeats(endpointURL, block)
