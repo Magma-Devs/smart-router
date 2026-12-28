@@ -35,9 +35,10 @@ import (
 
 // sharedStore is the store the test's routers share, with a client of the test's own.
 type sharedStore struct {
-	addr   string
-	prefix string // the routers' key-prefix, this test's alone
-	client *redis.Client
+	addr      string
+	prefix    string // the routers' key-prefix, this test's alone
+	client    *redis.Client
+	inProcess *miniredis.Miniredis // nil on a real store
 }
 
 func newSharedStore(t *testing.T) *sharedStore {
@@ -47,7 +48,8 @@ func newSharedStore(t *testing.T) *sharedStore {
 	require.NoError(t, err)
 	store := &sharedStore{addr: os.Getenv("RESP_CACHE_TEST_VALKEY_ADDR"), prefix: "mergetest-" + hex.EncodeToString(name)}
 	if store.addr == "" {
-		store.addr = miniredis.RunT(t).Addr()
+		store.inProcess = miniredis.RunT(t)
+		store.addr = store.inProcess.Addr()
 	}
 	store.client = redis.NewClient(&redis.Options{Addr: store.addr})
 	t.Cleanup(func() {
@@ -580,13 +582,54 @@ func TestStoreMerge_AHolderSlowerThanTheWait(t *testing.T) {
 	merge := mergeOf(t, events(), 12601)
 	require.Equal(t, common.CacheMergeLayerStore, merge["layer"])
 	// On the in-process server a claim does not expire by itself, so the wait runs to its limit.
-	// On a real server pod A's claim expires as the limit comes, and the lookup that follows
-	// finds no entry.
-	require.Contains(t, []any{common.CacheMergeWaitedOut, common.CacheMergeNotShared}, merge["ending"])
-	require.GreaterOrEqual(t, second.elapsed, wait)
+	// On a real server pod A's claim expires first, up to 60 ms before pod B's limit.
+	require.Equal(t, common.CacheMergeWaitedOut, merge["ending"])
+	require.GreaterOrEqual(t, second.elapsed, wait-60*time.Millisecond)
 	require.Less(t, second.elapsed, wait+400*time.Millisecond)
 	require.Equal(t, int32(1), podB.cache.taken.Load(), "it asked once, when it began, and did not take the claim over")
 	require.Zero(t, podB.cache.ended.Load())
+}
+
+// A pod that comes late to a holder slower than the wait: the claim runs out before the pod's own limit
+// comes. The holder had not answered when the time the claim allows was up, so the wait is counted
+// as waited_out, as a wait in the table on a flight that old is.
+func TestStoreMerge_AClaimThatRunsOut(t *testing.T) {
+	rand.InitRandomSeed()
+	store := newSharedStore(t)
+	const wait = 600 * time.Millisecond
+	podA := newMergePod(t, store, "a", podOptions{wait: wait, nodeDelay: 1500 * time.Millisecond})
+	podB := newMergePod(t, store, "b", podOptions{wait: wait, nodeDelay: 20 * time.Millisecond})
+	events := captureRelayEnds(t)
+
+	var first, second mergeAnswer
+	var both sync.WaitGroup
+	both.Add(2)
+	go func() {
+		defer both.Done()
+		first = podA.send(t, 12650, balanceWithID(1, "0x64"))
+	}()
+	go func() {
+		defer both.Done()
+		time.Sleep(400 * time.Millisecond)
+		second = podB.send(t, 12651, balanceWithID(2, "0x64"))
+	}()
+	if store.inProcess != nil {
+		// Its clock stands still: move it past the claim's life once pod B waits on it.
+		require.Eventually(t, func() bool { return podB.cache.read.Load() > 0 }, 3*time.Second, time.Millisecond)
+		time.Sleep(150 * time.Millisecond)
+		store.inProcess.FastForward(wait)
+	}
+	both.Wait()
+	require.NoError(t, first.err)
+	require.NoError(t, second.err)
+	require.Equal(t, "node-b", second.result.ProviderInfo.ProviderAddress)
+	merge := mergeOf(t, events(), 12651)
+	require.Equal(t, common.CacheMergeLayerStore, merge["layer"])
+	require.Equal(t, common.CacheMergeWaitedOut, merge["ending"])
+	require.Equal(t, "12650", merge["leader"])
+	require.Less(t, second.elapsed, wait-100*time.Millisecond, "when the claim went, not at pod B's own limit")
+	require.Equal(t, float64(1), podB.merges(t, common.CacheMergeLayerStore, common.CacheMergeWaitedOut))
+	require.Zero(t, podB.merges(t, common.CacheMergeLayerStore, common.CacheMergeNotShared))
 }
 
 // A claim nobody ends, as a router that died leaves: a pod waits on it up to its limit, goes to a
@@ -669,7 +712,7 @@ func TestStoreMerge_ADebugResetTakesTheClaims(t *testing.T) {
 	require.Less(t, second.elapsed, 600*time.Millisecond, "when the claim went, not when pod A's node answered or its own limit came")
 	merge := mergeOf(t, events(), 13201)
 	require.Equal(t, common.CacheMergeLayerStore, merge["layer"])
-	require.Equal(t, common.CacheMergeNotShared, merge["ending"], "the claim gone and no entry: nothing was stored for it")
+	require.Equal(t, common.CacheMergeWaitedOut, merge["ending"], "a claim that goes with no entry and no mark reads as one that ran out")
 	require.Zero(t, podA.merges(t, common.CacheMergeLayerStore, common.CacheMergeStoreError)+podB.merges(t, common.CacheMergeLayerStore, common.CacheMergeStoreError))
 
 	// Pod A ends its claim once, after its write: the key is free, and stays free.
@@ -978,6 +1021,78 @@ func TestStoreMerge_AWriteThatFails(t *testing.T) {
 	require.Equal(t, performance.MergeNothingStored, value)
 }
 
+// A leading request that hedged can have two writes out. A failed one does not end the claim while the
+// other can still store the entry, and nor does it while the request is not over, as another attempt
+// may yet write. The claim goes with the first write that stores the entry, and turns into the mark once
+// the last has failed.
+func TestStoreMerge_TwoWritesOfOneRequest(t *testing.T) {
+	rand.InitRandomSeed()
+	ctx := context.Background()
+	store := newSharedStore(t)
+	pod := newMergePod(t, store, "a", podOptions{})
+	block := int64(0)
+	taken := func(t *testing.T) (claim *mergeClaim, held func() string) {
+		block++
+		layer := pod.server.inflightMerge.store
+		claim = &mergeClaim{layer: layer, chainID: "ETH1", hash: []byte("hash"), block: block, owner: layer.ownerOf("1")}
+		holder, err := pod.cache.ClaimMerge(ctx, claim.chainID, claim.hash, claim.block, claim.owner, time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, claim.owner, holder)
+		return claim, func() string {
+			holder, err := pod.cache.ReadMergeClaim(ctx, claim.chainID, claim.hash, claim.block)
+			require.NoError(t, err)
+			return holder
+		}
+	}
+
+	t.Run("the first fails and the second stores", func(t *testing.T) {
+		claim, held := taken(t)
+		claim.writeBegins()
+		claim.writeBegins()
+		claim.requestEnded()
+		claim.writeReturned(false)
+		require.Equal(t, claim.owner, held(), "the entry may still be stored")
+		claim.writeReturned(true)
+		require.Empty(t, held())
+	})
+	t.Run("the first stores and the second fails", func(t *testing.T) {
+		claim, held := taken(t)
+		claim.writeBegins()
+		claim.writeBegins()
+		claim.requestEnded()
+		claim.writeReturned(true)
+		require.Empty(t, held(), "the entry is there: no other write is waited for")
+		claim.writeReturned(false)
+		require.Empty(t, held(), "and a failure after it marks nothing")
+	})
+	t.Run("both fail", func(t *testing.T) {
+		claim, held := taken(t)
+		claim.writeBegins()
+		claim.writeBegins()
+		claim.requestEnded()
+		claim.writeReturned(false)
+		claim.writeReturned(false)
+		require.Equal(t, performance.MergeNothingStored, held())
+	})
+	t.Run("one fails before the other begins", func(t *testing.T) {
+		claim, held := taken(t)
+		claim.writeBegins()
+		claim.writeReturned(false)
+		require.Equal(t, claim.owner, held(), "the request is not over")
+		claim.writeBegins()
+		claim.requestEnded()
+		claim.writeReturned(true)
+		require.Empty(t, held())
+	})
+	t.Run("one fails and no other begins", func(t *testing.T) {
+		claim, held := taken(t)
+		claim.writeBegins()
+		claim.writeReturned(false)
+		claim.requestEnded()
+		require.Eventually(t, func() bool { return held() == performance.MergeNothingStored }, 3*time.Second, 5*time.Millisecond)
+	})
+}
+
 // What the store layer adds to a router alone on its store: one claim call for each miss that
 // leads, and one more when its claim ends. Requests that wait in the table make none.
 func TestStoreMerge_WhatALeadingMissAdds(t *testing.T) {
@@ -1108,7 +1223,11 @@ func TestStoreMergeEndingAndLeader(t *testing.T) {
 		common.CacheLookupError:        common.CacheMergeStoreError,
 		common.CacheLookupTimeout:      common.CacheMergeStoreError,
 	} {
-		require.Equal(t, ending, storeMergeEnding(lookup), lookup)
+		require.Equal(t, ending, storeMergeEnding(lookup, false), lookup)
+		if ending == common.CacheMergeNotShared {
+			ending = common.CacheMergeWaitedOut
+		}
+		require.Equal(t, ending, storeMergeEnding(lookup, true), "%s, after the claim was seen", lookup)
 	}
 	require.Len(t, common.CacheLookupResults, 9, "a new lookup result needs an ending here")
 
