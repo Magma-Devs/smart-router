@@ -173,8 +173,8 @@ func ValidateUniqueProviderNames(lists ...[]*RPCStaticProviderEndpoint) error {
 	)
 }
 
-// GRPCConfigRefusal is a gRPC node url the router does not use for its grpc-config, or runs other
-// than its grpc-config reads (MAG-5134).
+// GRPCConfigRefusal is a gRPC node url the router does not use as it is configured, or runs other
+// than its config reads (MAG-5134).
 type GRPCConfigRefusal struct {
 	ChainID  string
 	Provider string
@@ -183,7 +183,7 @@ type GRPCConfigRefusal struct {
 	// Endpoint names the node url as a log line names a node: its provider's name and its
 	// fingerprint (metrics.NodeLogName).
 	Endpoint string
-	// Reason says what is wrong with the url's grpc-config, or how the router runs the url.
+	// Reason says what is wrong with the url or its grpc-config, or how the router runs the url.
 	Reason string
 
 	endpoint *RPCStaticProviderEndpoint
@@ -191,10 +191,14 @@ type GRPCConfigRefusal struct {
 }
 
 // GRPCConfigRefusals returns the gRPC node urls of static and backup the router refuses for their
-// grpc-config (MAG-5134), static first, each list in its order: a url whose grpc-config is not valid
-// on its own (common.GrpcConfig.Validate: an unknown descriptor-source, file without a
-// descriptor-set-path, a reflection-timeout out of bounds). Its connection rejects that grpc-config
-// before it dials, on every request, as it always did (initialize), so such a url sends nothing.
+// config (MAG-5134), static first, each list in its order:
+//   - a url the router does not relay to as written (GRPCNodeURLError: no grpc or grpcs scheme, or
+//     plaintext the config does not allow, MAG-6219);
+//   - a url whose grpc-config is not valid on its own (common.GrpcConfig.Validate: an unknown
+//     descriptor-source, file without a descriptor-set-path, a reflection-timeout out of bounds).
+//
+// Its connection rejects either before it dials, on every relay, as it always did (initialize), so
+// such a url answers no relay.
 //
 // A url is never refused for resolving definitions differently from the chain's other urls: it
 // shares definitions only with the urls that resolve them as it does (ChainDescriptorGroups), so a
@@ -213,7 +217,7 @@ func GRPCConfigRefusals(static, backup []*RPCStaticProviderEndpoint) []GRPCConfi
 // their grpc-config reads, static first, each list in its order, with Reason saying how:
 //   - hybrid with no descriptor-set-path, which runs as reflection alone
 //     (common.GrpcConfig.HybridWithoutPath), as the router always ran it;
-//   - an invalid grpc-config kept because every static gRPC url of its chain is invalid
+//   - an invalid url or grpc-config kept because every static gRPC url of its chain is invalid
 //     (GRPCConfigRefusals): it is kept, and fails every request before dialing, as it always did.
 //
 // They are warned of at boot, not refused.
@@ -241,7 +245,13 @@ func grpcConfigVerdicts(static, backup []*RPCStaticProviderEndpoint) (refusals, 
 			for i := range ext.NodeUrls {
 				url := &ext.NodeUrls[i]
 				verdict := GRPCConfigRefusal{ChainID: ext.ChainID, Provider: ext.Name, URL: utils.RedactURL(url.Url), Endpoint: metrics.NodeLogName(ext.Name, url.Url), endpoint: ext, index: i}
-				if err := url.GrpcConfig.Validate(); err != nil {
+				err := GRPCNodeURLError(url)
+				if err != nil {
+					err = metrics.NodeError(err, ext.Name, url.Url)
+				} else {
+					err = url.GrpcConfig.Validate()
+				}
+				if err != nil {
 					verdict.Reason = err.Error()
 					invalid = append(invalid, invalidURL{verdict: verdict, static: tier.static})
 					continue
@@ -258,7 +268,7 @@ func grpcConfigVerdicts(static, backup []*RPCStaticProviderEndpoint) (refusals, 
 	}
 	for _, url := range invalid {
 		if url.static && !validStatic[url.verdict.ChainID] {
-			url.verdict.Reason = "every static gRPC node url of the chain has an invalid grpc-config, so the url is kept, and fails every request before dialing, as before: " + url.verdict.Reason
+			url.verdict.Reason = "every static gRPC node url of the chain has an invalid url or grpc-config, so the url is kept, and fails every request before dialing, as before: " + url.verdict.Reason
 			warnings = append(warnings, url.verdict)
 			continue
 		}

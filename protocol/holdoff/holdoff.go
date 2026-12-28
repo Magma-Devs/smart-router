@@ -113,6 +113,9 @@ type Registry struct {
 	// seeded math/rand. randFloat is only called under mu.
 	now       func() time.Time
 	randFloat func() float64
+
+	// unmetered keeps this registry's events off the package's metrics (NewUnmeteredRegistry).
+	unmetered bool
 }
 
 func NewRegistry() *Registry {
@@ -122,6 +125,15 @@ func NewRegistry() *Registry {
 		now:       time.Now,
 		randFloat: rng.Float64,
 	}
+}
+
+// NewUnmeteredRegistry is NewRegistry for hold-offs that are not rate limits. The package's metrics
+// count rate limits, and an alert on them says the upstream answered 429, so nothing this registry
+// records is counted there.
+func NewUnmeteredRegistry() *Registry {
+	r := NewRegistry()
+	r.unmetered = true
+	return r
 }
 
 // NewRegistryWithClock is the deterministic variant for consumer tests: time comes from
@@ -183,12 +195,12 @@ func (r *Registry) RecordRateLimit(provider, url string, retryAfter time.Duratio
 		pauseEnd = ps.escalatedUntil
 	}
 	if pauseEnd.After(now) {
-		metricSuppressed(provider)
+		r.metricSuppressed(provider)
 		if retryAfter > e.readyAt.Sub(now) {
 			if d := r.boundedWithJitterLocked(retryAfter); now.Add(d).After(e.readyAt) {
 				e.readyAt = now.Add(d)
 				if e.readyAt.After(pauseEnd) {
-					metricRecorded(provider, d)
+					r.metricRecorded(provider, d)
 				}
 			}
 		}
@@ -200,7 +212,7 @@ func (r *Registry) RecordRateLimit(provider, url string, retryAfter time.Duratio
 		}
 		d = r.boundedWithJitterLocked(d)
 		e.readyAt = now.Add(d)
-		metricRecorded(provider, d)
+		r.metricRecorded(provider, d)
 	}
 
 	// Escalate when enough distinct URLs of this provider are held off at once. The
@@ -219,7 +231,7 @@ func (r *Registry) RecordRateLimit(provider, url string, retryAfter time.Duratio
 	}
 	if held >= EscalationDistinctURLs {
 		if !ps.escalatedUntil.After(now) {
-			metricEscalated(provider) // counted on the transition, not per refresh
+			r.metricEscalated(provider) // counted on the transition, not per refresh
 		}
 		ps.escalatedUntil = latest
 	}
@@ -268,7 +280,7 @@ func (r *Registry) clearLocked(provider, url string) {
 	}
 	_, hadEntry := ps.urls[url]
 	if hadEntry || ps.escalatedUntil.After(r.now()) {
-		metricCleared(provider) // only when the answer actually dropped a penalty
+		r.metricCleared(provider) // only when the answer actually dropped a penalty
 	}
 	delete(ps.urls, url)
 	ps.escalatedUntil = time.Time{}

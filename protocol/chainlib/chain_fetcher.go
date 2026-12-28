@@ -2214,7 +2214,8 @@ func (cf *ChainFetcher) readHead(ctx context.Context, router ChainRouter, chainP
 	return block, nil
 }
 
-// verifyWithRetries gives a check several chances, for a node still starting up.
+// verifyWithRetries gives a check several chances, for a node still starting up. An attempt that met a
+// null round is followed by one for the epoch before (headPastNullRound).
 func (cf *ChainFetcher) verifyWithRetries(ctx context.Context, router ChainRouter, chainParser ChainParser, verification VerificationContainer, latestBlock uint64) error {
 	var err error
 	for attempts := 0; attempts < 3; attempts++ {
@@ -2222,6 +2223,7 @@ func (cf *ChainFetcher) verifyWithRetries(ctx context.Context, router ChainRoute
 		if stopValidateRetries(err) || ctx.Err() != nil {
 			break
 		}
+		latestBlock = headPastNullRound(err, verification, latestBlock)
 	}
 	return deadlineContext(ctx, err)
 }
@@ -2311,6 +2313,9 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 	// made of the reply, for the refusal path (NodeRefusal, MAG-6269).
 	var refusal *NodeRefusal
 	defer func() { err = refusedBy(refusal, err) }()
+	// So is a node that answered that the height is a null round (headPastNullRound, MAG-6400).
+	nullRound := false
+	defer func() { err = atNullRound(nullRound, err) }()
 	parsing := &verification.ParseDirective
 
 	collectionType := verification.ConnectionType
@@ -2381,6 +2386,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 			utils.LogAttr("APIInterface", cf.endpoint.ApiInterface),
 		))
 	}
+	nullRound = isNullRoundReply(reply.RelayReply.Data)
 
 	// A reply the check cannot read is the node's error when the interface's checker says the node
 	// answered with one (a JSON-RPC error object, an error status).
@@ -2450,7 +2456,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 	parserError := parsedInput.GetParserError()
 	if parserError != "" {
 		return nodeFailure(unreadable, unshaped(utils.FormatWarning("[-] parser returned an error", nil,
-			utils.LogAttr("error", parserError),
+			utils.LogAttr("error", parser.CapStringLen(parserError)),
 			utils.LogAttr("chainId", chainId),
 			utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 			utils.LogAttr("Method", parsing.GetApiName()),
@@ -2465,7 +2471,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 				utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 				utils.LogAttr("Method", parsing.GetApiName()),
 				utils.LogAttr("Response", parser.CapStringLen(string(reply.RelayReply.Data))),
-				utils.LogAttr("rawParsedData", parsedInput.GetRawParsedData()),
+				utils.LogAttr("rawParsedData", parser.CapStringLen(parsedInput.GetRawParsedData())),
 			))
 		}
 		uint64ParsedResultAsNumber := uint64(parsedResultAsNumber)
@@ -2496,7 +2502,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 			return mismatch(utils.FormatWarning("[-] verify failed expected and received are different", nil,
 				utils.LogAttr("chainId", chainId),
 				utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
-				utils.LogAttr("rawParsedBlock", rawData),
+				utils.LogAttr("rawParsedBlock", parser.CapStringLen(rawData)),
 				utils.LogAttr("verification.Value", verification.Value),
 				utils.LogAttr("Method", parsing.GetApiName()),
 				utils.LogAttr("Extension", verification.Extension),
@@ -2511,7 +2517,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 		utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 		utils.LogAttr("verification", verification.Name),
 		utils.LogAttr("block", parsedInput.GetBlock()),
-		utils.LogAttr("rawData", parsedInput.GetRawParsedData()),
+		utils.LogAttr("rawData", parser.CapStringLen(parsedInput.GetRawParsedData())),
 		utils.LogAttr("verificationKey", verification.VerificationKey),
 		utils.LogAttr("apiInterface", cf.endpoint.ApiInterface),
 		utils.LogAttr("internalPath", proxyUrl.InternalPath),
@@ -2913,7 +2919,7 @@ func NotAnAnswerReplyError(chainMessage ChainMessageForSend, data []byte, httpSt
 	if !hasError {
 		return nil
 	}
-	return fmt.Errorf("reply is not an answer: %s", utils.RedactSecrets(message))
+	return fmt.Errorf("reply is not an answer: %s", utils.RedactSecrets(parser.CapStringLen(message)))
 }
 
 // RateLimitedErrorBody is RateLimitedReplyError for a caller holding the JSON-RPC error's code
@@ -2931,7 +2937,7 @@ func RateLimitedErrorBody(chainID string, code int, message string) error {
 			return nil
 		}
 	}
-	return common.RateLimited(fmt.Errorf("json-rpc error %d: %s", code, message), 0)
+	return common.RateLimited(fmt.Errorf("json-rpc error %d: %s", code, parser.CapStringLen(message)), 0)
 }
 
 // headReadWordingDecides reports whether a head read's error is one no specific row decided: no
@@ -2973,7 +2979,7 @@ func FormatResponseForParsing(reply *pairingtypes.RelayReply, chainMessage Chain
 	if customParsingMessage, ok := rpcMessage.(chainproxy.CustomParsingMessage); ok {
 		parserInput, err = customParsingMessage.NewParsableRPCInput(respData)
 		if err != nil {
-			return nil, utils.FormatError("failed creating NewParsableRPCInput from CustomParsingMessage", err, utils.Attribute{Key: "data", Value: string(respData)})
+			return nil, utils.FormatError("failed creating NewParsableRPCInput from CustomParsingMessage", err, utils.Attribute{Key: "data", Value: parser.CapStringLen(string(respData))})
 		}
 	} else {
 		parserInput = chainproxy.DefaultParsableRPCInput(respData)

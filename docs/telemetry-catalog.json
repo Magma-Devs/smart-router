@@ -2105,6 +2105,22 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_route_urls",
+      "type": "gauge",
+      "help": "How many distinct node urls, primaries and backups, a route has in each state (MAG-6837). route is <add-on or extension, or ->/<internal path, or ->: -/- is the base route, archive/- the archive one, -/v3 the base collection on /v3. state=in_rotation: requests are sent to the url. state=fallback: a request is sent to it only while no url of the route is in rotation (paused after a rate limit, taken out for a reason rpc_endpoint_url_out_of_rotation names, or held after a check that decided nothing). A url verification refused, or whose provider is out of the pairing, takes no request and is in neither. A url several entries list counts once, in rotation when any of them is. Both states are written every probe cycle for every configured route, 0 included, so in_rotation == 0 finds a route that lost its last url. A ws/wss url is not counted.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "route",
+        "state"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_served_lag_blocks",
       "type": "histogram",
       "help": "Blocks between the chain head the router knew and the block of each provider reply served to a client request for the chain's latest block. 0 is a reply at or ahead of the router's head. A cache hit, a reply about a historical block and the Solana family are not observed.",
@@ -4720,8 +4736,8 @@
       "code": 3307,
       "name": "CHAIN_SOLANA_EXCLUDED_FROM_INDEX",
       "category": "external",
-      "sub_category": "none",
-      "retryable": false,
+      "sub_category": "data_scope",
+      "retryable": true,
       "description": "Excluded from account secondary indexes (-32010)"
     },
     {

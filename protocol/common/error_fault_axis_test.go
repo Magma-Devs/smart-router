@@ -141,7 +141,7 @@ var faultAxisTable = []faultAxisCase{
 	{3304, "CHAIN_SOLANA_BLOCKHASH_NOT_FOUND", SubCategoryNone, false, ""},
 	{3305, "CHAIN_SOLANA_SIMULATION_FAILED", SubCategoryNone, false, ""},
 	{3306, "CHAIN_SOLANA_SIGNATURE_VERIFY_FAILED", SubCategoryNone, false, ""},
-	{3307, "CHAIN_SOLANA_EXCLUDED_FROM_INDEX", SubCategoryNone, false, ""},
+	{3307, "CHAIN_SOLANA_EXCLUDED_FROM_INDEX", SubCategoryDataScope, true, "Solana -32010: this node leaves the key out of its indexes; one that indexes it answers (MAG-6298)"},
 	{3308, "CHAIN_SOLANA_SIGNATURE_LENGTH_MISMATCH", SubCategoryNone, false, ""},
 	{3310, "CHAIN_SOLANA_TX_VERSION_UNSUPPORTED", SubCategoryNone, false, ""},
 	{3320, "CHAIN_STARKNET_FAILED_TO_RECEIVE_TX", SubCategoryNone, false, ""},

@@ -291,3 +291,33 @@ func TestReset_ForgetsTheFallRuns(t *testing.T) {
 	cs.NoteAnswer("lb", 5001) // past the old run's first, but that run is gone: this one starts a new run
 	require.Equal(t, lie, cs.GetLatestBlockAllowStale())
 }
+
+// TestGetAnswerCeiling_IsTheBoundAJumpIsHeldTo (MAG-6848): the highest block an answer can hold is the
+// outlier limit above the tip plus what the chain could have made since the tip moved, the bound
+// NoteAnswer holds a run to. There is none where GetCheckedLatestBlock has no tip.
+func TestGetAnswerCeiling_IsTheBoundAJumpIsHeldTo(t *testing.T) {
+	cs, clk := newTestState(t) // OutlierThreshold 100, TTL 10 s
+	_, ok := cs.GetAnswerCeiling()
+	require.False(t, ok, "no tip yet")
+	cs.SetLatestBlock(1000)
+	_, ok = cs.GetAnswerCeiling()
+	require.False(t, ok, "a provisional tip")
+
+	cs.SetLatestBlock(1050)
+	ceiling, ok := cs.GetAnswerCeiling()
+	require.True(t, ok)
+	require.Equal(t, int64(1150), ceiling, "a tip that has just moved")
+
+	clk.advance(9 * time.Second)
+	ceiling, ok = cs.GetAnswerCeiling()
+	require.True(t, ok)
+	require.Greater(t, ceiling, int64(1150), "it grows while the tip stands still")
+	cs.NoteAnswer("https://a", ceiling+1)
+	require.Empty(t, cs.jumpRuns, "a block above it starts no run")
+	cs.NoteAnswer("https://a", ceiling)
+	require.Len(t, cs.jumpRuns, 1)
+
+	clk.advance(2 * time.Second)
+	_, ok = cs.GetAnswerCeiling()
+	require.False(t, ok, "a tip that went stale")
+}

@@ -7,9 +7,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/require"
 
+	"github.com/magma-Devs/smart-router/ecosystem/cache/core"
+	"github.com/magma-Devs/smart-router/ecosystem/cache/redisstore"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/performance"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 )
 
@@ -75,9 +79,9 @@ func TestMergeTable_LeadWaitShare(t *testing.T) {
 		got <- mergeAwaited{entry, ending}
 	}()
 	shared := sharedBalance()
-	require.True(t, merge.share(leader, shared, false))
+	require.True(t, merge.share(leader, shared, 0))
 	require.Equal(t, mergeAwaited{shared, common.CacheMergeServed}, <-got)
-	require.False(t, merge.share(leader, shared, false), "a flight shares once")
+	require.False(t, merge.share(leader, shared, 0), "a flight shares once")
 	require.Empty(t, merge.flights)
 
 	// Another key, and the same hash at another block, are other flights.
@@ -161,7 +165,7 @@ func TestMergeTable_EndingWithNothingHoldsTheKeyLongerEachTime(t *testing.T) {
 	}
 	// One shared answer and the key starts over.
 	leader, _ := merge.join(keyA, "", time.Second)
-	require.True(t, merge.share(leader, sharedBalance(), false))
+	require.True(t, merge.share(leader, sharedBalance(), 0))
 	leader, _ = merge.join(keyA, "", time.Second)
 	merge.end(leader)
 	clock.add(time.Second)
@@ -223,7 +227,7 @@ func TestMergeTable_ASharedFlightStaysUntilItsWriteReturns(t *testing.T) {
 	merge, clock := mergeTable(time.Second)
 	leader, _ := merge.join(keyA, "", time.Second)
 	shared := sharedBalance()
-	require.True(t, merge.share(leader, shared, true))
+	require.True(t, merge.share(leader, shared, mergeLinger))
 	clock.add(3 * time.Second) // a slow write: the flight's age no longer matters
 	late, role := merge.join(keyA, "", time.Second)
 	require.Equal(t, mergeWait, role)
@@ -238,7 +242,7 @@ func TestMergeTable_ASharedFlightStaysUntilItsWriteReturns(t *testing.T) {
 func TestMergeTable_ASharedFlightDoesNotOutliveItsWrite(t *testing.T) {
 	merge, clock := mergeTable(time.Second)
 	leader, _ := merge.join(keyA, "", time.Second)
-	require.True(t, merge.share(leader, sharedBalance(), true))
+	require.True(t, merge.share(leader, sharedBalance(), mergeLinger))
 	clock.add(mergeLinger - time.Millisecond)
 	_, role := merge.join(keyA, "", time.Second)
 	require.Equal(t, mergeWait, role)
@@ -250,6 +254,46 @@ func TestMergeTable_ASharedFlightDoesNotOutliveItsWrite(t *testing.T) {
 	// The late landed of the old flight leaves the new one alone.
 	merge.landed(leader)
 	require.Same(t, next, merge.flights[keyA])
+}
+
+// A flight whose entry the cache would keep for less than the write's time limit answers new requests
+// for that long only, however long the write is out.
+func TestMergeTable_ASharedFlightDoesNotOutliveItsEntry(t *testing.T) {
+	merge, clock := mergeTable(time.Second)
+	leader, _ := merge.join(keyA, "", time.Second)
+	const lifetime = 500 * time.Millisecond
+	require.True(t, merge.share(leader, sharedBalance(), lifetime))
+	clock.add(lifetime - time.Millisecond)
+	_, role := merge.join(keyA, "", time.Second)
+	require.Equal(t, mergeWait, role)
+	clock.add(time.Millisecond)
+	_, role = merge.join(keyA, "", time.Second)
+	require.Equal(t, mergeLead, role)
+}
+
+// The linger is the entry's lifetime where the cache applies it: the backend's own, or a cache
+// server's defaults, and the write's time limit when the entry lives longer or for good.
+func TestLingerOf(t *testing.T) {
+	latest := &pairingtypes.RelayCacheSet{AverageBlockTime: int64(12 * time.Second)}
+	settled := &pairingtypes.RelayCacheSet{AverageBlockTime: int64(12 * time.Second), Finalized: true}
+	held := &pairingtypes.RelayCacheSet{AverageBlockTime: int64(12 * time.Second), KeepFor: int64(3 * time.Second)}
+	resp := func(policy core.Policy) performance.CacheBackend {
+		store, err := redisstore.New(redisstore.Config{Addresses: []string{miniredis.RunT(t).Addr()}})
+		require.NoError(t, err)
+		cache := performance.NewRespCache(store, policy)
+		t.Cleanup(func() { _ = cache.Close() })
+		return cache
+	}
+	short := resp(core.Policy{Finalized: 2 * time.Second, NonFinalized: 100 * time.Millisecond, NodeErrors: 50 * time.Millisecond})
+	forGood := resp(core.Policy{})
+
+	require.Equal(t, 1500*time.Millisecond, lingerOf(short, latest), "an eighth of the block time")
+	require.Equal(t, 2*time.Second, lingerOf(short, settled), "the backend's own lifetime")
+	require.Equal(t, 2*time.Second, lingerOf(short, held), "the writer's ask, within the longest lifetime")
+	require.Equal(t, 1500*time.Millisecond, lingerOf((*performance.Cache)(nil), latest), "a cache server's default")
+	require.Equal(t, 3*time.Second, lingerOf((*performance.Cache)(nil), held))
+	require.Equal(t, mergeLinger, lingerOf((*performance.Cache)(nil), settled), "an hour in the cache, but no longer than the write")
+	require.Equal(t, mergeLinger, lingerOf(forGood, settled), "an entry that never expires")
 }
 
 func TestMergeTable_AWaiterWhoseCallerLeaves(t *testing.T) {
@@ -289,7 +333,7 @@ func TestMergeTable_ALateEndOrShareChangesNothing(t *testing.T) {
 	merge, _ := mergeTable(time.Second)
 	first, _ := merge.join(keyA, "", time.Second)
 	merge.end(first)
-	require.False(t, merge.share(first, sharedBalance(), true), "the request ended: a write that comes later shares nothing")
+	require.False(t, merge.share(first, sharedBalance(), mergeLinger), "the request ended: a write that comes later shares nothing")
 	merge.landed(first)
 
 	// The seat of a request that leads nothing ends without a trace; a nil seat too.
@@ -319,7 +363,7 @@ func TestMergeTable_AResetEmptiesIt(t *testing.T) {
 	again, role := merge.join(keyA, "3", time.Second)
 	require.Equal(t, mergeLead, role, "a held key leads again")
 
-	require.True(t, merge.share(again, sharedBalance(), true))
+	require.True(t, merge.share(again, sharedBalance(), mergeLinger))
 	_, role = merge.join(keyA, "4", time.Second)
 	require.Equal(t, mergeWait, role, "a shared flight stays until its write returns")
 	merge.reset()
@@ -333,7 +377,7 @@ func TestMergeTable_AResetEmptiesIt(t *testing.T) {
 	fresh, role := merge.join(keyA, "7", time.Second)
 	require.Equal(t, mergeLead, role, "a flight still out takes no new arrival")
 	require.NotSame(t, out, fresh)
-	require.True(t, merge.share(out, sharedBalance(), false))
+	require.True(t, merge.share(out, sharedBalance(), 0))
 	entry, ending := merge.await(context.Background(), waiting, time.Second)
 	require.Equal(t, common.CacheMergeServed, ending, "the request already waiting is answered")
 	require.NotNil(t, entry)
@@ -355,10 +399,10 @@ func TestMergeTable_AResetEmptiesIt(t *testing.T) {
 func TestMergeTable_AFlightFromBeforeAResetLeavesTheNewOneAlone(t *testing.T) {
 	endings := map[string]func(merge *inflightMerge, old *mergeFlight){
 		"shares": func(merge *inflightMerge, old *mergeFlight) {
-			require.True(t, merge.share(old, sharedBalance(), false))
+			require.True(t, merge.share(old, sharedBalance(), 0))
 		},
 		"shares and its write lands": func(merge *inflightMerge, old *mergeFlight) {
-			require.True(t, merge.share(old, sharedBalance(), true))
+			require.True(t, merge.share(old, sharedBalance(), mergeLinger))
 			merge.landed(old)
 		},
 		"ends with nothing":      func(merge *inflightMerge, old *mergeFlight) { merge.end(old) },
@@ -386,7 +430,7 @@ func TestMergeTable_AFlightFromBeforeAResetLeavesTheNewOneAlone(t *testing.T) {
 	merge, _ := mergeTable(time.Second)
 	old, _ := merge.join(keyA, "1", time.Second)
 	merge.reset()
-	require.True(t, merge.share(old, sharedBalance(), true))
+	require.True(t, merge.share(old, sharedBalance(), mergeLinger))
 	_, role := merge.join(keyA, "2", time.Second)
 	require.Equal(t, mergeLead, role, "a flight outside the table takes no arrival while its write is out")
 }
@@ -430,7 +474,7 @@ func TestMergeTable_ManyAtOnce(t *testing.T) {
 	}
 	leader := <-leaders
 	require.Eventually(t, func() bool { return waitersOf(merge, leader) == requests-1 }, 5*time.Second, time.Millisecond)
-	require.True(t, merge.share(leader, sharedBalance(), false))
+	require.True(t, merge.share(leader, sharedBalance(), 0))
 	wait.Wait()
 	require.Len(t, served, requests-1)
 	require.Empty(t, leaders, "one leader")
