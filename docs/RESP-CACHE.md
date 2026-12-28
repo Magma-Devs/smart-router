@@ -637,13 +637,14 @@ sending.
 | --- | --- |
 | Key | `<key-prefix>:mrg:<chain>:<request hash>:<block>`: the relay entry's key with `mrg:` in place of `rel:f:` or `rel:t:`. Two routers agree on a claim exactly when they agree on the entry, so only routers on one `key-prefix` join. |
 | Value | The claim's name: the router process, a number, and the `GUID` of the request that took it. Or `-`, once its holder ended without storing an entry. |
-| Lifetime | The longest a request may wait on the holder: `--inflight-merge-wait`, or half the holder's attempt window when that is shorter. A claim whose router died expires by itself. The `-` mark lives 1 s. |
+| Lifetime | The longest a request may wait on the holder: `--inflight-merge-wait`, or half the holder's attempt window when that is shorter. A claim whose router died expires by itself, and so does one whose provider is slower than that. The `-` mark lives 1 s. |
 | Taken | By a read that no cache tier served and that is the first for its key on its own process, in one script call before it goes to a provider. The script sets the claim when the key is free, and answers who holds it. |
-| Ended | By its holder alone, in one script call, once the entry's write has returned. The claim is removed when the entry is stored. It is turned into `-` when no entry is: a reply the cache does not keep, a reply over `--cache-max-entry-bytes`, a write that failed, a request that ended with no answer. |
+| Ended | By its holder alone, in one script call, once the entry's write has returned. The claim is removed when the entry is stored. A holder that hedged can write twice, and the first write that stores the entry removes the claim. It is turned into `-` when no entry is stored and none can still be: a reply the cache does not keep, a reply over `--cache-max-entry-bytes`, a write that failed, a request that ended with no answer. |
 | Read | By a router that found the claim held: after 2 ms, then at doubling gaps up to 10 ms, until the claim is gone, reads `-`, or the request's own limit comes. Each read is one `GET`, where entries are read. |
 
 A router that sees the claim go makes one ordinary lookup and serves what that lookup serves, as a
-hit of the primary tier. One that reads `-` goes to a provider, and takes no claim while the mark
+hit of the primary tier. With no entry there the claim ran out: the router goes to a provider, and the
+wait is counted as `waited_out`. One that reads `-` goes to a provider, and takes no claim while the mark
 stays. One whose limit comes goes to a provider and leaves the claim as it is. The requests on a
 router's own process that wait for the request that talks to the store wait in memory, and add no
 store call.
