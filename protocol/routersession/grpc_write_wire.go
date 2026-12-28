@@ -111,6 +111,7 @@ func (g *GRPCDirectRPCConnection) invokeTransaction(ctx context.Context, method 
 	for key, value := range g.nodeUrl.GRPCAuthHeaders() {
 		request.Header.Set(key, value)
 	}
+	common.SetDefaultUserAgent(request.Header)
 	request.Header.Set("Content-Type", "application/grpc+proto")
 	request.Header.Set("TE", "trailers")
 	request.Header.Set("Grpc-Accept-Encoding", "gzip")
