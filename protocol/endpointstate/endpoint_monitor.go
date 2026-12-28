@@ -116,6 +116,11 @@ type EndpointMonitor struct {
 	// trackers, the probe loop and the consensus tick read it without a lock.
 	slowPolled atomic.Pointer[map[string]struct{}]
 
+	// outOfRotation holds the urls selection cannot route to, while the gate's window is wider than a
+	// block time (peer_observations.go): the traffic gate skips no poll of them. ReviewRotation
+	// replaces the whole set; the trackers read it without a lock.
+	outOfRotation atomic.Pointer[map[string]struct{}]
+
 	// Per-endpoint observation records (MAG-2158 / Topic A): the side-effect-free
 	// telemetry the probing layer (Topic D) and the per-chain ChainState (Topic C)
 	// read. Written by the poll path (RecordPollObservation) and the relay-harvest
@@ -1312,17 +1317,22 @@ func (m *EndpointMonitor) PollInterval() time.Duration {
 }
 
 // GateWindow is how old a relay's or another pod's reading may be and still replace a poll.
-func (m *EndpointMonitor) GateWindow() time.Duration { return m.relayGateFreshness }
+func (m *EndpointMonitor) GateWindow() time.Duration {
+	if m == nil {
+		return 0
+	}
+	return m.relayGateFreshness
+}
 
 // WorstCaseGapBetweenPolls is the longest a tracker of this monitor can go between two real polls
 // while they succeed. The traffic gate skips a poll while a relay or another pod's poll keeps the
 // endpoint's tip fresh, up to chaintracker.DefaultMaxRelaySkipsBeforePoll in a row, so the next
 // real poll can come that many PollIntervals plus one after the last.
 //
-// It does not shrink to one block time after the last relay, where the relay half of the gate
-// stops skipping. A skip on another pod's poll (MAG-2981) writes nothing on this pod, and a relay
-// writes the url's series only for the provider it went through, so for a url two providers share,
-// only the skip budget bounds the gap between this pod's writes.
+// It does not shrink to one gate window (GateWindow) after the last relay, where the relay half of
+// the gate stops skipping. A skip on another pod's poll (MAG-2981) writes nothing on this pod, and a
+// relay writes the url's series only for the provider it went through, so for a url two providers
+// share, only the skip budget bounds the gap between this pod's writes.
 func (m *EndpointMonitor) WorstCaseGapBetweenPolls() time.Duration {
 	if m == nil {
 		return 0

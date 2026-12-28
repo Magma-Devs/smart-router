@@ -1047,7 +1047,7 @@ func (s *Store) PublishEndpointObservation(ctx context.Context, key string, obs 
 // round trip (that server need not be the one whose TIME stamped the entry — see above),
 // no script: the read may be served by a reader endpoint (read-addresses), and plain commands
 // run there without question. The two commands are not atomic, and need not be — the time
-// between them is microseconds against a freshness window of a block time (the clock skew
+// between them is microseconds against a freshness window of a block time or more (the clock skew
 // between servers, when they differ, is the larger term; the TTL bounds it).
 func (s *Store) GetEndpointObservation(ctx context.Context, key string) (core.EndpointObservation, time.Duration, bool, error) {
 	pipe := s.read.Pipeline()

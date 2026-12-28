@@ -5710,6 +5710,9 @@ func (rpcss *RPCSmartRouterServer) runProbeCycle(appender probeQoSAppender, cfg 
 	// MAG-3986: after the re-enable pass, so an endpoint the probe just returned to rotation is
 	// counted as usable by never-empty. While idle it still runs, removing only (MAG-5742).
 	stallAddPaused := rpcss.runHeadStall(endpoints, startedAt)
+	// MAG-6866: on the rotation settled above, so a url that is out of it is polled at every cycle
+	// and comes back on this pod's own polls.
+	rpcss.endpointChainTrackerManager.ReviewRotation(endpoints)
 	// MAG-4275: on the rotation settled above, so a primary that just left it wakes a backup.
 	rpcss.updateParking(endpoints, startedAt)
 	// MAG-5244: last, so the per-url gauge shows what the re-enable pass and the head-stall step left.
