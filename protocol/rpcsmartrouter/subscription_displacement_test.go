@@ -205,9 +205,9 @@ func TestTakesAReplacement(t *testing.T) {
 				registry.RecordRateLimit("ws://"+name, "ws://"+name, time.Minute)
 			}
 			for _, name := range scenario.failedReplacement {
-				se.replacementFailed(context.Background(), "ws://"+name, errors.New("connection refused"))
+				se.replacementFailed(context.Background(), "ws://"+name, subscriptionFeed{}, errors.New("connection refused"))
 			}
-			assert.Equal(t, scenario.want, se.takesAReplacement(context.Background(), "ws://"+scenario.url, ""))
+			assert.Equal(t, scenario.want, se.takesAReplacement(context.Background(), "ws://"+scenario.url, subscriptionFeed{}))
 		})
 	}
 }

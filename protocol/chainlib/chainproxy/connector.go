@@ -358,8 +358,8 @@ func (connector *GRPCConnector) getTransportCredentials() credentials.TransportC
 
 // grpcDialAddress converts a configured node URL into what grpc.DialContext expects.
 // DialContext takes host:port; the grpc:// / grpcs:// prefixes are a config-time
-// convention enforced by the direct-RPC validator (see
-// protocol/routersession/direct_rpc_connection.go validateURL). The grpcs:// form also
+// convention enforced by one rule at boot and on every relay (see
+// protocol/routersession/direct_rpc_connection.go GRPCNodeURLError). The grpcs:// form also
 // implies TLS.
 //
 // EVERY dial site must go through this. increaseNumberOfClients used to dial the raw

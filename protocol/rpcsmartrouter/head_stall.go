@@ -37,8 +37,15 @@ import (
 //     The cycles prove the url kept answering, so it is never judged on silence. The grace is the
 //     clock: cycles alone are 5 minutes on Bitcoin, where every healthy url sits on one block for
 //     10, so the first url to report a new block had all the others marked;
-//   - remove only when the endpoint's highest block goes ABOVE the one it was stuck on (D9, H2) — never because
+//   - remove only when the endpoint answers ABOVE the block it was stuck on (D9, H2) — never because
 //     the counter restarted, which also happens when a tracker is recreated;
+//   - judge a url by blocks the chain could have reached (MAG-6848). The highest block only goes up,
+//     so one answer far above the chain used to put a url above the tip for good, and it was never
+//     marked again. Such an answer no longer raises it (EndpointObservation.NoteAnsweredBlock); it
+//     is the url's last answer only. A url whose last answer is above its highest block is not
+//     standing on that block: it is not marked, and if it is out it comes back. That is what lets in
+//     a url that recovers further ahead of a lagging tip than the guard allows. When the answer was
+//     a wrong one, the url is judged on its highest block again from its next answer;
 //   - never take out the last usable endpoint of this chain and interface, across both tiers (D13);
 //     re-checked every cycle, releasing the stuck endpoint on the highest block when nothing else is
 //     usable (D22, D26).
@@ -272,9 +279,15 @@ func runHeadStallStep(
 		return true
 	}
 
+	// movedAbove reports whether the url has answered above block: its highest block, or its last
+	// answer when that is too far above the tip to be taken as its highest block (MAG-6848).
+	movedAbove := func(obs endpointstate.EndpointObservation, block int64) bool {
+		return max(obs.HighestBlockSeen, obs.LastAnsweredBlock) > block
+	}
+
 	// wouldMark is the add rule of step 2: N cycles in a row without moving, for at least the
 	// grace, while the chain tip is above the url's highest block. A url with no stamp has not
-	// answered yet, and is not judged.
+	// answered yet, and is not judged. Nor is one whose last answer is above its highest block.
 	//
 	// If the tip is not above the url, the chain itself is quiet (a testnet with no traffic, a halt),
 	// every url answers the same block, and none of them is at fault. Why the tip is the bar is in
@@ -282,23 +295,23 @@ func runHeadStallStep(
 	// url verification holds out of rotation is not in the bar at all, as it never votes on the tip
 	// (unverifiedVoter, MAG-5134).
 	wouldMark := func(obs endpointstate.EndpointObservation) bool {
-		if obs.HighestBlockSince.IsZero() {
+		if obs.HighestBlockSince.IsZero() || movedAbove(obs, obs.HighestBlockSeen) {
 			return false
 		}
 		return obs.SameBlockCycles >= n && now.Sub(obs.HighestBlockSince) >= grace &&
 			obs.HighestBlockSeen > 0 && obs.HighestBlockSeen < chainTip
 	}
 
-	// 1. Remove: the url answered above the block it was stuck on. Its highest block, not its last
-	// answer: a frozen Solana node alternates between its confirmed and finalized slot, and the
-	// higher of the two is what it was stuck on.
+	// 1. Remove: the url answered above the block it was stuck on, which is its highest block when it
+	// was marked, not its last answer: a frozen Solana node alternates between its confirmed and
+	// finalized slot, and the higher of the two is what it was stuck on.
 	for _, g := range groups {
 		rec, held := stuckRecord(g)
 		if !held {
 			continue
 		}
 		obs, _ := getObservation(g.url)
-		if obs.HighestBlockSeen <= rec.Block {
+		if !movedAbove(obs, rec.Block) {
 			continue
 		}
 		// While add is paused, a url that moved once and froze again behind the tip stays out:

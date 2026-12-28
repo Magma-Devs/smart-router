@@ -724,6 +724,24 @@ func (cs *ChainState) GetCheckedLatestBlock() (int64, bool) {
 	return cs.freshLatestLocked(cs.effectiveNow())
 }
 
+// GetAnswerCeiling is the highest block a url's answer can hold now and still be a head of this
+// chain: the bound NoteAnswer and Recompute hold a jump to (jumpBoundLocked). It reports (0, false)
+// where GetCheckedLatestBlock does, while the tip is provisional or not fresh, as there is then no
+// tip to measure an answer from.
+//
+// The bound, and not OutlierThreshold alone, because it grows for as long as the tip does not move:
+// a url far ahead of a tip that frozen urls hold is within it, and a block no chain could have
+// reached is not, however often it is answered.
+func (cs *ChainState) GetAnswerCeiling() (int64, bool) {
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
+	now := cs.effectiveNow()
+	if _, fresh := cs.freshLatestLocked(now); !fresh || cs.provisional {
+		return 0, false
+	}
+	return cs.jumpBoundLocked(now), true
+}
+
 // GetLatestBlockWithTime is GetLatestBlock plus the wall-clock at which the current tip BLOCK was
 // ESTABLISHED (latestSince), returned atomically under one lock. Consumers that compute a
 // time-based sync lag (the provider optimizer's sync dimension, the probe cycle) measure "how long

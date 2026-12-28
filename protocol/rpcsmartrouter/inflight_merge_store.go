@@ -71,34 +71,45 @@ type mergeClaim struct {
 	block   int64
 	owner   string
 
-	mu      sync.Mutex
-	writing bool // the entry's write is out: the claim ends when it returns
-	ended   bool
+	mu sync.Mutex
+	// writes is the entry's writes that are out. A request that hedged can have two: each attempt
+	// writes its own answer.
+	writes      int
+	requestOver bool
+	ended       bool
 }
 
 // writeBegins says the entry the claim stands for is on its way to the store. From here the claim
-// ends when that write returns, which is after the request has its answer.
+// ends when a write of it returns, which is after the request has its answer.
 func (c *mergeClaim) writeBegins() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.writing = true
+	c.writes++
 }
 
-// writeReturned ends the claim once the entry's write has returned: removed when the entry is
-// stored, so a process that sees the claim gone finds the entry, and turned into the "nothing
-// stored" mark when the write failed.
+// writeReturned says one of the entry's writes has returned. The claim is removed as soon as the
+// entry is stored, so a process that sees the claim gone finds the entry. A write that failed turns it
+// into the "nothing stored" mark only when no other can still store the entry: none is out, and the
+// request, whose other attempts could begin one, is over.
 func (c *mergeClaim) writeReturned(stored bool) {
 	if c == nil {
 		return
 	}
-	c.end(stored)
+	c.mu.Lock()
+	c.writes--
+	nothing := c.writes == 0 && c.requestOver
+	c.mu.Unlock()
+	if stored || nothing {
+		c.end(stored)
+	}
 }
 
 // requestEnded ends a claim no write is carrying: the request stored nothing under its key. The
 // store call runs off the request's path.
 func (c *mergeClaim) requestEnded() {
 	c.mu.Lock()
-	writing := c.writing
+	c.requestOver = true
+	writing := c.writes > 0
 	c.mu.Unlock()
 	if !writing {
 		go c.end(false)
@@ -125,34 +136,37 @@ func (c *mergeClaim) end(stored bool) {
 }
 
 // awaitRelease reads the claim on key until its holder ends it or deadline comes. "" says the
-// claim is gone, so the entry is in the store or never will be; otherwise the wait's ending.
-func (s *storeMerge) awaitRelease(ctx context.Context, claim *mergeClaim, deadline time.Time, now func() time.Time) string {
+// claim is gone, so the entry is in the store or never will be; otherwise the wait's ending. seen
+// says the claim was there on an earlier read. A claim is only ever removed once its entry is stored,
+// and is marked when nothing was, so one that was seen and is gone with no entry ran out.
+func (s *storeMerge) awaitRelease(ctx context.Context, claim *mergeClaim, deadline time.Time, now func() time.Time) (ending string, seen bool) {
 	gap := mergeFirstPoll
 	for {
 		left := deadline.Sub(now())
 		if left <= 0 {
-			return common.CacheMergeWaitedOut
+			return common.CacheMergeWaitedOut, seen
 		}
 		timer := time.NewTimer(min(gap, left))
 		select {
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
-			return common.CacheMergeCancelled
+			return common.CacheMergeCancelled, seen
 		}
 		callCtx, cancel := context.WithTimeout(ctx, common.CacheTimeout)
 		holder, err := s.claims.ReadMergeClaim(callCtx, claim.chainID, claim.hash, claim.block)
 		cancel()
 		switch {
 		case err != nil && ctx.Err() != nil:
-			return common.CacheMergeCancelled
+			return common.CacheMergeCancelled, seen
 		case err != nil:
-			return common.CacheMergeStoreError
+			return common.CacheMergeStoreError, seen
 		case holder == "":
-			return ""
+			return "", seen
 		case holder == performance.MergeNothingStored:
-			return common.CacheMergeNotShared
+			return common.CacheMergeNotShared, seen
 		}
+		seen = true
 		gap = min(2*gap, mergeMaxPoll)
 	}
 }
@@ -172,12 +186,17 @@ func claimResult(holder, owner string, err error) string {
 }
 
 // storeMergeEnding is how a wait on another process ends, from the result of the lookup made once
-// its claim was gone.
-func storeMergeEnding(lookup string) string {
+// its claim was gone. ranOut says the claim was there while the request waited, so with no entry it
+// ran out (awaitRelease). Its life is the longest a request may wait on its holder, so that is the
+// wait's limit coming, as a flight's age is in the table.
+func storeMergeEnding(lookup string, ranOut bool) string {
 	switch lookup {
 	case common.CacheLookupHit:
 		return common.CacheMergeServed
 	case common.CacheLookupNotFound, common.CacheLookupMiss:
+		if ranOut {
+			return common.CacheMergeWaitedOut
+		}
 		return common.CacheMergeNotShared
 	case common.CacheLookupError, common.CacheLookupTimeout:
 		return common.CacheMergeStoreError
@@ -240,7 +259,7 @@ func (rpcss *RPCSmartRouterServer) mergeAcrossPods(ctx context.Context, step *ca
 	// Another process is out to a provider for this key. The wait is time spent on its provider's
 	// answer, as a wait in the table is.
 	onPeer := beginProviderCall(ctx)
-	ending := layer.awaitRelease(ctx, claim, flight.started.Add(limit), merge.now)
+	ending, seen := layer.awaitRelease(ctx, claim, flight.started.Add(limit), merge.now)
 	waited := common.CacheMerge{Layer: common.CacheMergeLayerStore, Ending: ending, Wait: onPeer.end(), Leader: claimLeader(holder)}
 
 	var entry *pairingtypes.CacheRelayReply
@@ -250,7 +269,7 @@ func (rpcss *RPCSmartRouterServer) mergeAcrossPods(ctx context.Context, step *ca
 		var lookup string
 		var hit bool
 		entry, read, lookup, hit = rpcss.lookUpPrimary(ctx, step, report)
-		waited.Ending = storeMergeEnding(lookup)
+		waited.Ending = storeMergeEnding(lookup, seen)
 		if !hit {
 			entry = nil
 		}
@@ -263,7 +282,7 @@ func (rpcss *RPCSmartRouterServer) mergeAcrossPods(ctx context.Context, step *ca
 	}
 	// The requests waiting on this one in the table are answered with the same entry. It is in
 	// the store, so the flight does not stay for new arrivals: a lookup finds it.
-	merge.share(flight, mergedEntryOf(entry, step.keyBlock), false)
+	merge.share(flight, mergedEntryOf(entry, step.keyBlock), 0)
 	rpcss.servePrimaryEntry(ctx, step, entry, read, report.ServedBy(common.CacheTierPrimary))
 	return true
 }
