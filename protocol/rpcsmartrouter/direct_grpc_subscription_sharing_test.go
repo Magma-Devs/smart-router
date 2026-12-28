@@ -630,6 +630,12 @@ func newGrpcSubscriptionMessageWithRequest(t *testing.T, requestData []byte) cha
 // too: a stateful one makes the subscription a write.
 func newGrpcSubscriptionMessageWithCategory(t *testing.T, requestData []byte, category spectypes.SpecCategory) chainlib.ChainMessage {
 	t.Helper()
+	return newGrpcSubscriptionMessageTo(t, streamingMethodPath, requestData, category)
+}
+
+// newGrpcSubscriptionMessageTo is the same, for a streaming method of the test's choice.
+func newGrpcSubscriptionMessageTo(t *testing.T, methodPath string, requestData []byte, category spectypes.SpecCategory) chainlib.ChainMessage {
+	t.Helper()
 
 	parser, err := chainlib.NewChainParser(spectypes.APIInterfaceGrpc)
 	require.NoError(t, err)
@@ -641,19 +647,19 @@ func newGrpcSubscriptionMessageWithCategory(t *testing.T, requestData []byte, ca
 			Enabled:        true,
 			CollectionData: spectypes.CollectionData{ApiInterface: spectypes.APIInterfaceGrpc},
 			Apis: []*spectypes.Api{{
-				Name:         streamingMethodPath,
+				Name:         methodPath,
 				Enabled:      true,
 				ComputeUnits: 10,
 				Category:     category,
 			}},
 			ParseDirectives: []*spectypes.ParseDirective{{
 				FunctionTag: spectypes.FUNCTION_TAG_SUBSCRIBE,
-				ApiName:     streamingMethodPath,
+				ApiName:     methodPath,
 			}},
 		}},
 	})
 
-	message, err := parser.ParseMsg(streamingMethodPath, requestData, "", nil, extensionslib.ExtensionInfo{LatestBlock: 0})
+	message, err := parser.ParseMsg(methodPath, requestData, "", nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 	require.NoError(t, err)
 	require.True(t, chainlib.IsGrpcSubscription(message), "the fixture must classify as a gRPC subscription")
 	return message

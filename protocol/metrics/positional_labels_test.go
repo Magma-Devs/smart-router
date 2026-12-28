@@ -105,6 +105,7 @@ func TestPositionalLabels_EveryWrappedMetric(t *testing.T) {
 		{"rpc_endpoint_tracker_gate_errors_total", func() { m.RecordTrackerGateError(positionalSpec, api, endpoint, "posOp") }, withLabel(byEndpoint, "op", "posOp")},
 		{"rpc_endpoint_tracker_gate_skips_total", func() { m.RecordTrackerGateSkip(positionalSpec, api, endpoint, "posSource") }, withLabel(byEndpoint, "source", "posSource")},
 		{"rpc_endpoint_parked", func() { m.PublishParkedBackups(positionalSpec, api, map[string]bool{endpoint: true}) }, byEndpoint},
+		{"smartrouter_route_urls", func() { m.PublishRouteURLs(positionalSpec, api, map[string]RouteURLs{"posRoute": {}}) }, map[string]string{"spec": positionalSpec, "apiInterface": api, "route": "posRoute", "state": "in_rotation"}},
 		{"rpc_endpoint_parked_checks_total", func() { m.RecordParkedCheck(positionalSpec, api, endpoint, "posResult") }, withLabel(byEndpoint, "result", "posResult")},
 		{"rpc_endpoint_url_latest_block", func() { m.SetProviderURLLatestBlock(positionalSpec, api, provider, nodeURL, 9, time.Minute) }, byURL},
 		{"rpc_endpoint_url_answered_until_seconds", func() { m.SetProviderURLLatestBlock(positionalSpec, api, provider, nodeURL, 9, time.Minute) }, byURL},

@@ -865,7 +865,7 @@ JSON 500 to a write's client as the node's answer. A 5xx whose body was not JSON
 have passed the request on (a gateway's 502 or 504), was still struck by its status.
 
 **What one node software writes is a chain row.** The Substrate sidecar, the Cosmos gRPC-gateway,
-nodeos and MultiversX each word their errors their own way, so their rows are keyed by chain family
+nodeos, MultiversX and toncenter each word their errors their own way, so their rows are keyed by chain family
 and transport (`chainInterfaceErrorMappings`) and run after the family's own rows and before the
 generic table (MAG-5253). A refused transaction's message carries the node's log, which is free
 text, so the broadcast-refusal rows (§10) read it by its code before any chain row does:
@@ -903,7 +903,7 @@ reads those of its chains too, CANTO's for an `EVM` row: write it in its node so
 
 **A chain with no family keeps every node software's REST rows.** Its node software is not known,
 so no row can be ruled out, and a root spec missing from `rootChainFamilies` or a custom static spec
-would otherwise lose the ten rows below without a word. Such a chain's REST replies are read as
+would otherwise lose the rows below without a word. Such a chain's REST replies are read as
 every chain's were before MAG-5253, except that the rows now run ahead of the generic table, as a
 family's do.
 
@@ -927,6 +927,25 @@ CANTO. That costs a list a new chain must be added to.
 | CosmosSDK, EVM (CANTO's gateway) | `500` + CometBFT's "could not find validator set for height #N", at the start of the message | `CHAIN_DATA_NOT_AVAILABLE` | yes | no (data-scope) |
 | EVM (EOS's nodeos) | `400` + nodeos's message "Unknown Block", at the start of the message with nothing after it | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
 | MultiversX | `500` + "transaction not found" | `CHAIN_TX_NOT_FOUND` | yes | no (data-scope) |
+| TON (toncenter) | `500` + `LITE_SERVER_…: cannot find block …: ltdb: block not found` (or `lt`, `ts` or `seqno not in db`), and the same behind getTransactions' "cannot compute block with specified transaction: " | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
+| TON (toncenter) | `500` + `LITE_SERVER_…: cannot locate transaction in block with specified logical time` | `CHAIN_TX_NOT_FOUND` | yes | no (data-scope) |
+| TON (toncenter) | `500` + `LITE_SERVER_…: cannot apply external message to current state : ` and then "inbound external message rejected by …" or "Failed to unpack account state" | `CHAIN_TX_REJECTED` | no | no |
+| TON (toncenter) | `500` + `LITE_SERVER_…: cannot send external message : duplicate message` | `CHAIN_TX_ALREADY_KNOWN` | no | no |
+| TON (toncenter) | `500` + `INVALID_BAG_OF_CELLS: …` or `Failed to unpack Message` | `USER_INVALID_PARAMS` | no | no |
+
+**toncenter answers every error with a 500** (MAG-6272): `{"ok":false,"error":"…","code":500}` on v2, and
+`{"error":"…"}` on v3's `/message`. The text is tonlib's: `LITE_SERVER_`, the node's error code in words
+(`NOTREADY`, `UNKNOWN`), and the node's own text. So the status says nothing about the node, and a row reads
+only a text a healthy node writes about the request, at the start of the message: a refused message's text goes
+on with the log of the contract that refused it. Every other text under the `500` stays
+`NODE_INTERNAL_ERROR`, at fault: a node that did not answer (`LITE_SERVER_NETWORK`), timed out, or is not
+ready for another reason. The contract's exit code is not read, because it is the contract's own: a stale seqno is
+33 on wallet v3 and v4 and 133 on v5. The bodies were captured on 2026-12-28, except the duplicate's, which is
+written from the node's source.
+
+A write takes none of these rows as the node's answer (`restWriteAnswersHeldUnderAStatus`, §10): the client keeps
+getting `OUTCOME_UNKNOWN`, as before the rows. A wallet answers a message that already ran with the stale-seqno
+refusal, and a duplicate is one the node took, so neither says the write did not run.
 
 The generic REST rows, for every chain:
 
@@ -1016,7 +1035,7 @@ not at fault, and on a broadcast a sibling's acceptance still wins. A body no su
 
 A JSON `500` is claimed too, whenever its verdict does not put the endpoint at fault (MAG-4061),
 whichever row gives it: a REST chain row (§9.1: a Cosmos pruned height or malformed address, a Sidecar
-unknown block hash, a MultiversX missing transaction), a family row (a Cosmos `account sequence
+unknown block hash, a MultiversX missing transaction, a block a TON node does not hold), a family row (a Cosmos `account sequence
 mismatch` on `/cosmos/tx/v1beta1/simulate`, `insufficient fees`). Those verdicts
 already took no strike, but the session release read the `500` before them and scored the endpoint
 as failed, so it lost availability on every such answer: a client asking for a pruned height, or a
@@ -1102,7 +1121,7 @@ reading was the wrong one.
   `num must be non-positive number.` is 4003 `USER_INVALID_PARAMS`, and
   `id must be legal block hash.` is 3380 `CHAIN_TRON_BLOCK_HASH_NOT_HELD`, because a node behind the
   others also answers it for a new block's hash: retried without blame, as 2020 is, but a reply a
-  row recognises, so C3 in the success rate, where 2020 under a 200 is R-G's unknown. TON's `{"ok":false}` is not read. TON's
+  row recognises, so C3 in the success rate, where 2020 under a 200 is R-G's unknown. TON's `{"ok":false}` inside a 200 is not read. TON's
   `/sendBoc` refuses with a 500, which this section already reads.
 - An **empty 2xx** to a write is still served as the answer and still ends a broadcast, as is a
   plain-text or binary 2xx, unless the write's chain declares `plain_text` and the list does not

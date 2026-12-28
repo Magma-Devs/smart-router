@@ -40,6 +40,23 @@ func TestMetrics_RecordEscalateClear(t *testing.T) {
 	require.Equal(t, float64(0), eventCount(t, "vendorX", eventCleared))
 }
 
+// A registry for hold-offs that are not rate limits holds a url off as any other does, and counts none
+// of it.
+func TestMetrics_AnUnmeteredRegistryCountsNothing(t *testing.T) {
+	r := NewUnmeteredRegistry()
+	require.GreaterOrEqual(t, r.RecordRateLimit("vendorU", "a", 0), InitialHoldoff)
+	r.RecordRateLimit("vendorU", "a", 0) // while held off: suppressed
+	r.RecordRateLimit("vendorU", "b", 0) // the second url: escalated
+	require.True(t, r.HeldOff("vendorU", "c"))
+	r.RecordAnswer("vendorU", "a") // cleared
+	require.False(t, r.HeldOff("vendorU", "a"))
+
+	for _, event := range []string{eventRecorded, eventSuppressed, eventEscalated, eventCleared} {
+		require.Zero(t, eventCount(t, "vendorU", event), event)
+	}
+	require.False(t, holdoffDurations.DeleteLabelValues("vendorU"), "a duration was observed")
+}
+
 // URL-shaped keys must never reach a label verbatim — ws node URLs can embed API keys.
 func TestMetrics_ProviderLabelSanitizesURLs(t *testing.T) {
 	require.Equal(t, "wss://node.example.com", providerLabel("wss://node.example.com/ws/SECRET-API-KEY"))
