@@ -150,3 +150,48 @@ func TestSticky_ClaimWithNoExpiryReportsNoTimeLeft(t *testing.T) {
 	require.False(t, lost.Created)
 	require.Zero(t, lost.TimeLeft)
 }
+
+// TestSticky_ClaimLivesForItsClampedLifetime joins the two halves of a claim's lifetime: the engine
+// clamps what a router asks for (core.ClampStickyTTL) and this store holds the claim for what it is
+// handed, so only the two together say how long a claim lives on a RESP backend. A router asks for two
+// epochs. Above the ceiling the store must drop the claim at the ceiling, and under it the claim must
+// live for all of what was asked (MAG-6869).
+func TestSticky_ClaimLivesForItsClampedLifetime(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		asked, holds time.Duration
+	}{
+		{"asked for more than the ceiling", 8 * time.Hour, 6 * time.Hour},
+		{"asked for less than the ceiling", 2 * time.Hour, 2 * time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, mr := newTestStore(t)
+			engine := &core.Engine{Store: store}
+			ctx := context.Background()
+			claim := func(provider string) core.StickyPin {
+				t.Helper()
+				pin, err := engine.SetStickyIfAbsent(ctx, "ETH1", "jsonrpc", "base", "id", core.StickyPin{Provider: provider, Epoch: 1}, tc.asked)
+				require.NoError(t, err)
+				return pin
+			}
+
+			made := claim("node-a")
+			require.True(t, made.Created)
+			require.Equal(t, tc.holds, made.TimeLeft, "the lifetime the router is told")
+			require.Equal(t, tc.holds, mr.TTL("sr:"+core.StickyKey("ETH1", "jsonrpc", "base", "id")), "the lifetime the backend holds the key for")
+
+			mr.FastForward(tc.holds - time.Minute)
+			held, found, err := engine.GetSticky(ctx, "ETH1", "jsonrpc", "base", "id")
+			require.NoError(t, err)
+			require.True(t, found, "a minute before its end the claim is still held")
+			require.Equal(t, "node-a", held.Provider)
+			require.Equal(t, time.Minute, held.TimeLeft)
+
+			mr.FastForward(2 * time.Minute)
+			_, found, err = engine.GetSticky(ctx, "ETH1", "jsonrpc", "base", "id")
+			require.NoError(t, err)
+			require.False(t, found, "past its end the claim is gone")
+			require.Equal(t, "node-b", claim("node-b").Provider, "and the session can be claimed again")
+		})
+	}
+}
