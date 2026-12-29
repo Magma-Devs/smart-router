@@ -431,6 +431,11 @@ func (m *EndpointMonitor) SnapshotObservations() map[string]EndpointObservation 
 // It returns the whole tip, not only the block, so the traffic gate can tell one relay answer from
 // the next by its ObservedAt stamp when it counts relay-covered cycles (MAG-3986).
 func (m *EndpointMonitor) freshRelayTip(endpointURL string, now time.Time) (endpointtip.Tip, bool) {
+	// A relay reaches a url that is out of rotation through another provider that lists it, or as
+	// the last chance. It replaces no poll there (ReviewRotation).
+	if m.IsOutOfRotation(endpointURL) {
+		return endpointtip.Tip{}, false
+	}
 	// Read the tip straight from the single-source-of-truth store (no obsMu needed — the
 	// triple no longer lives in the observation map).
 	tip, ok := endpointtip.Default().Get(m.tipKey(endpointURL))
