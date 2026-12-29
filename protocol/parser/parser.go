@@ -833,8 +833,10 @@ func parseCanonicalDecoded(rpcInput RPCInput, input []string, dataSource int) ([
 //
 // It reports false for anything else, and the caller decodes: a result that is not a valid JSON
 // object, a path that leads nowhere or to another kind of value, and a name or a string with a
-// character this read would have to interpret or replace. The one difference from the decode is a
-// member that appears twice, which counts the first time here and the last time there.
+// character this read would have to interpret or replace. It differs from the decode in two ways,
+// for results no node writes. Of members that appear twice, the first that leads to a value counts
+// here, and the last one there. And the decode refuses a whole result for one number out of
+// float64's range, which this minds only at path.
 func scalarFromResult(result json.RawMessage, path []string) (string, bool) {
 	if len(path) < 2 {
 		return "", false

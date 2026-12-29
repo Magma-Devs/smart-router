@@ -82,7 +82,8 @@ const maxGRPCResponseSizeForBlockExtraction = 32 * 1024 * 1024 // 32 MB
 // router's tip does not depend on this path: the per-endpoint ChainTracker polls it, and
 // Solana harvests result.context.slot separately. What reaches the cap is the heavy
 // traffic — eth_getLogs, full-transaction blocks, traces — where decoding the reply to read
-// one field costs tens of milliseconds and tens of MB per request.
+// one field costs tens of milliseconds and tens of MB per request. The EVM fallback reads by
+// path and does not pay that, but it shares the cap with the spec rules, which may still decode.
 //
 // What skipping gives up, for replies above the cap only:
 //   - eth_getBlockByNumber("latest", true) on a full block no longer feeds the tip harvest
@@ -313,8 +314,9 @@ func evmBlockHeightPath(method string) (path string, namesBlock bool) {
 // The reply is not decoded: a block or a list of logs was, whole, to read one field of it. The
 // path read has the rules extractSolanaContextSlot describes. It does not validate the reply,
 // which the relay has done for a 2xx one, so a body that does not end in a closing brace names no
-// block: a cut inside the digits would read as a smaller height. A member that appears twice counts
-// the first time, and member names match exactly.
+// block: a cut inside the digits would read as a smaller height. A broken body of another status that
+// does end in one is read. Of members that appear twice, the first that holds the height counts, and
+// member names match exactly.
 func extractBlockHeightFromEVMResponse(responseData []byte, method string) int64 {
 	whole := bytes.HasSuffix(bytes.TrimRight(responseData, " \t\r\n"), []byte("}"))
 	if path, namesBlock := evmBlockHeightPath(method); namesBlock && whole {

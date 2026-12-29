@@ -48,6 +48,13 @@ func TestEVMBlockHeightReadByPath(t *testing.T) {
 		"no 0x in front":       {block, `{"result":{"number":"12345678"}}`, 0},
 		"0X in front":          {block, `{"result":{"number":"0X10"}}`, 0},
 		"name in another case": {"eth_blockNumber", `{"Result":"0x10"}`, 0},
+
+		// The decode read the last of two members, a list of logs only, and nothing from a reply that is
+		// not whole JSON or that holds a number no float64 can.
+		"height twice":                  {block, `{"result":{"number":"0x10","number":"0x11"}}`, 0x10},
+		"logs in an object":             {logs, `{"result":{"0":{"blockNumber":"0x10"}}}`, 0x10},
+		"broken, ending in a brace":     {block, `{"result":{"number":"0x10","transactions":[{"hash":"0xa"}`, 0x10},
+		"number out of range elsewhere": {block, `{"result":{"number":"0x10","x":1e999}}`, 0x10},
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.Equal(t, tc.want, extractBlockHeightFromEVMResponse([]byte(tc.reply), tc.method))

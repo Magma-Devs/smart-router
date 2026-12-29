@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
@@ -88,11 +89,29 @@ func TestScalarFromResult(t *testing.T) {
 	}
 }
 
-// A member that appears twice is the one difference from the decode. No node writes one.
-func TestScalarFromResultReadsTheFirstOfTwoMembers(t *testing.T) {
-	value, read := scalarFromResult([]byte(`{"a":"first","a":"last"}`), []string{"0", "a"})
-	require.True(t, read)
-	require.Equal(t, "first", value)
+// TestScalarFromResultDiffersFromTheDecode holds the two differences scalarFromResult names, which
+// FuzzScalarFromResult skips.
+func TestScalarFromResultDiffersFromTheDecode(t *testing.T) {
+	for name, tc := range map[string]struct{ result, want, decoded string }{
+		"a member twice":                      {`{"a":{"b":"first"},"a":{"b":"last"}}`, "first", "last"},
+		"a member twice, the first without b": {`{"a":{"c":1},"a":{"b":"last"}}`, "last", "last"},
+		"a number out of range elsewhere":     {`{"a":{"b":"12"},"x":1e999}`, "12", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := []string{"0", "a", "b"}
+			value, read := scalarFromResult([]byte(tc.result), path)
+			require.True(t, read)
+			require.Equal(t, tc.want, value)
+
+			decoded, err := parseCanonicalDecoded(&MockRPCInput{result: []byte(tc.result)}, path, PARSE_RESULT)
+			if tc.decoded == "" {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, []interface{}{tc.decoded}, decoded)
+		})
+	}
 }
 
 func FuzzScalarFromResult(f *testing.F) {
@@ -102,7 +121,11 @@ func FuzzScalarFromResult(f *testing.F) {
 	f.Add(`{"a":{"a":tru}}`, "0/a/a")
 	f.Fuzz(func(t *testing.T, result, path string) {
 		if _, err := jsontext.AppendFormat(nil, result, jsontext.AllowInvalidUTF8(true)); errors.Is(err, jsontext.ErrDuplicateName) {
-			t.Skip("a member twice: TestScalarFromResultReadsTheFirstOfTwoMembers")
+			t.Skip("a member twice: TestScalarFromResultDiffersFromTheDecode")
+		}
+		var decoded interface{}
+		if json.Valid([]byte(result)) && json.Unmarshal([]byte(result), &decoded) != nil {
+			t.Skip("a number out of range: TestScalarFromResultDiffersFromTheDecode")
 		}
 		requireSameAsDecoded(t, result, strings.Split(path, "/"))
 	})

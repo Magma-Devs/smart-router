@@ -812,9 +812,13 @@ type mockChainMessage struct {
 	// tests read it to prove extraction bailed out before touching the parse
 	// machinery — the return value alone can't tell a skip from a failed parse.
 	parseDirectiveCalls int
+	// rpcMessageCalls counts GetRPCMessage() calls: a parse starts by asking for the
+	// message to format the reply with, so 0 says no parse was started.
+	rpcMessageCalls int
 }
 
 func (m *mockChainMessage) GetRPCMessage() rpcInterfaceMessages.GenericMessage {
+	m.rpcMessageCalls++
 	if m.rpcMessage != nil {
 		return m.rpcMessage
 	}
@@ -1026,9 +1030,10 @@ func extractGRPCBlockWithoutDescriptor(data []byte, chainMessage chainlib.ChainM
 // the whole reply: on a Solana getBlock, the largest reply the chain serves, that was 33 ms
 // and 786k allocations per 5 MB block for a result that was always 0.
 //
-// The assertion is the allocation count, not the returned height, for the reason
+// The assertion is the work done, not the returned height, for the reason
 // TestBlockExtractionResponseSizeGuard gives: 0 is returned both when the parse is skipped
-// and when it runs and fails, so only the work done tells the two apart.
+// and when it runs and fails. For JSON-RPC that is rpcMessageCalls: the parse reads one field
+// by path and allocates little, so the allocation count alone would not show it.
 func TestBlockExtractionSkipsHashRule(t *testing.T) {
 	hashRuleMsg := func(apiName string, hashField string) *mockChainMessage {
 		return &mockChainMessage{
@@ -1060,7 +1065,8 @@ func TestBlockExtractionSkipsHashRule(t *testing.T) {
 			allocs := testing.AllocsPerRun(5, func() { got = extractor.extract(reply, msg) })
 
 			assert.Equal(t, int64(0), got)
-			// A parse of this 500-transaction reply allocates tens of thousands of objects;
+			assert.Zero(t, msg.rpcMessageCalls, "a GET_BLOCK_BY_NUM rule must not start a parse")
+			// A decode of this 500-transaction reply allocates tens of thousands of objects;
 			// the skip allocates only the debug log's attributes.
 			assert.Less(t, allocs, float64(100),
 				"a GET_BLOCK_BY_NUM rule reads a hash and must not decode the reply to find it")
