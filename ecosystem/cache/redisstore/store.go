@@ -560,6 +560,9 @@ type storedEnvelope struct {
 	IsNodeError  bool `json:"is_node_error,omitempty"`
 	StatusCode   int  `json:"status_code,omitempty"`
 	IsCompressed bool `json:"is_compressed"`
+	// WrittenAt is an additive field like the two above: a reader that does not know it ignores it,
+	// and an entry without it reads as written at an unknown time.
+	WrittenAt int64 `json:"written_at,omitempty"`
 }
 
 func encodeEnvelope(env *core.Envelope) ([]byte, error) {
@@ -572,6 +575,7 @@ func encodeEnvelope(env *core.Envelope) ([]byte, error) {
 		IsNodeError:      env.IsNodeError,
 		StatusCode:       env.StatusCode,
 		IsCompressed:     env.IsCompressed,
+		WrittenAt:        env.WrittenAt,
 	})
 }
 
@@ -588,6 +592,7 @@ func decodeEnvelope(data []byte) (*core.Envelope, error) {
 		IsNodeError:      stored.IsNodeError,
 		StatusCode:       stored.StatusCode,
 		IsCompressed:     stored.IsCompressed,
+		WrittenAt:        stored.WrittenAt,
 	}, nil
 }
 

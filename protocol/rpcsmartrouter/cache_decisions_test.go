@@ -232,7 +232,7 @@ func TestNoteNoTierServed_InFlightOncePerRequest(t *testing.T) {
 	require.NoError(t, err)
 	lookup := func(result string) common.CacheLookupReport {
 		var report common.CacheLookupReport
-		server.notePrimaryLookup(&report, msg, hash, 100, result)
+		server.notePrimaryLookup(&report, msg, hash, 100, result, 0)
 		require.Equal(t, result, report.PrimaryResult)
 		require.Equal(t, common.CacheKeyFinalBlock, report.KeyKind)
 		require.True(t, report.HasKey)
@@ -667,7 +667,10 @@ func TestCacheDecisions_RecordedOnlyWithTheFlag(t *testing.T) {
 			defer flight.leave()
 
 			var looked common.CacheLookupReport
-			server.notePrimaryLookup(&looked, msg, hash, 100, common.CacheLookupNotFound)
+			server.notePrimaryLookup(&looked, msg, hash, 100, common.CacheLookupNotFound, 0)
+			require.Equal(t, on, !looked.LookedUpAt.IsZero(), "the hold replay reads when the lookup was made")
+			require.Equal(t, on, server.holdReplay != nil)
+			looked.LookedUpAt = time.Time{}
 			server.noteNoTierServed(ctx, &looked, msg, 100)
 			require.Equal(t, flagged(on, common.CacheLookupReport{
 				PrimaryResult: common.CacheLookupNotFound, KeyKind: common.CacheKeyFinalBlock, KeyFingerprint: fingerprint, HasKey: true,

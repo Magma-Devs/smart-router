@@ -109,7 +109,7 @@ func BenchmarkCacheDecisionBookkeeping(b *testing.B) {
 			for b.Loop() {
 				ctx, flight := server.trackCacheFlight(context.Background())
 				result.CacheLookup, result.CacheWrite = common.CacheLookupReport{}, common.CacheWriteDecision{}
-				server.notePrimaryLookup(&result.CacheLookup, msg, hash, block, common.CacheLookupNotFound)
+				server.notePrimaryLookup(&result.CacheLookup, msg, hash, block, common.CacheLookupNotFound, 0)
 				server.noteNoTierServed(ctx, &result.CacheLookup, msg, block)
 				server.cacheWritten(msg, &result, false, block, 8, true)
 				cache := server.relayEndCacheFor(ctx, &result)
@@ -119,5 +119,60 @@ func BenchmarkCacheDecisionBookkeeping(b *testing.B) {
 				flight.leave()
 			}
 		})
+	}
+}
+
+// BenchmarkCacheHitBookkeeping is what recording a hit on an answer about the newest block costs, on
+// all processors at once and with the hold replay full, without the request around it. It runs once
+// on each of cacheBenchRouters; the default router records nothing.
+//
+//	go test ./protocol/rpcsmartrouter/ -run '^$' -bench 'CacheHitBookkeeping$' -benchmem -count 10 -p 1
+func BenchmarkCacheHitBookkeeping(b *testing.B) {
+	for _, router := range cacheBenchRouters {
+		b.Run(router.name, func(b *testing.B) {
+			server, _ := newCacheBenchRouter(b, router.options)
+			body := []byte(balanceRequest("latest"))
+			chainMsg, err := server.chainParser.ParseMsg("", body, http.MethodPost, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
+			if err != nil {
+				b.Fatal(err)
+			}
+			block, _ := chainMsg.RequestedBlock()
+			relayData := relayprotocol.NewRelayData(context.Background(), http.MethodPost, "", body, decisionTip, block, spectypes.APIInterfaceJsonRPC, chainMsg.GetRPCMessage().GetHeaders(), chainlib.GetAddon(chainMsg), common.GetExtensionNames(chainMsg.GetExtensions()))
+			msg := chainlib.NewProtocolMessage(chainMsg, nil, relayData, "bench", "127.0.0.1")
+			hash, _, err := msg.HashCacheRequest("ETH1")
+			if err != nil {
+				b.Fatal(err)
+			}
+			now := time.Now()
+			if server.holdReplay != nil {
+				fingerprint, _ := common.CacheKeyFingerprint(hash)
+				for key := range uint64(holdReplayMaxKeys) {
+					server.holdReplay.replay(&holdReplayAnswer{key: fingerprint + key, block: decisionTip, blockTime: time.Hour, written: 1, askedAt: now}, 1, now)
+				}
+			}
+
+			b.ReportAllocs()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					var report common.CacheLookupReport
+					server.notePrimaryLookup(&report, msg, hash, block, common.CacheLookupHit, now.UnixMilli())
+					server.replayHoldsOnHit("eth_getBalance", &report, decisionTip, now.UnixMilli())
+				}
+			})
+		})
+	}
+}
+
+// BenchmarkHoldReplaySweep is how long a sweep of a full replay keeps the others waiting. It runs at
+// most once per block time.
+func BenchmarkHoldReplaySweep(b *testing.B) {
+	now := time.Now()
+	replay := newHoldReplay()
+	for key := range uint64(holdReplayMaxKeys) {
+		replay.replay(&holdReplayAnswer{key: key, block: 1, blockTime: time.Hour, askedAt: now}, 1, now)
+	}
+	for b.Loop() {
+		replay.nextSweep = time.Time{}
+		replay.sweep(now, time.Hour)
 	}
 }

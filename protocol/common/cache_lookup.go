@@ -161,6 +161,43 @@ var CacheSpellings = []string{
 	CacheSpellingEVMHexLeadingZero, CacheSpellingJSONRPCNullParams, CacheSpellingJSONStringEscape,
 }
 
+// The holds the hold replay tries, as shares of the chain's average block time: the share label of
+// smartrouter_cache_hold_replay_total, and what --cache-latest-block-share would be set to for that
+// hold. A closed enum.
+const (
+	CacheHoldQuarterBlock = "0.25"
+	CacheHoldHalfBlock    = "0.5"
+	CacheHoldWholeBlock   = "1"
+)
+
+// CacheHoldShares lists the enum above.
+var CacheHoldShares = []string{CacheHoldQuarterBlock, CacheHoldHalfBlock, CacheHoldWholeBlock}
+
+// What a hold would have done with a request: the result label of
+// smartrouter_cache_hold_replay_total. All but CacheHoldAskedOnHit are about a request a provider
+// answered. A closed enum.
+const (
+	// CacheHoldAsked: no held answer was there for the request, or its lookup failed or refused the
+	// entry it found, so it goes to a provider under the hold too.
+	CacheHoldAsked = "asked"
+	// CacheHoldSame: a held answer was there and it is the answer the provider gave.
+	CacheHoldSame = "same"
+	// CacheHoldChanged: a held answer was there, and the provider that gave it now answers
+	// differently.
+	CacheHoldChanged = "changed"
+	// CacheHoldChangedAcrossProviders: a held answer was there and differs from the one another
+	// provider gave. The two providers may differ on the same block, so the time between the
+	// answers is not all of the difference.
+	CacheHoldChangedAcrossProviders = "changed_across_providers"
+	// CacheHoldAskedOnHit: the cache answered the request, from an entry newer than the answer the
+	// hold kept, whose time is up. Under the hold that newer entry was never written, so the request
+	// goes to a provider.
+	CacheHoldAskedOnHit = "asked_on_hit"
+)
+
+// CacheHoldResults lists the enum above.
+var CacheHoldResults = []string{CacheHoldAsked, CacheHoldSame, CacheHoldChanged, CacheHoldChangedAcrossProviders, CacheHoldAskedOnHit}
+
 // The store a reply is written to, which decides how long it lives: CacheWriteDecision.Store, the
 // store label of smartrouter_cache_writes_total and relay_end's cache.write. A closed enum.
 const (
@@ -382,6 +419,12 @@ type CacheLookupReport struct {
 	// Merge is the attempt's wait for another request's answer to the same key (--inflight-merge),
 	// the zero value when it did not wait. A result that Merge served names no tier in ServedTier.
 	Merge CacheMerge
+	// LookedUpAt is when the primary tier answered the lookup, zero when it was not asked.
+	LookedUpAt time.Time
+	// HitAge is how long before the lookup the entry it found was written, read only when
+	// HasHitAge is true: the lookup is a hit on an entry that says when it was written.
+	HitAge    time.Duration
+	HasHitAge bool
 }
 
 // ServedBy returns a copy naming the tier that answered. A copy rather than a mutation

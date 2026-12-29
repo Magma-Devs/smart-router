@@ -140,6 +140,10 @@ func TestCacheRelayReplyFieldListIsLocked(t *testing.T) {
 		// empty, which is the signal, so a cross-zone reader must not treat an
 		// empty echo as a malformed reply.
 		"key_prefix",
+		// When the entry was written (MAG-6884): informational, read for the age a hit is recorded
+		// with and for nothing else. A reader decides nothing by it, so a false one costs a wrong
+		// measurement. Absent, it says nothing.
+		"written_at",
 	}
 	const why = "the cached entry's field list changed. A reader in another zone " +
 		"decides what to trust field by field, so a new field arrives with no " +
@@ -157,6 +161,7 @@ func TestCacheRelayReplyFieldListIsLocked(t *testing.T) {
 		IsNodeError:           true,
 		StatusCode:            200,
 		KeyPrefix:             "tenant-a",
+		WrittenAt:             1,
 	}), "what encoding/json emits and what the struct declares disagree")
 }
 

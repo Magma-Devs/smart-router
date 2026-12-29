@@ -148,6 +148,10 @@ outside 0 to 1 is refused at startup, on the command line and in the config file
 | A copy written back from the secondary tier | the short lifetime: the router does not know its age |
 | A final answer | `expiration.finalized` |
 
+A router run with `--additional-cache-metrics` says what each share would save on its own traffic, and
+how many of the held answers would differ from what the provider says by then, before the flag is set
+([METRICS.md](METRICS.md#what-a-longer-hold-would-do)).
+
 What to weigh before setting it:
 
 - **The share is the oldest an answer about the newest block can be.** The router learns of a new

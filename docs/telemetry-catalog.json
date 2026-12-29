@@ -677,6 +677,23 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_cache_hold_replay_total",
+      "type": "counter",
+      "help": "Answers about the newest block a provider gave, by what a longer hold would have done with the request: share (0.25|0.5|1) is the hold as a share of the chain's average block time, the value --cache-latest-block-share would have, and result (asked|same|changed|changed_across_providers|asked_on_hit) says whether the request would still have gone to a provider and, if not, whether the held answer is the one the provider gave. Each answer is counted once under every share. result=asked_on_hit is the other way round: a request the cache answered that would have gone to a provider under the hold. Replayed on this router's own answers alone; nothing is held or served by it.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "share",
+        "result"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "additional-cache-metrics",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_cache_latency_milliseconds",
       "type": "histogram",
       "help": "Distribution of cache lookup latency in milliseconds, per cache tier, observed on every attempted lookup (hits and non-hits).",
@@ -690,6 +707,20 @@
       "unitless": "",
       "component": "router",
       "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cache_latest_hit_age_milliseconds",
+      "type": "histogram",
+      "help": "How long before the lookup the entry was written, in milliseconds, for each hit of the primary cache tier on an answer about the newest block. A hit on an entry that does not say when it was written is not observed.",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "milliseconds",
+      "unitless": "",
+      "component": "router",
+      "requires": "additional-cache-metrics",
       "notes": ""
     },
     {
@@ -3007,6 +3038,11 @@
             {
               "name": "in_flight",
               "type": "boolean",
+              "always": false
+            },
+            {
+              "name": "age_ms",
+              "type": "number",
               "always": false
             },
             {

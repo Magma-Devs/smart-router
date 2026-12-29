@@ -31,6 +31,8 @@ type relayEndCache struct {
 	keyKind     string
 	spellingKey string // the fingerprint of the key of the request written the plain way; "" when that is its own key
 	inFlight    bool
+	age         time.Duration // how old the entry a hit found is; read only when hasAge is true
+	hasAge      bool
 	write       string
 	writeSkip   string
 }
@@ -46,7 +48,7 @@ func relayEndCacheOf(result *common.RelayResult) *relayEndCache {
 	if report.PrimaryResult == "" && report.Bypass == "" && decision == (common.CacheWriteDecision{}) {
 		return nil
 	}
-	cache := &relayEndCache{lookup: relayEndCacheNoLookup, keyKind: report.KeyKind, inFlight: report.InFlight}
+	cache := &relayEndCache{lookup: relayEndCacheNoLookup, keyKind: report.KeyKind, inFlight: report.InFlight, age: report.HitAge, hasAge: report.HasHitAge}
 	switch {
 	case report.PrimaryResult != "":
 		cache.lookup = report.PrimaryResult
@@ -110,6 +112,9 @@ func (c *relayEndCache) MarshalZerologObject(event *zerolog.Event) {
 	}
 	if c.inFlight {
 		event.Bool("in_flight", true)
+	}
+	if c.hasAge {
+		event.Int64("age_ms", c.age.Milliseconds())
 	}
 	if c.write != "" {
 		event.Str("write", c.write)

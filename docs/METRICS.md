@@ -1112,6 +1112,8 @@ histogram_quantile(0.95, sum by (spec, endpoint_id, le) (rate(smartrouter_served
 | `smartrouter_cache_lookup_bypassed_total` | Counter | `spec`, `apiInterface`, `method`, `reason` | With `--additional-cache-metrics`. Batches of a client request for which a cache tier was active and none was asked, by the rule that applied ([why no tier was asked](#why-no-tier-was-asked)). A batch is one attempt to serve the request: the first, each retry and each hedge; a write's broadcast and a cross-validated round go to several providers and are one batch each. Its cache step runs before a provider is chosen for it, so a batch is counted even when it then finds no provider left and sends nothing. `smartrouter_cache_requests_total` counts none of these. |
 | `smartrouter_cache_lookup_results_total` | Counter | `spec`, `apiInterface`, `method`, `key`, `result` | With `--additional-cache-metrics`. Lookups on the primary tier, by the kind of key they used ([the kind of key](#the-kind-of-key)) and what they found ([what a lookup found](#what-a-lookup-found)). It splits the lookups `smartrouter_cache_requests_total{cache_tier="primary"}` counts and sums to it. |
 | `smartrouter_cache_lookup_spellings_total` | Counter | `spec`, `apiInterface`, `method`, `spelling` | With `--additional-cache-metrics`. Lookups on the primary tier whose request is written a way another client writes differently, by the spelling it holds ([another spelling of the same call](#another-spelling-of-the-same-call)). A lookup is counted once under each spelling its request holds and not at all when it holds none, so the values do not sum to the lookups. Counting changes no key. |
+| `smartrouter_cache_hold_replay_total` | Counter | `spec`, `apiInterface`, `method`, `share`, `result` | With `--additional-cache-metrics`. Answers about the newest block a provider gave, by what a longer hold would have done with the request ([what a longer hold would do](#what-a-longer-hold-would-do)). Each answer is counted once under every `share`; `result="asked_on_hit"` counts requests the cache answered. |
+| `smartrouter_cache_latest_hit_age_milliseconds` | Histogram | `spec`, `apiInterface` | With `--additional-cache-metrics`. How old the entry was for each hit of the primary tier on an answer about the newest block (`key="latest"`): the time since a provider gave the answer. A hit on an entry that does not say when it was written is not observed, so the count can be below the hits. A request answered by [the in-flight merge](#the-in-flight-merge) made no hit. Buckets 100 ms to 60 s. |
 | `smartrouter_cache_misses_in_flight_total` | Counter | `spec`, `apiInterface`, `method` | With `--additional-cache-metrics`. Client requests that no cache tier served, their primary lookup and then the secondary tier where one is active, while another such request for the same cache entry had not ended on this router. A request the secondary tier served is not counted (`TestCacheDecisions_ServedBySecondaryIsNotInFlight`). Once per client request, whatever its retries and hedges. A router run without `--inflight-merge` sends each of them; with it such a request waits for the other one's answer ([the in-flight merge](#the-in-flight-merge)) and is still counted here. Counted on one router; identical requests that land on two routers of a deployment are not seen. |
 | `smartrouter_cache_writes_total` | Counter | `spec`, `apiInterface`, `method`, `key`, `store` | With `--additional-cache-metrics`. Replies handed to the cache backend for writing, by the kind of key and by the store, which decides the entry's lifetime: `finalized` or `non_finalized`. A `debug_traceBlockByHash` reply is the exception: under `non_finalized`, a whole trace is held for two minutes. Counted when the write is issued, whatever the backend then answers; the same writes `smartrouter_cache_entry_bytes` observes. A `key` of `final_block` under `store` `non_finalized` is a settled block that got the short lifetime: the batch also held a request that names no block, or the reply itself said it was not final. |
 | `smartrouter_cache_write_skipped_total` | Counter | `spec`, `apiInterface`, `method`, `reason` | Replies the router decided not to write to the cache, by reason ([why a reply was not written](#why-a-reply-was-not-written)). `reason` = `size` is always counted; every other reason is counted with `--additional-cache-metrics`. Same on the gRPC and RESP backends. With the flag, it and `smartrouter_cache_writes_total` count every write decision. |
@@ -1207,17 +1209,17 @@ request that did not wait), which a router run with `--inflight-merge` adds besi
 ##### The additional cache series
 
 `--additional-cache-metrics` is off by default. With it the router records what its cache step
-decided for each request: it exports the five families marked above, every `reason` of
+decided for each request: it exports the seven families marked above, every `reason` of
 `smartrouter_cache_write_skipped_total`, and on the RESP backend the three
 `smartrouter_resp_cache_entry_*` families, and it writes the `cache` object on each request's
 `relay_end` ([RELAY-END-EVENT.md](RELAY-END-EVENT.md#cache)). Without it the router exports none of
 those series, writes no `cache` object, keeps no count of the requests in flight and reads no
-request's spelling: of the six families it counts `smartrouter_cache_write_skipped_total{reason="size"}` alone
+request's spelling: of these families it counts `smartrouter_cache_write_skipped_total{reason="size"}` alone
 (`TestCacheDecisionSeries_WithoutTheFlag`, `TestCacheDecisions_WithoutTheFlag`,
 `TestCacheDecisions_RecordedOnlyWithTheFlag`, `TestCacheSpelling_ReadOnlyWithTheFlag`).
 
 The router looks up, serves and writes the same either way, under the same keys
-(`TestCacheSpelling_EveryKeyIsTheKeyWithoutTheCount`). The five sections below list the values the
+(`TestCacheSpelling_EveryKeyIsTheKeyWithoutTheCount`). The sections below list the values the
 series and the object carry. The flag costs the series in [How many series](#how-many-series) and
 up to 191 bytes on each `relay_end` line.
 
@@ -1360,6 +1362,62 @@ tested in this order and the first that applies is the reason.
 | `older_than_tip` | the request reads `latest` and the answer is about a block older than the tip the entry would be filed under: the node that answered is behind the router, or the answer carries its own older block, as a log query's first log does. |
 | `block_tag` | the request names a block tag other than `latest`. |
 
+##### What a longer hold would do
+
+`smartrouter_cache_hold_replay_total{share,result}` says what `--cache-latest-block-share` would do
+before it is set. Each answer about the newest block a provider gives is put to three holds side by
+side, `share` = `0.25`, `0.5` and `1` of the chain's average block time. Each hold keeps an answer as
+the cache would: under the request's key and the router's newest block, from the moment its write
+returned, for its share of a block.
+
+| `result` | Under the hold, the request |
+| --- | --- |
+| `asked` | goes to a provider as it did: the hold has no answer for it, or the lookup failed or refused the entry it found. |
+| `same` | is served the held answer, which is the one the provider gave. |
+| `changed` | is served the held answer, and the provider that gave it now answers differently. |
+| `changed_across_providers` | is served the held answer, which differs from the one another provider gave. Two providers can differ about one block, so not all of this is the time between the answers. |
+| `asked_on_hit` | goes to a provider, though the cache answered it: the held answer's time is up, and the newer entry the cache served would not have been written. |
+
+```promql
+# The share of today's provider calls for the newest block that half a block would save, by method.
+1 - sum by (spec, method) (increase(smartrouter_cache_hold_replay_total{share="0.5",result=~"asked|asked_on_hit"}[1d]))
+  / sum by (spec, method) (increase(smartrouter_cache_hold_replay_total{share="0.5",result!="asked_on_hit"}[1d]))
+
+# Of the answers it would have served, the share that differ from what the same provider says now.
+sum by (spec, method) (increase(smartrouter_cache_hold_replay_total{share="0.5",result="changed"}[1d]))
+  / sum by (spec, method) (increase(smartrouter_cache_hold_replay_total{share="0.5",result=~"same|changed"}[1d]))
+```
+
+How to read it:
+
+- **It replays, and changes nothing.** No request is served, held or sent by it.
+- **The saving is an estimate.** Each router process replays its own answers, and a cache store
+  several processes share would hold the others' too, so there it reads low. It reads a little high
+  for the reason in the next point.
+- **A longer hold also makes the router learn of new blocks later**, and the replay cannot show it.
+  The router reads the chain's height off provider answers as well as from its own polls, and it asks
+  less; the slower it polls (`--chain-tracker-poll-divisor`), the more it depends on the answers.
+  Compare `smartrouter_latest_block` with a busy router of the same chain that runs without the hold.
+  Where there is none, compare `seen_block` on `relay_end` with the times the chain gives its blocks,
+  before and after the hold is set.
+- **Leave `asked_on_hit` out and the saving reads too high.** Each time a hold runs out, the next
+  request goes to a provider, also when the cache answers it today.
+- **It compares only what a provider answered.** A longer hold also gives older answers to requests
+  the cache answers today, and what a provider would have said to those is not known:
+  `smartrouter_cache_latest_hit_age_milliseconds` is the age of what the cache serves.
+- **Answers are compared by what they say**: without the request `id` a JSON-RPC reply repeats, and
+  whatever the whitespace and the order of an object's members. An answer that carries a clock or a
+  slot differs each time, though the part its caller reads may not.
+- **Once `--cache-latest-block-share` is set**, a request inside that hold no longer reaches a
+  provider, so shares up to the one in force have nothing to compare. Read the comparison before setting
+  it.
+- **Not counted**: a batch, a reply that is not written to the cache, a request that asked no cache
+  tier, a chain whose spec states no block time, and an answer to a request beyond the 8,192 a
+  listener follows at once.
+
+`smartrouter_served_lag_blocks` does not answer this: an entry is filed under the router's own newest
+block, so a hit is never behind it.
+
 ##### Counting cache decisions
 
 On a router run with `--additional-cache-metrics`:
@@ -1409,7 +1467,9 @@ For one method, on a router run with `--additional-cache-metrics`, in this order
    that no tier served: `cache_requests_total` minus `cache_success_total` on the primary tier, less
    `cache_success_total{cache_tier="secondary"}` where a secondary tier is active. The ratio is a
    floor: a request that was retried missed more than once and is counted in flight once.
-6. **Would a longer lifetime help, and what would it cost?** `relay_end`'s `cache.key` gives the gap
+6. **Would a longer lifetime help, and what would it cost?** For the newest block,
+   `cache_hold_replay_total` ([what a longer hold would do](#what-a-longer-hold-would-do)). For any
+   other kind of key, `relay_end`'s `cache.key` gives the gap
    between a write and the next request for the same key
    ([RELAY-END-EVENT.md](RELAY-END-EVENT.md#cache)). On the RESP backend
    `smartrouter_resp_cache_entry_lifetime_seconds` is the lifetime in force and
@@ -1417,19 +1477,20 @@ For one method, on a router run with `--additional-cache-metrics`, in this order
 
 ##### How many series
 
-With `--additional-cache-metrics` the six families above hold one series per method and value
-seen. The most one method of one listener can reach is 97: 10 for writes (5 kinds of key × 2 stores), 45 for lookups (5 kinds × 9
-results), 9 bypass reasons, 25 skip reasons, 7 spellings and 1 for in-flight misses
+With `--additional-cache-metrics` the seven counters above hold one series per method and value
+seen. The most one method of one listener can reach is 112: 10 for writes (5 kinds of key × 2 stores), 45 for lookups (5 kinds × 9
+results), 9 bypass reasons, 25 skip reasons, 7 spellings, 15 for the hold replay (3 shares × 5 results) and 1 for in-flight misses
 (`TestCacheDecisionSeries_AreBoundedByTheEnums`). A method reaches few of them, because the kind of
 key follows from the request: a read by number moves between `final_block`, `recent_block` and
-`latest`, and a read by hash stays on `identity`. The spellings follow from the interface: a
+`latest`, and a read by hash stays on `identity`. The hold replay counts a
+method's `latest` reads alone. The histogram of ages is 14 series per listener. The spellings follow from the interface: a
 JSON-RPC method can hold six of the seven, a Tendermint RPC method three and a REST method one.
 The six requests of
 `TestCacheDecisions_ByKeyKindOnTheRespBackend`, which use every kind of key on three methods, leave
-11 series. `method` is the bounded label the other cache families carry. On the RESP backend the
+14 series. `method` is the bounded label the other cache families carry. On the RESP backend the
 flag adds 7 series more per router: 2 stores on each of the two byte counters and 3 lifetimes.
 
-Without the flag a method of a listener holds at most one of the 97,
+Without the flag a method of a listener holds at most one of the 112,
 `smartrouter_cache_write_skipped_total{reason="size"}`, and the RESP backend none of the 7.
 
 > **Migration note (secondary-cache release).** These series previously had no
