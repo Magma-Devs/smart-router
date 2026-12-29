@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/golang/mock/gomock"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -129,7 +129,7 @@ func TestWebsocketForwardedForIsEveryHeaderLine(t *testing.T) {
 	stored := func(t *testing.T, lines ...string) string {
 		t.Helper()
 		app := fiber.New()
-		app.Get("/ws", func(c *fiber.Ctx) error {
+		app.Get("/ws", func(c fiber.Ctx) error {
 			(&WebsocketConnectionLimiter{}).HandleFiberRateLimitFlags(c)
 			forwardedFor, _ := c.Locals(common.IP_FORWARDING_HEADER_NAME).(string)
 			return c.SendString(forwardedFor)

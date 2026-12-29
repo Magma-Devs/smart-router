@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -254,8 +254,8 @@ func TestLabelUntypedReply_ReadsOnlyAnUntypedBody(t *testing.T) {
 			given := slices.Clone(tc.metadata)
 			read, decided := false, false
 			var headers []pairingtypes.Metadata
-			app := fiber.New(fiber.Config{DisableStartupMessage: true})
-			app.Get("/", func(fiberCtx *fiber.Ctx) error {
+			app := fiber.New()
+			app.Get("/", func(fiberCtx fiber.Ctx) error {
 				headers, decided = labelUntypedReply(fiberCtx, func([]byte) string {
 					read = true
 					return textReplyType
