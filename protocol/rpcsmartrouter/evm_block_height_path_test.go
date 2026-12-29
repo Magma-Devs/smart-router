@@ -43,8 +43,11 @@ func TestEVMBlockHeightReadByPath(t *testing.T) {
 		"cut in the height":     {"eth_blockNumber", `{"jsonrpc":"2.0","id":1,"result":"0x10`, 0},
 		"cut in the block":      {block, `{"result":{"number":"0x10","transactions":[{"hash":"0xa"`, 0},
 
-		// The decode read past the first two characters whatever they were, so this was block 0x345678.
-		"no 0x in front": {block, `{"result":{"number":"12345678"}}`, 0},
+		// The decode named a block for these three. It read past the first two characters whatever they
+		// were, so the first was block 0x345678, and it matched a member name in any letter case.
+		"no 0x in front":       {block, `{"result":{"number":"12345678"}}`, 0},
+		"0X in front":          {block, `{"result":{"number":"0X10"}}`, 0},
+		"name in another case": {"eth_blockNumber", `{"Result":"0x10"}`, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.Equal(t, tc.want, extractBlockHeightFromEVMResponse([]byte(tc.reply), tc.method))
