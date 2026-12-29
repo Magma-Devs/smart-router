@@ -128,10 +128,18 @@ var (
 	versionRef = regexp.MustCompile(`\d+\.\d+`)
 	// sourceRefKinds are the GitHub path kinds that name a ref: a file, a folder or a raw file at it.
 	sourceRefKinds = map[string]bool{"blob": true, "tree": true, "raw": true}
-	// commitPinnedOrigins are the origins, lower case, whose tags are not releases, so a source on one
-	// cites a commit: tezos-mirror is a test mirror whose tags include v2222.2, v1234.15 and v10999.1
-	// beside Octez's, and each of them would pass versionRef.
-	commitPinnedOrigins = map[string]bool{"github.com/tezos/tezos-mirror": true}
+	// commitPinnedOrigins are the origins, lower case, whose tags can't pin a source, so a source on
+	// one cites a commit. tezos-mirror is a test mirror whose tags include v2222.2, v1234.15 and
+	// v10999.1 beside Octez's, and each of them would pass versionRef. OffchainLabs/go-ethereum is
+	// nitro's submodule, pinned by commit: it has no tag for most nitro releases (v3.13.0), its
+	// v3.5.5-rc.3 is not the commit nitro's v3.5.5-rc.3 takes, and its release branches
+	// (v3.13.x-release) would pass versionRef. celo-kona's release tags hold a slash
+	// (celo/reth-v1.0.11), so only their first segment, celo, would be read as the ref.
+	commitPinnedOrigins = map[string]bool{
+		"github.com/celo-org/celo-kona":       true,
+		"github.com/offchainlabs/go-ethereum": true,
+		"github.com/tezos/tezos-mirror":       true,
+	}
 )
 
 // sourceProblem is why source is not a pinned definition on the allowlist, "" when it is.
@@ -157,7 +165,7 @@ func sourceProblem(source string) string {
 	}
 	ref := segments[3]
 	if commitPinnedOrigins[origin] && !commitRef.MatchString(ref) {
-		return ref + " is not a commit: " + origin + "'s tags are not releases, so a source on it cites a commit"
+		return ref + " is not a commit: a source on " + origin + " cites a commit, never a tag or branch"
 	}
 	if !commitRef.MatchString(ref) && !versionRef.MatchString(ref) {
 		return ref + " is not a tag or commit: a source is pinned, never a branch"

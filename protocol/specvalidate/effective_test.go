@@ -99,7 +99,10 @@ func TestSourceMustBeAPinnedDefinitionOnTheAllowlist(t *testing.T) {
 		"https://github.com/0glabs/0g-reth/blob/aristotle-v1.0.8/crates/x.rs":                             "not on the router's allowlist", // 0g-reth's former organisation
 		"https://github.com/OffchainLabs/nitro/blob/v3.13.0/execution/gethexec/sequencer.go":              "",                              // Arbitrum's node
 		"https://github.com/OffchainLabs/go-ethereum/blob/282af63b9086edbad2ec015ab27dfac48b1ac483/x.go":  "",                              // the go-ethereum submodule nitro v3.13.0 pins
+		"https://github.com/OffchainLabs/go-ethereum/blob/v3.13.x-release/x.go":                           "is not a commit",               // the branch that commit is on: it moves
+		"https://github.com/OffchainLabs/go-ethereum/blob/v3.5.5-rc.3/x.go":                               "is not a commit",               // not the commit nitro v3.5.5-rc.3 takes: cite the submodule's
 		"https://github.com/celo-org/celo-kona/blob/f7ffac934cb9a40e767a8861cf990234d304a8f8/x.rs":        "",                              // celo-reth, Celo's execution client
+		"https://github.com/celo-org/celo-kona/blob/celo/reth-v1.0.11/x.rs":                               "is not a commit",               // its release tags hold a slash: cite the release's commit
 		"https://github.com/paradigmxyz/reth/blob/v2.10.0/crates/rpc/rpc-eth-types/src/error/mod.rs":      "",                              // upstream reth, which Plasma's nodes run
 		"https://github.com/PlasmaLaboratories/reth/blob/v2.9.0.1/crates/x.rs":                            "not on the router's allowlist", // a fork Plasma's nodes don't run: cite upstream
 		"https://github.com/CosmosContracts/juno/blob/v31.1.0/x/feemarket/types/errors.go#L8":             "",                              // Juno's node
