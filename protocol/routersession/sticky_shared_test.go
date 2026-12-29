@@ -182,6 +182,71 @@ func TestSharedSticky_UnreachableRegistryDoesNotAffectPlainTraffic(t *testing.T)
 	require.Len(t, sessions, 1)
 }
 
+// requireStickyUnavailable sends one request with stickyID and requires it to fail because the fleet's
+// claim could not be established.
+func requireStickyUnavailable(t *testing.T, csm *SessionManager, stickyID string) {
+	t.Helper()
+	_, err := csm.GetSessions(context.Background(), 1, cuForFirstRequest, NewUsedProviders(nil), servicedBlockNumber, "", nil, common.NO_STATE, 0, stickyID, "")
+	require.ErrorIs(t, err, ErrStickyUnavailable)
+}
+
+// An outage of the registry costs only the sessions this pod holds no claim for. A session whose claim
+// it confirmed before the outage is answered from memory, by the same provider, for as long as the
+// claim lives: the registry could not have given it to another provider in the meantime. A new session
+// that fails during the outage takes nothing away from it (MAG-6867).
+func TestSharedSticky_ConfirmedClaimIsServedWhileTheRegistryIsUnreachable(t *testing.T) {
+	store := newFakeSharedSticky()
+	pod := stickyCSM(t, store)
+	claimed := resolvedProvider(t, pod, "session-1")
+
+	store.err = errors.New("cache backend unreachable")
+	for range 5 {
+		require.Equal(t, claimed, resolvedProvider(t, pod, "session-1"), "the claim names the same provider during the outage")
+		requireStickyUnavailable(t, pod, "session-2")
+	}
+
+	_, counts := pod.StickyClaimCounts()
+	require.EqualValues(t, 1, counts["claimed"], "the claim made before the outage")
+	require.EqualValues(t, 5, counts["local_hit"], "every request of the held session was answered from memory")
+	require.EqualValues(t, 5, counts["error"], "every request of the new session failed on the registry")
+}
+
+// The outage leaves nothing behind. Once the registry answers again a session nobody holds is claimed,
+// and the claim is shared: the other pod adopts it, and both route the session to one provider. This
+// holds for a session that both pods refused during the outage as for one first seen after it
+// (MAG-6867).
+func TestSharedSticky_ClaimsAreMadeAndSharedAgainOnceTheRegistryReturns(t *testing.T) {
+	store := newFakeSharedSticky()
+	podA := stickyCSM(t, store)
+	podB := stickyCSM(t, store)
+
+	store.err = errors.New("cache backend unreachable")
+	requireStickyUnavailable(t, podA, "refused-in-the-outage")
+	requireStickyUnavailable(t, podB, "refused-in-the-outage")
+	store.err = nil
+
+	for i, stickyID := range []string{"refused-in-the-outage", "first-seen-after-it"} {
+		chosenByA := resolvedProvider(t, podA, stickyID)
+		require.Equal(t, chosenByA, resolvedProvider(t, podB, stickyID), "%s: both pods route the session to one provider", stickyID)
+
+		_, a := podA.StickyClaimCounts()
+		_, b := podB.StickyClaimCounts()
+		require.EqualValues(t, i+1, a["claimed"], "%s: pod A made the claim", stickyID)
+		require.EqualValues(t, i+1, b["adopted"], "%s: pod B took it from the registry", stickyID)
+		require.Zero(t, b["claimed"], "%s: pod B made no claim of its own", stickyID)
+
+		for range 5 {
+			require.Equal(t, chosenByA, resolvedProvider(t, podA, stickyID), stickyID)
+			require.Equal(t, chosenByA, resolvedProvider(t, podB, stickyID), stickyID)
+		}
+	}
+
+	for name, pod := range map[string]*SessionManager{"pod A": podA, "pod B": podB} {
+		_, counts := pod.StickyClaimCounts()
+		require.EqualValues(t, 1, counts["error"], "%s: only the request sent during the outage failed", name)
+	}
+}
+
 // A confirmed claim answers from memory. Without this the registry would be consulted on every
 // relay, which is the cost the read-through design exists to avoid.
 func TestSharedSticky_ConfirmedClaimCostsNoRoundTrip(t *testing.T) {
