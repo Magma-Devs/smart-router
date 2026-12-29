@@ -206,7 +206,7 @@ const (
 	// has the chain's short lifetime, an eighth of a block or the non-finalized floor.
 	CacheLatestBlockShareFlagName = "cache-latest-block-share"
 
-	// ResponseCompressionFlag controls the encoding used by the fiber compress
+	// ResponseCompressionFlag controls the encoding used by the compression
 	// middleware on client-facing responses. Accepted values: "gzip", "brotli", "off".
 	// Default is "gzip" because brotli in Go (andybalholm/brotli) costs ~3x more CPU
 	// than gzip for similar wire savings on typical JSON-RPC payloads.

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -411,9 +410,9 @@ func xrplMessageStartsWith(alternatives ...string) ErrorMatcher {
 // live 2026-09-27). Two kinds of body are here:
 //   - "The block you asked for is beyond my head". A lagging node says this while a synced node has
 //     the block: retryable elsewhere, and not the node's fault.
-//   - A 500 that is really the CALLER's answer. Cosmos, nodeos, MultiversX and the Sidecar answer a
-//     caller's mistake, or "I do not hold that", with a 500 (research doc finding 3). Left to the
-//     generic 500 row these are NODE_INTERNAL_ERROR, at fault, so a customer polling for an unmined
+//   - A 500 that is really the CALLER's answer. Cosmos, nodeos, MultiversX, the Sidecar and toncenter
+//     answer a caller's mistake, or "I do not hold that", with a 500 (research doc finding 3). Left to
+//     the generic 500 row these are NODE_INTERNAL_ERROR, at fault, so a customer polling for an unmined
 //     transaction or asking for a pruned height walks the endpoint's refusal counter to the disable
 //     threshold. Each row is gated on the 500, so a genuinely broken node answering 500 with
 //     anything else STAYS at fault.
@@ -427,7 +426,8 @@ var chainInterfaceErrorMappings = map[ChainFamily]map[TransportType][]errorMappi
 	// too, and its REST interface is the Cosmos gRPC-gateway it takes from COSMOSSDK.
 	ChainFamilyEVM:        {TransportREST: slices.Concat(cometBFTRelayedRequestRESTRows, nodeosRESTRows, cosmosGatewayRESTRows)},
 	ChainFamilyMultiversX: {TransportREST: multiversXRESTRows},
-	ChainFamilyUnknown:    {TransportREST: slices.Concat(cometBFTRelayedRequestRESTRows, sidecarRESTRows, cosmosGatewayRESTRows, nodeosRESTRows, multiversXRESTRows)},
+	ChainFamilyTON:        {TransportREST: tonRESTRows},
+	ChainFamilyUnknown:    {TransportREST: slices.Concat(cometBFTRelayedRequestRESTRows, sidecarRESTRows, cosmosGatewayRESTRows, nodeosRESTRows, multiversXRESTRows, tonRESTRows)},
 }
 
 // sidecarRESTRows is what the Substrate API Sidecar writes in its error body. Its beyond-head
@@ -454,6 +454,46 @@ var nodeosRESTRows = []errorMapping{
 // multiversXRESTRows is what the MultiversX gateway writes in its error body.
 var multiversXRESTRows = []errorMapping{
 	{CodeAndMessage(500, "transaction not found"), RouterErrorChainTxNotFound},
+}
+
+// tonRESTRows is what toncenter, TON's HTTP API, writes in its error body (MAG-6272):
+//
+//	{"ok":false,"error":"LITE_SERVER_NOTREADY: cannot find block (-1,8000000000000000) seqno=999999999: ltdb: block not found (last known masterchain block: 107225627)","code":500}
+//
+// and on v3's /message the same text in {"error":"..."}. It answers every error of the node behind it
+// with a 500: LITE_SERVER_, the node's error code in words, and the node's text (tonlib's
+// TonlibError::LiteServer). So a 500 says nothing about the node by itself, and each row reads one text
+// a healthy node writes about the request. Any other text under a 500 stays the endpoint's fault: a
+// node that did not answer (LITE_SERVER_NETWORK), timed out, or is not ready for another reason.
+//
+// The bodies were captured on toncenter's testnet and mainnet on 2026-12-28, except the duplicate's,
+// which is written from ton-blockchain/ton 0488cdb7 (validator/impl/liteserver-cache.hpp and
+// liteserver.cpp).
+//
+// A write holds every row here from the node's answer (restWriteAnswersHeldUnderAStatus): a wallet
+// refuses a message that already ran with the same text as one that never did.
+var tonRESTRows = []errorMapping{
+	// A block the node does not hold: past its head, or of a shard or a time it has no block for.
+	// getTransactions says it of its transaction's block, behind words of its own.
+	{tonError(`LITE_SERVER_[A-Z]+: (?:cannot compute block with specified transaction: )?cannot find block [^:]*: (?:ltdb: block not found|(?:lt|ts|seqno) not in db)`), RouterErrorChainBlockNotFound},
+	// getTransactions, for a logical time and an account that name no transaction.
+	{tonError(`LITE_SERVER_[A-Z]+: cannot locate transaction in block with specified logical time$`), RouterErrorChainTxNotFound},
+	// A message its destination does not accept: a stale seqno, one that expired, a bad signature, an
+	// account with no contract. The exit code that follows is the contract's own (a stale seqno is 33
+	// on wallet v3 and v4, 133 on v5), so it is not read.
+	{tonError(`LITE_SERVER_[A-Z]+: cannot apply external message to current state : (?:inbound external message rejected by |Failed to unpack account state$)`), RouterErrorChainTxRejected},
+	// The node was sent the same message a moment ago, and took it or is still checking it.
+	{tonError(`LITE_SERVER_[A-Z]+: cannot send external message : duplicate message$`), RouterErrorChainTxAlreadyKnown},
+	// Bytes that are no bag of cells, or whose cells are no message. Read before any node is asked.
+	{tonError(`INVALID_BAG_OF_CELLS: `), RouterErrorUserInvalidParams},
+	{tonError(`Failed to unpack Message$`), RouterErrorUserInvalidParams},
+}
+
+// tonError matches a toncenter error under a 500 whose text opens with pattern, with or without the
+// direct-RPC sender's "HTTP <status>: " prefix. It reads the start of the text only: a refused
+// message's text goes on with the log of the contract that refused it.
+func tonError(pattern string) ErrorMatcher {
+	return codeAndMessageRegex(500, `^(?:HTTP \d+: )?`+pattern)
 }
 
 // cosmosGatewayRESTRows is what the Cosmos SDK's gRPC-gateway, a Cosmos chain's REST interface,
@@ -695,9 +735,12 @@ func WriteAnswerHeldUnderAStatus(verdict *RouterError, errorCode int, errorMessa
 // refused it is the chain's REST write rows' to say (rulebook R-L), and those rows act only where they
 // are on; they read the copy's body as the node wrote it. The endpoint's health and the session's
 // score read the refusal's verdict.
-var restWriteAnswersHeldUnderAStatus = []errorMapping{
+//
+// TON's rows are held for the same reason, and a stronger one (MAG-6272): a wallet answers a message
+// that already ran as it answers any stale one, so the refusal does not say the write did not run.
+var restWriteAnswersHeldUnderAStatus = slices.Concat([]errorMapping{
 	{cosmosBroadcastTxDecodeRefusal, RouterErrorChainTxRejected},
-}
+}, tonRESTRows)
 
 // RESTWriteAnswerHeldUnderAStatus reports whether verdict, the reading of a REST write copy's reply
 // under status, with errorMessage as the REST reader reads it from the body, is a held row's
@@ -1712,48 +1755,6 @@ func ChainRowVerdictIn(scope ChainScope, errorCode int, errorMessage string) *Ro
 		}
 	}
 	return nil
-}
-
-// rowsPendingInsideA5xx are the chain rows whose reading inside a JSON-RPC 5xx still waits
-// (ChainRowPendingInsideA5xx), each named by its family table's own matcher: Solana's -32010, waiting
-// for a ruling, a node that excludes the key from its account secondary indexes, where a provider that
-// indexes it may answer. Solana's -32009 is no longer held: since MAG-5279 its row is a retryable
-// not-found row, so inside a 5xx it fails over by its own verdict.
-var rowsPendingInsideA5xx = map[ChainFamily][]ErrorMatcher{
-	ChainFamilySolana: {
-		CodeEquals(-32010),
-	},
-}
-
-// ChainRowPendingInsideA5xx reports whether the chain's row for an error's code and message is one
-// whose reading inside a JSON-RPC 5xx waits (rowsPendingInsideA5xx, MAG-5248): there the status
-// decides the retry, as on main, so the relay fails over. Under a 2xx the row decides, as on main. A
-// held row is named by its family table's own matcher, so the verdict stays the chain's own, and it
-// holds a reply only where it is the row that reads it: a held row that matches gives the verdict the
-// family rows give the reply (ChainRowVerdictIn).
-func ChainRowPendingInsideA5xx(scope ChainScope, errorCode int, errorMessage string) bool {
-	held := rowsPendingInsideA5xx[scope.Family]
-	if len(held) == 0 {
-		return false
-	}
-	verdict := ChainRowVerdictIn(scope, errorCode, errorMessage)
-	if verdict == nil {
-		return false
-	}
-	loweredMessage := strings.ToLower(errorMessage)
-	for _, mapping := range chainErrorMappings[scope.Family] {
-		if mapping.RouterError == verdict && slices.ContainsFunc(held, sameErrorMatcher(mapping.Matcher)) &&
-			matchMapping(mapping.Matcher, errorCode, errorMessage, loweredMessage) {
-			return true
-		}
-	}
-	return false
-}
-
-// sameErrorMatcher reports, for a matcher, whether another is the same row's matcher: of the same
-// type with the same fields.
-func sameErrorMatcher(matcher ErrorMatcher) func(ErrorMatcher) bool {
-	return func(other ErrorMatcher) bool { return reflect.DeepEqual(matcher, other) }
 }
 
 // ClassifyErrorIn classifies an error into a RouterError for internal use (logging, metrics, endpoint health).

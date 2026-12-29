@@ -1003,6 +1003,10 @@ WS and gRPC subscription paths and the per-url chain tracker key the registry by
 keys are reduced to `scheme://host` before they become a label, so a `sum by (provider)`
 shows a tracker's or a subscription's 429s under the host, not the provider name, because node URLs can embed
 API keys in their path or query and a credential must never reach a Prometheus series.
+A url the router holds off for replacement subscriptions alone, after one failed there (MAG-5405), is
+not rate-limited, and neither family counts it: the log shows it, at info (MAG-6835,
+[RATE-LIMIT-HOLDOFF.md](RATE-LIMIT-HOLDOFF.md#metrics)). A replacement the url refused for rate is
+counted, as a client's subscription is.
 
 ```promql
 # upstreams currently tripping their caps
@@ -1135,9 +1139,9 @@ each request that waited, once, by the `layer` it waited on and how its wait end
 | `ending` | The request |
 | --- | --- |
 | `served` | was answered with the other request's reply and made no provider call. |
-| `not_shared` | waited until the other request ended with a reply the cache does not keep, or with no reply, and then went to a provider. On `layer="store"` also when the other process's claim ended and the store holds no entry: its write failed, or the claim expired first. |
+| `not_shared` | waited until the other request ended with a reply the cache does not keep, or with no reply, and then went to a provider. On `layer="store"` also when the other process's write of the entry failed, and when its claim was already gone, with no entry, at the request's first read of it. |
 | `failed_check` | was not handed the reply, because a lookup would not have served it the stored entry: the reply was taken at a block older than this request's caller has seen. On `layer="store"` it is the lookup itself that did not serve the entry it found. The request then went to a provider. |
-| `waited_out` | waited `--inflight-merge-wait`, or half its own attempt window when that is shorter, and then went to a provider. |
+| `waited_out` | waited until the other request had been out for `--inflight-merge-wait`, or for half its own attempt window when that is shorter, and then went to a provider. On `layer="store"` a wait ends when the other process's claim runs out or at this request's own limit, whichever comes first. The claim lives for that same time from when the other request took it, so a request that came late to it waits for less than the limit. A cache reset that removes the claim is counted here too. A rate that is high says that providers are often slower than the wait. |
 | `cancelled` | was ended by its own caller while it waited. |
 | `store_error` | waited on another router process until a call to the store failed, ran over its budget or was skipped by the backend's breaker, and then went to a provider. `layer="store"` only. |
 
@@ -1532,6 +1536,14 @@ nothing to be checked against, and a far-too-high block that comes then becomes 
 the tip is unchecked (`Provisional` in `/debug/chain-state`), or is not fresh, no URL is marked. The
 mark clears once the URL's block goes above the one it was stuck on.
 
+An answer the chain could not have reached does not count as the URL's highest block either. The
+limit is the outlier limit above the checked tip, plus the blocks the chain could have made since the
+tip last moved, at the most. So a URL that once answered a far-too-high block, went back to the real
+head and then froze is marked like any other. Such an answer shows as a `LastAnsweredBlock` above
+`HighestBlockSeen` in `/debug/endpoint-state`. While a URL's last answer is above its highest block,
+the URL is not marked, and one that was out comes back: it may be ahead of a tip that lags. If the
+answer was wrong, the URL is judged on its highest block again from its next answer.
+
 A URL that stands still on the tip's own block cannot hold the tip there while another URL climbs
 far ahead of it. When no majority of the URLs has agreed on a block and the tip has not moved, both
 for 10 average block times and never less than 30 seconds (100 minutes on Bitcoin, 2 minutes on
@@ -1553,8 +1565,8 @@ because a pod start is the same case. That picture needs a person to check the n
 frozen ones out of the config.
 
 When every url of a provider is out, `smartrouter_csm_provider_blocked` reads 1 for it. See
-`/debug/endpoint-state` fields `StateReasons`, `SameBlockCycles`, `HighestBlockSeen`,
-`HighestBlockSince`.
+`/debug/endpoint-state` fields `StateReasons`, `SameBlockCycles`, `LastAnsweredBlock`,
+`HighestBlockSeen`, `HighestBlockSince`.
 
 **Alert on the maximum over a window, not the instant value.** When every provider is blocked
 the failover cascade releases the whole blocked list so the pool has something left to serve
@@ -1674,6 +1686,45 @@ the check deadline); a provider has one retry in flight at a time (MAG-5727).
 | `smartrouter_provider_verification_failed{scope="none"} > 0` | A `Warning` check is failing. The provider serves everything it did; the node lacks what the check looks for (an index, a method). |
 
 A long outage is retried at most every 15m, so keep the window above it.
+
+#### Urls per route
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `smartrouter_route_urls` | Gauge | `spec`, `apiInterface`, `route`, `state` | How many distinct node urls, primaries and backups, a route has in each state (MAG-6837). |
+
+The serving tier is about a whole chain and interface. A route can lose its last url while the tier
+stays at `2`: the only archive url dies while the pruned ones serve on, or `/v3` goes down while `/v2`
+answers. This gauge is per route.
+
+`route` is `<add-on or extension, or ->/<internal path, or ->`: `-/-` is the base route, `archive/-` the
+archive one, `-/v3` the base collection on `/v3`, `archive/v3` archive on `/v3`. The routes come from
+the configured node urls, so the label is bounded by the add-ons and extensions they declare times the
+internal paths the router dials for them. An internal path that holds what may be a key reads
+`redacted`. An add-on the spec does not define is no route, and a route no url is configured for has no
+series.
+
+`state`:
+
+- `in_rotation`: requests are sent to the url.
+- `fallback`: a request is sent to the url only while no url of the route is in rotation. It is paused
+  after a rate limit, or out for a reason `rpc_endpoint_url_out_of_rotation` names.
+
+A url that verification refused, or whose provider is out of the pairing, takes no request and is in
+neither state. Both states are written every probe cycle (5 s by default) for every configured route,
+`0` included, so a route whose every url was refused at boot reads `0` and `0`.
+
+A url that several entries list, under two providers or twice under one, counts once per route, and is
+in rotation while any of its entries is. A ws/wss url takes no relay and is not counted. A url with a
+`methods` list takes only the methods it names, so it counts only on a route where every configured url
+has such a list.
+
+Suggested alerts (Part I, R-I):
+
+| Condition | Meaning |
+| --- | --- |
+| `smartrouter_route_urls{state="in_rotation"} == 0 and ignoring(state) smartrouter_route_urls{state="fallback"} > 0`, for 5m | Route on fallback: every url the route still has is out of rotation, and requests go to one of them. Warning. |
+| `smartrouter_route_urls{state="in_rotation"} == 0`, for 30m | Route down: no url of the route came back into rotation. Page. |
 
 ---
 

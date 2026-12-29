@@ -63,16 +63,16 @@ func TestAuthConfigTLSConfig_ClientCertificateBesideACA(t *testing.T) {
 	require.False(t, both.InsecureSkipVerify)
 }
 
-// Every dialer shares the transport, the receive-size cap and the auth-headers, in that
+// Every dialer shares the transport, the receive-size cap, the User-Agent and the auth-headers, in that
 // order, and keeps its own channel options at the end.
 func TestNodeUrlGRPCDialOptions_SharedOptionsThenTheCallersOwn(t *testing.T) {
 	transport := grpc.WithTransportCredentials(insecure.NewCredentials())
 	bare := &NodeUrl{Url: "grpc://127.0.0.1:1"}
-	require.Len(t, bare.GRPCDialOptions(transport), 2, "transport and receive-size cap")
-	require.Len(t, bare.GRPCDialOptions(transport, grpc.WithBlock(), grpc.WithIdleTimeout(0)), 4, "the caller's options are appended")
+	require.Len(t, bare.GRPCDialOptions(transport), 3, "transport, receive-size cap and User-Agent")
+	require.Len(t, bare.GRPCDialOptions(transport, grpc.WithBlock(), grpc.WithIdleTimeout(0)), 5, "the caller's options are appended")
 
 	withAuth := &NodeUrl{Url: "grpc://127.0.0.1:1", AuthConfig: AuthConfig{AuthHeaders: map[string]string{"Authorization": "Bearer x"}}}
-	require.Len(t, withAuth.GRPCDialOptions(transport, grpc.WithBlock()), 3+len(withAuth.GrpcAuthDialOptions()),
+	require.Len(t, withAuth.GRPCDialOptions(transport, grpc.WithBlock()), 4+len(withAuth.GrpcAuthDialOptions()),
 		"the MAG-2218 auth attachment rides along on every dial")
 	require.NotEmpty(t, withAuth.GrpcAuthDialOptions(), "the fixture configures auth-headers")
 }

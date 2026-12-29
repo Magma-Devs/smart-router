@@ -207,7 +207,7 @@ func TestGraphQLAliasedTipQueryForgesNoTipOrStallEvidence(t *testing.T) {
 
 // TestGraphQLUserRelayIsNeverHarvested (MAG-4373) sends user queries on the tip field through
 // SendParsedRelay, the path a client's request takes, and fails if a relay reaches
-// RecordRelayObservation or noteAnsweredBlockLocked. A GraphQL endpoint's tip and stall evidence
+// RecordRelayObservation or NoteAnsweredBlock. A GraphQL endpoint's tip and stall evidence
 // come from its tracker's own poll only, so no user relay may feed them, whatever number it carries.
 //
 // Each url's tracker is registered before any relay, with no connection, so its polls fail and
@@ -292,8 +292,8 @@ func TestGraphQLUserRelayIsNeverHarvested(t *testing.T) {
 }
 
 // assertNoTipOrStallEvidence fails the test if a relay reached RecordRelayObservation or
-// noteAnsweredBlockLocked for url, and reports whether none did. It reads what the two write: the
-// url's tip in the endpointtip store and its stall evidence. noteAnsweredBlockLocked sets
+// NoteAnsweredBlock for url, and reports whether none did. It reads what the two write: the
+// url's tip in the endpointtip store and its stall evidence. NoteAnsweredBlock sets
 // LastAnsweredBlock on every call, whatever the block, and RecordRelayObservation calls it for
 // every block it is handed under the url's live generation. So on a url whose polls all fail, a
 // zero LastAnsweredBlock means neither was reached, with the forged block or any other.
@@ -303,7 +303,7 @@ func assertNoTipOrStallEvidence(t *testing.T, monitor *endpointstate.EndpointMon
 	tip, stored := endpointtip.Default().Get(endpointtip.Key("SUI", spectypes.APIInterfaceGraphQL, url))
 	clean := assert.False(t, stored, "the url has a tip, %+v, and only its tracker's poll may write one; every poll here fails", tip)
 	observation, _ := monitor.GetObservation(url)
-	clean = assert.Zero(t, observation.LastAnsweredBlock, "a relay reached noteAnsweredBlockLocked") && clean
+	clean = assert.Zero(t, observation.LastAnsweredBlock, "a relay reached NoteAnsweredBlock") && clean
 	clean = assert.Zero(t, observation.HighestBlockSeen, "a relay raised the url's highest block seen") && clean
 	clean = assert.Zero(t, observation.SameBlockCycles, "a cycle was counted against the url, which only an answered block does") && clean
 	return clean

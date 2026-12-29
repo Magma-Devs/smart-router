@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/stretchr/testify/require"
@@ -20,7 +19,7 @@ import (
 )
 
 // gzipReplyBoundForTest is the bound the tests here inflate a reply under a status below 400 within,
-// in place of the router's 128 MiB (routersession.SwapInflatedReplyBoundForTest).
+// in place of the router's 128 MiB (common.SwapInflatedReplyBoundForTest).
 const gzipReplyBoundForTest = 64 << 10
 
 // gzipBoundAnswer is an interface's answer to its request in failedReplyInterfaces, and the same
@@ -92,7 +91,7 @@ func TestAGzipReplyBelow400_IsInflatedWithinTheBound(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
-	t.Cleanup(routersession.SwapInflatedReplyBoundForTest(gzipReplyBoundForTest))
+	t.Cleanup(common.SwapInflatedReplyBoundForTest(gzipReplyBoundForTest))
 	answers := gzipBoundAnswers()
 
 	for _, iface := range failedReplyInterfaces() {
@@ -175,7 +174,7 @@ func TestAWriteReplyPastTheGzipBound_IsAnUnknownOutcome(t *testing.T) {
 		rand.InitRandomSeed()
 	}
 	shortWriteBudget(t)
-	t.Cleanup(routersession.SwapInflatedReplyBoundForTest(gzipReplyBoundForTest))
+	t.Cleanup(common.SwapInflatedReplyBoundForTest(gzipReplyBoundForTest))
 	graphQLWrite := failedReplyInterface{
 		name: "graphql", chainID: "SUI", apiInterface: spectypes.APIInterfaceGraphQL, parser: suiGraphQLWriteParser,
 		method: http.MethodPost, path: "/", graphQLShape: true,

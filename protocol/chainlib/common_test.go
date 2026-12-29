@@ -13,13 +13,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gofiber/fiber/v2"
-	"github.com/gofiber/websocket/v2"
+	"github.com/gofiber/fiber/v3"
 	websocket2 "github.com/gorilla/websocket"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	specutils "github.com/magma-Devs/smart-router/utils/keeper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/metadata"
@@ -157,7 +157,7 @@ func TestExtractDappIDFromWebsocketConnection(t *testing.T) {
 
 	app := fiber.New()
 
-	webSocketCallback := websocket.New(func(websockConn *websocket.Conn) {
+	webSocketCallback := upgradeToWebSocket(func(websockConn *clientWebSocket) {
 		mt, _, _ := websockConn.ReadMessage()
 		dappID, ok := websockConn.Locals("customer-id").(string)
 		if !ok {
@@ -187,7 +187,7 @@ func TestExtractDappIDFromWebsocketConnection(t *testing.T) {
 			}
 			defer conn.Close()
 
-			err = conn.WriteMessage(websocket.TextMessage, []byte("test"))
+			err = conn.WriteMessage(websocket2.TextMessage, []byte("test"))
 			if err != nil {
 				t.Fatalf("Error writing message to websocket connection: %s", err)
 			}
@@ -231,7 +231,7 @@ func TestExtractDappIDFromFiberContext(t *testing.T) {
 
 	app := fiber.New()
 
-	app.Get("/", func(c *fiber.Ctx) error {
+	app.Get("/", func(c fiber.Ctx) error {
 		dappID := extractDappIDFromFiberContext(c)
 		return c.SendString(dappID)
 	})
@@ -612,7 +612,7 @@ func TestStripBrotliAcceptEncoding(t *testing.T) {
 			var seen string
 			var present bool
 			app.Use(stripBrotliAcceptEncoding)
-			app.Get("/", func(c *fiber.Ctx) error {
+			app.Get("/", func(c fiber.Ctx) error {
 				seen = c.Get(fiber.HeaderAcceptEncoding)
 				present = c.Request().Header.Peek(fiber.HeaderAcceptEncoding) != nil
 				return c.SendStatus(fiber.StatusOK)
@@ -655,7 +655,7 @@ func TestApplyResponseCompression(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			app := fiber.New()
 			applyResponseCompression(app, tc.mode)
-			app.Get("/", func(c *fiber.Ctx) error {
+			app.Get("/", func(c fiber.Ctx) error {
 				c.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
 				return c.Send(payload)
 			})
@@ -687,7 +687,7 @@ func TestAddHeadersAndSendBytes(t *testing.T) {
 		}
 
 		app := fiber.New()
-		app.Get("/", func(c *fiber.Ctx) error {
+		app.Get("/", func(c fiber.Ctx) error {
 			return addHeadersAndSendBytes(c, meta, payload)
 		})
 
@@ -706,7 +706,7 @@ func TestAddHeadersAndSendBytes(t *testing.T) {
 
 	t.Run("empty_body_is_allowed", func(t *testing.T) {
 		app := fiber.New()
-		app.Get("/", func(c *fiber.Ctx) error {
+		app.Get("/", func(c fiber.Ctx) error {
 			return addHeadersAndSendBytes(c, nil, nil)
 		})
 
@@ -731,7 +731,7 @@ func TestAddHeadersAndSendBytes(t *testing.T) {
 		}
 
 		app := fiber.New()
-		app.Get("/", func(c *fiber.Ctx) error {
+		app.Get("/", func(c fiber.Ctx) error {
 			return addHeadersAndSendBytes(c, nil, payload)
 		})
 
@@ -966,10 +966,10 @@ type alwaysHealthyReporter struct{}
 func (alwaysHealthyReporter) IsHealthy() bool { return true }
 
 // TestCreateAndSetupBaseAppListener_HandlesLargeHeaders pins fasthttp's request-buffer
-// ceiling. Fiber's default ReadBufferSize is 4 KiB, which caps the combined size of the
+// ceiling. Fiber's default ReadBufferSize is 8 KiB, which caps the combined size of the
 // HTTP request line + all headers; above that fasthttp returns 431 before any handler
 // runs. mTLS deployments forward the client cert via X-Forwarded-Client-Cert (XFCC), and
-// a PEM-encoded cert plus chain routinely exceeds 4 KiB, so the default broke every
+// a PEM-encoded cert plus chain routinely exceeds that, so the default broke every
 // mTLS-forwarded relay.
 //
 // Test goes over a real TCP socket — Fiber's in-process `app.Test` bypasses the network
@@ -984,7 +984,7 @@ func TestCreateAndSetupBaseAppListener_HandlesLargeHeaders(t *testing.T) {
 	}
 
 	app := createAndSetupBaseAppListener(cmdFlags, "/health", alwaysHealthyReporter{}, false)
-	app.Get("/", func(c *fiber.Ctx) error {
+	app.Get("/", func(c fiber.Ctx) error {
 		return c.SendString("ok")
 	})
 
@@ -1012,8 +1012,8 @@ func TestCreateAndSetupBaseAppListener_HandlesLargeHeaders(t *testing.T) {
 
 	// Build a realistic XFCC header. Real mTLS proxies emit a few fixed fields plus
 	// `Cert="<URL-encoded PEM>"`; here we just need the total header bytes to clear the
-	// 4 KiB default — 8 KiB of base64-ish padding is plenty without being slow to write.
-	const padLen = 8 * 1024
+	// default — twice it of base64-ish padding is plenty without being slow to write.
+	const padLen = 2 * fiber.DefaultReadBufferSize
 	xfccPayload := "By=spiffe://cluster.local/ns/smart-router-system/sa/default" +
 		";Hash=" + strings.Repeat("a", 64) +
 		";Subject=\"CN=fake\"" +
@@ -1050,9 +1050,9 @@ func TestCreateAndSetupBaseAppListener_HandlesLargeHeaders(t *testing.T) {
 			req.WriteString("Host: " + addr + "\r\n")
 			if tc.xfcc != "" {
 				req.WriteString("X-Forwarded-Client-Cert: " + tc.xfcc + "\r\n")
-				// Sanity-check the request actually exceeds Fiber's old 4 KiB default,
+				// Sanity-check the request actually exceeds Fiber's default,
 				// otherwise the test is silently a tautology.
-				require.Greater(t, len(tc.xfcc), 4096, "test header must exceed the old 4 KiB default")
+				require.Greater(t, len(tc.xfcc), fiber.DefaultReadBufferSize, "test header must exceed fiber's default")
 			}
 			req.WriteString("Connection: close\r\n\r\n")
 
@@ -1064,7 +1064,7 @@ func TestCreateAndSetupBaseAppListener_HandlesLargeHeaders(t *testing.T) {
 			defer resp.Body.Close()
 
 			require.Equal(t, tc.wantStatus, resp.StatusCode,
-				"expected %d, got %d (header size = %d B). 431 means fasthttp's ReadBufferSize is back at the 4 KiB default.",
+				"expected %d, got %d (header size = %d B). 431 means fasthttp's ReadBufferSize is back at fiber's default.",
 				tc.wantStatus, resp.StatusCode, len(tc.xfcc))
 		})
 	}
@@ -1316,6 +1316,126 @@ func TestMatchSpecApiByNameRanksMostSpecific(t *testing.T) {
 	}
 }
 
+// TestMatchSpecApiByNameMultiSegmentPlaceholder covers {name=**}, which spans path segments as
+// grpc-gateway reads it (MAG-6218). An IBC denom is itself a path, so every request for one used to
+// miss its api and run as an unlisted one.
+func TestMatchSpecApiByNameMultiSegmentPlaceholder(t *testing.T) {
+	t.Parallel()
+
+	const (
+		traces      = "/ibc/apps/transfer/v1/denom_traces/{hash=**}"
+		tracesList  = "/ibc/apps/transfer/v1/denom_traces"
+		denom       = "/ibc/apps/transfer/v1/denoms/{hash=**}"
+		denomSingle = "/ibc/apps/transfer/v1/denoms/{hash}"
+		escrow      = "/ibc/apps/transfer/v1/denoms/{denom=**}/total_escrow"
+	)
+	testTable := []struct {
+		name         string
+		apiNames     []string
+		inputName    string
+		expectedName string // "" when no api covers the path
+	}{
+		{"several segments", []string{traces, tracesList}, "/ibc/apps/transfer/v1/denom_traces/transfer/channel-0/uatom", traces},
+		{"several segments and a trailing slash", []string{traces, tracesList}, "/ibc/apps/transfer/v1/denom_traces/transfer/channel-0/uatom/", traces},
+		{"one segment", []string{traces, tracesList}, "/ibc/apps/transfer/v1/denom_traces/27394FB0", traces},
+		{"none: a trailing placeholder may be empty", []string{traces}, "/ibc/apps/transfer/v1/denom_traces/", traces},
+		{"the list beside it keeps its path", []string{traces, tracesList}, "/ibc/apps/transfer/v1/denom_traces", tracesList},
+		{"the list path with a slash reads as the item api, as beside a {name}", []string{traces, tracesList}, "/ibc/apps/transfer/v1/denom_traces/", traces},
+		{"another path under a longer prefix", []string{traces}, "/ibc/apps/transfer/v1/denom_traces_v2/transfer/uatom", ""},
+
+		{"an inner placeholder, several segments", []string{escrow, denom}, "/ibc/apps/transfer/v1/denoms/transfer/channel-0/uatom/total_escrow", escrow},
+		{"an inner placeholder, one segment", []string{escrow, denom}, "/ibc/apps/transfer/v1/denoms/uatom/total_escrow", escrow},
+		{"an inner placeholder may not be empty", []string{escrow}, "/ibc/apps/transfer/v1/denoms//total_escrow", ""},
+		{"an inner placeholder needs what follows it", []string{escrow}, "/ibc/apps/transfer/v1/denoms/transfer/channel-0/uatom", ""},
+
+		{"a single-segment sibling keeps one segment", []string{denom, denomSingle}, "/ibc/apps/transfer/v1/denoms/uatom", denomSingle},
+		{"a single-segment sibling keeps one segment with a slash", []string{denom, denomSingle}, "/ibc/apps/transfer/v1/denoms/uatom/", denomSingle},
+		{"and leaves it the rest", []string{denom, denomSingle}, "/ibc/apps/transfer/v1/denoms/transfer/channel-0/uatom", denom},
+		{"a sibling with more placeholders, none of them spanning", []string{"/a/{x=**}", "/a/{x}/{y}"}, "/a/b/c", "/a/{x}/{y}"},
+		{"a literal sibling", []string{denom, "/ibc/apps/transfer/v1/denoms/transfer/params"}, "/ibc/apps/transfer/v1/denoms/transfer/params", "/ibc/apps/transfer/v1/denoms/transfer/params"},
+		{"a literal sibling with a slash", []string{denom, "/ibc/apps/transfer/v1/denoms/transfer/params"}, "/ibc/apps/transfer/v1/denoms/transfer/params/", "/ibc/apps/transfer/v1/denoms/transfer/params"},
+
+		{"{name} still stops at a slash", []string{denomSingle}, "/ibc/apps/transfer/v1/denoms/transfer/channel-0/uatom", ""},
+		{"{name=*} is one segment", []string{"/a/{x=*}"}, "/a/b/c", ""},
+	}
+	for _, tc := range testTable {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			serverApis := restApis(t, "GET", tc.apiNames...)
+			require.Len(t, serverApis, len(tc.apiNames), "each name has its own key")
+			for range 32 { // the lookup walks a map
+				api, ok := matchSpecApiByName(tc.inputName, "GET", serverApis)
+				if tc.expectedName == "" {
+					require.False(t, ok)
+					continue
+				}
+				require.True(t, ok)
+				require.Equal(t, tc.expectedName, api.api.Name)
+			}
+		})
+	}
+}
+
+// Cosmos SDK 0.50's spec disables /ibc/apps/transfer/v1/denom_traces/{hash} and denom_hashes/{trace}
+// beside the {hash=**} and {trace=**} it serves. The pairs shared a key, and the enabled api took it,
+// while {name=**} read as one segment. The chain keeps serving a one-segment path now that they do
+// not: the disabled name is the more specific one, and would refuse it.
+func TestRestDisabledSingleSegmentTwinDoesNotHideTheMultiSegmentApi(t *testing.T) {
+	t.Parallel()
+
+	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "COSMOSHUB")
+	require.NoError(t, err)
+	parser, err := NewRestChainParser()
+	require.NoError(t, err)
+	parser.SetSpec(spec)
+
+	for path, want := range map[string]string{
+		"/ibc/apps/transfer/v1/denom_traces/27394FB0":                     "/ibc/apps/transfer/v1/denom_traces/{hash=**}",
+		"/ibc/apps/transfer/v1/denom_traces/transfer/channel-0/uatom":     "/ibc/apps/transfer/v1/denom_traces/{hash=**}",
+		"/ibc/apps/transfer/v1/denom_hashes/uatom":                        "/ibc/apps/transfer/v1/denom_hashes/{trace=**}",
+		"/ibc/apps/transfer/v1/denom_hashes/transfer/channel-0/uatom":     "/ibc/apps/transfer/v1/denom_hashes/{trace=**}",
+		"/ibc/apps/transfer/v1/denoms/transfer/channel-0/u/total_escrow":  "/ibc/apps/transfer/v1/denoms/{denom=**}/total_escrow",
+		"/ibc/apps/transfer/v1/denoms/transfer/channel-0/u/total_escrow/": "/ibc/apps/transfer/v1/denoms/{denom=**}/total_escrow",
+	} {
+		apiCont, err := parser.getSupportedApi(path, http.MethodGet)
+		require.NoError(t, err, path)
+		require.Equal(t, want, apiCont.api.Name, path)
+		require.Equal(t, uint64(10), apiCont.api.ComputeUnits, path)
+	}
+
+	// Only the twin goes: a disabled {name} stays refused where the {name=**} beside it is disabled
+	// too, and a disabled {name=**} leaves an enabled {name} its one-segment paths.
+	apis := func(singleEnabled, multiEnabled bool) map[ApiKey]ApiContainer {
+		serverApis := restApiContainers(t, http.MethodGet,
+			&spectypes.Api{Name: "/denoms/{hash}", Enabled: singleEnabled},
+			&spectypes.Api{Name: "/denoms/{denom=**}", Enabled: multiEnabled},
+		)
+		dropDisabledSingleSegmentTwins(serverApis)
+		return serverApis
+	}
+	resolved := func(serverApis map[ApiKey]ApiContainer, path string) (string, bool) {
+		apiCont, ok := matchSpecApiByName(path, http.MethodGet, serverApis)
+		require.True(t, ok, path)
+		return apiCont.api.Name, apiCont.api.Enabled
+	}
+	for _, tc := range []struct {
+		single, multi bool
+		path, name    string
+		enabled       bool
+	}{
+		{false, true, "/denoms/u", "/denoms/{denom=**}", true},
+		{false, true, "/denoms/a/u", "/denoms/{denom=**}", true},
+		{true, false, "/denoms/u", "/denoms/{hash}", true},
+		{true, false, "/denoms/a/u", "/denoms/{denom=**}", false},
+		{false, false, "/denoms/u", "/denoms/{hash}", false},
+		{true, true, "/denoms/u", "/denoms/{hash}", true},
+	} {
+		name, enabled := resolved(apis(tc.single, tc.multi), tc.path)
+		require.Equal(t, tc.name, name, "%+v", tc)
+		require.Equal(t, tc.enabled, enabled, "%+v", tc)
+	}
+}
+
 // TestRestApiKeyCollapsesNamesWithTheSameShape documents what happens when a spec names
 // one path twice — COSMOSSDK has /cosmos/auth/v1beta1/bech32/{address_bytes} next to
 // {address_string}, CANTO and ELYS do the same. Placeholder identifiers are erased by the
@@ -1367,6 +1487,22 @@ func TestRestApiMatcherOrdering(t *testing.T) {
 	require.False(t, templated.moreSpecificThan(true, literal, true))
 	require.True(t, templated.moreSpecificThan(false, twoPlaceholders, false))
 
+	// A {placeholder=**} comes after any name without one, even one with more placeholders, and a
+	// longer literal still decides between two that have one.
+	multiSegment := matcherFor("/blocks/{path=**}")
+	require.True(t, twoPlaceholders.moreSpecificThan(true, multiSegment, true))
+	require.False(t, multiSegment.moreSpecificThan(true, twoPlaceholders, true))
+	require.True(t, matcherFor("/blocks/{path=**}/txs").moreSpecificThan(true, multiSegment, true))
+	for apiName, want := range map[string]restApiMatcher{
+		"/blocks/{path=**}":        {multiSegment: 1, placeholders: 1, literalLen: len("/blocks/")},
+		"/blocks/{path=**}/txs":    {multiSegment: 1, placeholders: 1, literalLen: len("/blocks//txs")},
+		"/a/{x=**}/b/{y}/c/{z=**}": {multiSegment: 2, placeholders: 3, literalLen: len("/a//b//c/")},
+		"/a/{x}/b/{y}":             {multiSegment: 0, placeholders: 2, literalLen: len("/a//b/")},
+	} {
+		got := matcherFor(apiName)
+		require.Equal(t, [3]int{want.multiSegment, want.placeholders, want.literalLen}, [3]int{got.multiSegment, got.placeholders, got.literalLen}, apiName)
+	}
+
 	// Equal rank falls back to the api name, which is stable across restarts. Asserted in
 	// both directions: exactly one of the two must win.
 	first := matcherFor("/a/{x}")
@@ -1410,6 +1546,7 @@ func TestBuildRestApiMatcherReusesPatternWithoutTrailingSlash(t *testing.T) {
 	for apiName, reused := range map[string]bool{
 		"/blocks/latest":    true,
 		"/blocks/{height}":  true,
+		"/blocks/{path=**}": true,
 		"/":                 true,  // a bare root is left alone by the trim
 		"/extended/v1/tx/":  false, // STACKS-style trailing slash needs its own pattern
 		"/v1/names/{name}/": false,
@@ -1485,7 +1622,7 @@ func TestCreateAndSetupBaseAppListener_CORSOriginList(t *testing.T) {
 				CDNCacheDuration: "86400",
 			}
 			app := createAndSetupBaseAppListener(cmdFlags, "/health", alwaysHealthyReporter{}, false)
-			app.Get("/", func(c *fiber.Ctx) error { return c.SendString("ok") })
+			app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
 
 			req := httptest.NewRequest(tc.method, "/", nil)
 			req.Header.Set(fiber.HeaderOrigin, tc.origin)

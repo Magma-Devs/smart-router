@@ -2296,7 +2296,7 @@ func (dwsm *DirectWSSubscriptionManager) joinAtOnce(
 //
 // The walk is selection's own, with no client's affinity, and it opens only on a url a client
 // arriving now would be placed on (replacementGoesOn): never on a url out of rotation, one held off
-// or refusing subscriptions, one held off for replacements after one failed there
+// or refusing subscriptions, one held off for replacements of the feed after one failed there
 // (replacementFailed), or one that holds a live subscription for the params already. It ends at the
 // first url that is none of those. An attempt is the router's own request (sentForRouter): it holds
 // its url off as a client's does, and gives no score sample, since no client sent it. Its attempts
@@ -2317,6 +2317,7 @@ func (dwsm *DirectWSSubscriptionManager) replaceInBackground(hashedParams string
 	if dwsm.config.ShouldRejectOnTotalLimit() || !dwsm.claimReplacement(hashedParams) {
 		return
 	}
+	feed := subscriptionFeed{method: subscribeMethod, params: hashedParams}
 	go func() {
 		// Close ends it (replacements). No client's relay record is on it: its own records what its
 		// attempts sent, and no event is written from it; a client that takes its walk over takes
@@ -2349,7 +2350,7 @@ func (dwsm *DirectWSSubscriptionManager) replaceInBackground(hashedParams string
 			open, attemptErr = dwsm.subscribeAttempt(ctx, endpoint, hashedParams, subscriptionParams, subscribeMethod, unsubscribeMethod, false, sentForRouter)
 			if attemptErr != nil {
 				missed.failed(endpoint.Url, attemptErr)
-				dwsm.replacementFailed(ctx, endpoint.Url, attemptErr)
+				dwsm.replacementFailed(ctx, endpoint.Url, dwsm.refusedSubscribeFeeds(feed, attemptErr), attemptErr)
 			}
 			return attemptErr
 		})
@@ -2420,7 +2421,46 @@ func (dwsm *DirectWSSubscriptionManager) claimReplacement(hashedParams string) b
 // one that takes a replacement (takesAReplacement) and holds no live subscription for the params
 // already.
 func (dwsm *DirectWSSubscriptionManager) replacementGoesOn(ctx context.Context, hashedParams, subscribeMethod, url string) bool {
-	return dwsm.takesAReplacement(ctx, url, subscribeMethod) && !dwsm.liveSubscriptionIsOn(hashedParams, url)
+	return dwsm.takesAReplacement(ctx, url, subscriptionFeed{method: subscribeMethod, params: hashedParams}) && !dwsm.liveSubscriptionIsOn(hashedParams, url)
+}
+
+// refusedSubscribeFeeds is which feeds a replacement of feed that failed with err speaks for, the ones
+// its node is sent no replacement of for a while, as refusedFeeds is for a gRPC stream. The parts it
+// leaves empty stand for any:
+//
+//   - feed alone, when the node answered the subscribe with an error about the request
+//     (common.RouterError.RequestOrDataAnswer): it may serve the others.
+//   - every feed of its method, when that answer is that the node does not know the method, and the
+//     method is of one kind of feed (feedIsInParams).
+//   - every feed otherwise: the node was not reached, failed, limited the router's rate, refused its
+//     key with an HTTP status, or gave an answer the registry does not know.
+//
+// A key refused inside a JSON-RPC error whose code is a request's (-32600 "Invalid API key") is read as
+// the registry reads it, an error about the request, so it holds the one feed off.
+func (dwsm *DirectWSSubscriptionManager) refusedSubscribeFeeds(feed subscriptionFeed, err error) subscriptionFeed {
+	verdict, refused := dwsm.subscribeRefusalVerdict(err)
+	switch {
+	case !refused || !verdict.RequestOrDataAnswer:
+		return subscriptionFeed{}
+	case verdict == common.RouterErrorNodeMethodNotFound && !feedIsInParams(feed.method):
+		return subscriptionFeed{method: feed.method}
+	default:
+		return feed
+	}
+}
+
+// feedIsInParams reports whether subscribeMethod opens every kind of feed, its params naming which:
+// Geth's "<namespace>_subscribe", Filecoin's name for it, and the "subscribe" of the XRP Ledger and
+// CometBFT. A node answers a kind it does not offer there as it answers a method it does not know
+// (Geth's -32601, `no "newPendingTransactions" subscription in eth namespace`), so that answer says
+// nothing about the method's other feeds.
+func feedIsInParams(subscribeMethod string) bool {
+	switch subscribeMethod {
+	case "subscribe", "Filecoin.EthSubscribe":
+		return true
+	default:
+		return strings.HasSuffix(subscribeMethod, "_subscribe")
+	}
 }
 
 // keepsForClientsLocked reports whether the sweep keeps activeSub although no client is on it: it
@@ -2977,10 +3017,11 @@ func (dwsm *DirectWSSubscriptionManager) subscribeAttempt(
 	}
 
 	// Report success to optimizer. The endpoint answered, so any standing rate-limit
-	// hold-off for it is stale, and so are one for subscriptions alone and one for replacements.
+	// hold-off for it is stale, and so are one for subscriptions alone and one for replacements of
+	// this feed, alone or with others.
 	dwsm.holdoffs().RecordAnswer(endpoint.Url, endpoint.Url)
 	dwsm.subscriptionHoldoffs().RecordAnswer(endpoint.Url, endpoint.Url)
-	dwsm.replacementHoldoffs().RecordAnswer(endpoint.Url, endpoint.Url)
+	dwsm.replacementAnswered(endpoint.Url, subscriptionFeed{method: subscribeMethod, params: hashedParams})
 	if dwsm.optimizer != nil && sender == sentForClient {
 		latency := time.Since(startTime)
 		dwsm.optimizer.AppendRelayData(endpoint.Url, latency, 1, 0) // cu=1, syncBlock=0 (unknown)

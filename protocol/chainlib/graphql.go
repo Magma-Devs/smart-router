@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 
@@ -354,8 +354,8 @@ func (apil *GraphQLChainListener) Serve(ctx context.Context, cmdFlags common.Cmd
 	handlerPost := apil.relayHTTP(httpRelaySpec{
 		testMode:    common.IsTestMode(ctx),
 		debugRelays: cmdFlags.DebugRelays,
-		request: func(fiberCtx *fiber.Ctx) httpRelayRequest {
-			path := "/" + fiberCtx.Params("*")
+		request: func(fiberCtx fiber.Ctx) httpRelayRequest {
+			path := "/" + requestPathBelowRoot(fiberCtx)
 			// The url argument is the internal path, not a route: a GraphQL endpoint serves every
 			// operation on one path, and the operation is named in the body.
 			return httpRelayRequest{
@@ -431,11 +431,11 @@ func (apil *GraphQLChainListener) Serve(ctx context.Context, cmdFlags common.Cmd
 // since a HEAD reply has no body. A DELETE used to get 204 with nothing done, so a client bug read
 // as success; a GET, a PUT and a PATCH got a body with no errors list, which no GraphQL client can
 // read.
-func refuseGraphQLMethod(fiberCtx *fiber.Ctx) error {
+func refuseGraphQLMethod(fiberCtx fiber.Ctx) error {
 	guid := strconv.FormatUint(utils.GenerateUniqueIdentifier(), 10)
 	utils.FormatDebug("graphql request refused: the method is not served",
 		utils.LogAttr("method", fiberCtx.Method()),
-		utils.LogAttr("path", fiberCtx.Path()),
+		utils.LogAttr("path", requestPath(fiberCtx)),
 		utils.LogAttr("GUID", guid),
 	)
 	fiberCtx.Set(fiber.HeaderAllow, fiber.MethodPost)
@@ -531,7 +531,7 @@ func (gcp *GraphQLChainProxy) SendNodeMsg(ctx context.Context, chainMessage Chai
 	// representation — so a non-JSON body did not come from a GraphQL endpoint.
 	if err := gcp.HandleJSONFormatError(reply.RelayReply.Data); err != nil {
 		return nil, utils.FormatError("GraphQL reply is neither a JSON object nor a JSON array of objects", nil,
-			utils.Attribute{Key: "reply.Data", Value: string(reply.RelayReply.Data)},
+			utils.Attribute{Key: "reply.Data", Value: parser.CapStringLen(string(reply.RelayReply.Data))},
 		)
 	}
 
