@@ -441,3 +441,56 @@ func TestGraphQLListener_RefusedWriteShapeSaysNotSent(t *testing.T) {
 		})
 	}
 }
+
+// TestGraphQLListener_RefusedMutationSaysNotSentOnlyForItsShape draws the line between the two answers a
+// refused mutation can get. Router-Write-Outcome: not_sent belongs to a refusal of the write's shape. A
+// mutation past the root-field limit, and a body the router and the node would read as two different
+// requests, are refused before the router judges a write at all, so the reply says nothing about one.
+// The control is the mutation one root field below: at the limit it is not refused for its count, and
+// the shape check refuses it with the header (MAG-6874).
+func TestGraphQLListener_RefusedMutationSaysNotSentOnlyForItsShape(t *testing.T) {
+	relay := newGraphQLParsingRelay()
+	post := serveGraphQLListenerReplies(t, relay)
+
+	const write = `executeTransaction(transactionDataBcs: \"AA==\", signatures: [\"AA==\"]) { effects { status } }`
+	const mutation = `"mutation { ` + write + ` }"`
+	const read = `"{ chainIdentifier }"`
+	mutationOf := func(rootFields int) string {
+		fields := make([]string, rootFields)
+		for i := range fields {
+			fields[i] = fmt.Sprintf("w%d: %s", i, write)
+		}
+		return `{"query":"mutation { ` + strings.Join(fields, " ") + ` }"}`
+	}
+	pastTheLimit := fmt.Sprintf("graphql operation selects more than %d root fields", rpcInterfaceMessages.MaxGraphQLRootFields)
+
+	for _, tc := range []struct {
+		name, body, wantMessage, wantOutcome string
+	}{
+		{"a mutation one root field past the limit", mutationOf(rpcInterfaceMessages.MaxGraphQLRootFields + 1), pastTheLimit, ""},
+		{"two query members", `{"query":` + mutation + `,"query":` + read + `}`, `graphql request repeats the "query" member`, ""},
+		{"a second query member in another letter case", `{"query":` + mutation + `,"QUERY":` + read + `}`, `graphql request member "QUERY" differs from "query" only by letter case`, ""},
+		{"a query member in another letter case alone", `{"QUERY":` + mutation + `}`, `graphql request member "QUERY" differs from "query" only by letter case`, ""},
+		{
+			"control: a mutation at the root-field limit", mutationOf(rpcInterfaceMessages.MaxGraphQLRootFields),
+			fmt.Sprintf("graphql mutation selects %d root fields", rpcInterfaceMessages.MaxGraphQLRootFields), rpcInterfaceMessages.GraphQLWriteOutcomeNotSent,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			relayed := relay.relayed()
+			reply := post(tc.body)
+
+			require.Equal(t, http.StatusBadRequest, reply.status, "body: %s", reply.body)
+			entry := requireGraphQLErrorEntry(t, reply.body)
+			require.Contains(t, entry.Message, tc.wantMessage)
+			require.Equal(t, rpcInterfaceMessages.GraphQLRequestRefusedCode, entry.Extensions["code"], "body: %s", reply.body)
+			if tc.wantOutcome == "" {
+				require.Empty(t, reply.header.Values(common.WRITE_OUTCOME_HEADER_NAME), "a refusal that is not about a write's shape says nothing about a write")
+			} else {
+				require.Equal(t, tc.wantOutcome, reply.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			}
+			require.Equal(t, entry.Extensions["guid"], reply.header.Get(common.GUID_HEADER_NAME), "Router-Guid carries the id the body's guid carries")
+			require.Equal(t, relayed, relay.relayed(), "a refused request reaches no provider")
+		})
+	}
+}
