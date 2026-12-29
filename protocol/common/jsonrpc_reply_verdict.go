@@ -2,6 +2,7 @@ package common
 
 import (
 	"bytes"
+	"encoding/json/jsontext"
 	"fmt"
 	"strconv"
 	"strings"
@@ -90,8 +91,39 @@ func JSONRPCReplyMissing(request, body []byte) bool {
 	if trimmed[0] != '{' {
 		return false
 	}
-	reply := gjson.ParseBytes(trimmed)
-	return !reply.Get("result").Exists() && !reply.Get("error").Exists()
+	return !holdsResultOrError(trimmed)
+}
+
+// holdsResultOrError reports whether object, a JSON object, has a top-level "result" or "error"
+// member, whatever its value. It stops at the first of the two names and does not read the value
+// after it, so a reply of megabytes costs what its first members cost. An object it cannot read as
+// far as that is asked of gjson, which reads a broken one leniently.
+func holdsResultOrError(object []byte) bool {
+	decoder := jsontext.NewDecoder(bytes.NewReader(object), jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
+	if _, err := decoder.ReadToken(); err != nil {
+		return gjsonHoldsResultOrError(object)
+	}
+	for decoder.PeekKind() == '"' {
+		name, err := decoder.ReadToken()
+		if err != nil {
+			return gjsonHoldsResultOrError(object)
+		}
+		if member := name.String(); member == "result" || member == "error" {
+			return true
+		}
+		if err := decoder.SkipValue(); err != nil {
+			return gjsonHoldsResultOrError(object)
+		}
+	}
+	if _, err := decoder.ReadToken(); err != nil {
+		return gjsonHoldsResultOrError(object)
+	}
+	return false
+}
+
+func gjsonHoldsResultOrError(object []byte) bool {
+	reply := gjson.ParseBytes(object)
+	return reply.Get("result").Exists() || reply.Get("error").Exists()
 }
 
 // JSONRPCBatchReplyMismatch reports whether body, a node's reply to the JSON-RPC batch sentRequest,
