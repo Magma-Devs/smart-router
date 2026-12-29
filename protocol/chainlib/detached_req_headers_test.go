@@ -6,7 +6,7 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -23,7 +23,7 @@ func TestDetachedReqHeaders_OwnsEveryString(t *testing.T) {
 	var equal, shared, missing []string
 	var viewsShared int
 	app := fiber.New()
-	app.Post("/", func(c *fiber.Ctx) error {
+	app.Post("/", func(c fiber.Ctx) error {
 		detached := detachedReqHeaders(c)
 		for name, values := range c.GetReqHeaders() {
 			if len(detached[name]) != len(values) {
