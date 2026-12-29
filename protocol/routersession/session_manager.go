@@ -2400,17 +2400,17 @@ func (csm *SessionManager) GetSessions(ctx context.Context, wantedProviderNumber
 	// the two. Resolving stickiness here unconditionally would silently invert it, and only on
 	// deployments running --shared-state.
 	if stickiness != "" && selectedProvider == "" && csm.sharedSticky != nil {
-		resolved, localKey, stickyErr := csm.resolveStickyPin(ctx, stickiness, cuNeededForSession, requestedBlock, addon, common.GetExtensionNames(extensions), relayRoute, stateful)
+		resolved, localKey, stickyErr := csm.resolveStickyPin(ctx, stickiness, usedProviders, cuNeededForSession, requestedBlock, addon, common.GetExtensionNames(extensions), relayRoute, stateful)
 		switch {
 		case errors.Is(stickyErr, PairingListEmptyError):
-			// This pod has no PRIMARY upstream to claim. Claims only ever name primaries today,
-			// so there is nothing here to be consistent with — and failing closed would buy the
-			// caller nothing while costing it the backup tier that ordinary traffic still gets.
+			// This pod has no PRIMARY upstream to claim, and the session holds no claim on one that
+			// can serve it. Claims only ever name primaries today, so there is nothing here to be
+			// consistent with — and failing closed would buy the caller nothing while costing it
+			// the backup tier that ordinary traffic still gets.
 			//
-			// Without this, an all-primaries-blocked incident hard-failed every NEW sticky
-			// session while identical traffic without the header was served from backups. Fail
-			// closed protects a claim that exists; it must not invent an outage where no claim
-			// could be made in the first place.
+			// Without this, an all-primaries-blocked incident hard-failed every sticky session
+			// while identical traffic without the header was served from backups. A claim already
+			// made is left in the registry: the session is back on its node if that returns first.
 			//
 			// The request proceeds unclaimed: normal selection runs, which is what reaches the
 			// backup cascade. The session is simply not pinned until primaries return. Backup
@@ -2437,9 +2437,9 @@ func (csm *SessionManager) GetSessions(ctx context.Context, wantedProviderNumber
 			selectedProvider = resolved
 			stickiness = ""
 		}
-		// A resolved claim is enforced as a hard pin below, so an upstream that is no longer
-		// selectable here fails this request. Drop the local claim on that outcome, or the fast
-		// path replays the same dead decision on every following request until it ages out.
+		// A resolved claim is enforced as a hard pin below, so an upstream that stopped being
+		// selectable here since the claim was resolved fails this request. Drop the local claim on
+		// that outcome, so the next request reads the registry and moves the session if it must.
 		defer func() {
 			// selectedProvider is empty on the unpinned fall-through above, so this only ever
 			// fires for a request that actually routed on a claim.
@@ -5547,6 +5547,13 @@ const (
 	// feature closes. Exported so the wiring site can warn when the configured epoch pushes the
 	// TTL past the ceiling.
 	StickyClaimEpochSpan = 2
+	// stickyClaimRecheckInterval is how old a pod's copy of a claim may get before the session's
+	// next request reads the registry again. A peer that finds the claim's upstream gone or down
+	// moves the session (MAG-6881), and a pod that still reaches the old upstream would otherwise
+	// serve it from there until its copy expires, up to two epochs later: one session on two
+	// upstreams, which is the split cross-pod stickiness exists to remove. This bounds that split,
+	// for one registry read per session, pod and interval.
+	stickyClaimRecheckInterval = 5 * time.Second
 )
 
 // stickyOutcome is one way a sticky id resolves, counted by smartrouter_csm_sticky_claims_total and
@@ -5563,9 +5570,15 @@ const (
 	// stickyOutcomeNoCandidate is this pod having no upstream to offer (an empty pairing), which
 	// is not a registry failure and must not share a series with one.
 	stickyOutcomeNoCandidate
-	// stickyOutcomeInvalidated is a local claim dropped because its upstream could not serve
-	// here. A climbing series means claims are outliving the upstreams they name.
+	// stickyOutcomeInvalidated is a request that failed because its claim's upstream could not serve
+	// here, with the local claim dropped. The next request moves the session, unless the cache
+	// server is too old to move one.
 	stickyOutcomeInvalidated
+	// stickyOutcomeConfirmed is a claim this pod holds, read again and found unchanged.
+	stickyOutcomeConfirmed
+	// stickyOutcomeMoved is this pod taking a session off an upstream that is gone, down or
+	// out of rotation: its write took the place of the claim naming it.
+	stickyOutcomeMoved
 	numStickyOutcomes
 )
 
@@ -5579,6 +5592,8 @@ var stickyOutcomes = [numStickyOutcomes]string{
 	stickyOutcomeError:       "error",
 	stickyOutcomeNoCandidate: "no_candidate",
 	stickyOutcomeInvalidated: "invalidated",
+	stickyOutcomeConfirmed:   "confirmed",
+	stickyOutcomeMoved:       "moved",
 }
 
 // SetSharedStickyStore wires the fleet-wide claim registry and the epoch length used to size a
@@ -5626,14 +5641,70 @@ func stickyClaimExpiry(sent time.Time, timeLeft time.Duration) time.Time {
 	return sent.Add(timeLeft)
 }
 
+// canHoldStickyClaimLocked reports whether the primary at address has a url a session of this
+// service class can be sent to now. It is one rule for making a claim (stickyCandidate) and for
+// keeping one (stickyClaimIsDead), so a session is never moved to an upstream the next request
+// would move it off. Being busy, held off after a rate limit or behind the tip is not part of it:
+// the session waits for its node then (MAG-4826). csm.lock must be held.
+func (csm *SessionManager) canHoldStickyClaimLocked(address string, addon string, extensions []string, relayRoute *RelayRoute) bool {
+	provider := csm.pairing[address]
+	if provider == nil || !provider.inRotation() || provider.methodURLsOut(addon, extensions, relayRoute) ||
+		provider.nextRelayURLDown(addon, extensions, relayRoute) {
+		return false
+	}
+	scoped := addon != "" || len(extensions) > 0
+	return !scoped || len(provider.relayURLs(addon, extensions, relayRoute)) > 0
+}
+
+// stickyClaimIsDead reports whether a session claimed to provider has to leave it: the provider is
+// not in this pod's config, is blocked, no longer serves the claim's add-on or extensions, or has
+// no url in rotation for the request: the cases a pod-local session moves on as well
+// (selectProviderAddresses, MAG-4826 D1). It is dead too once the url its next request goes to is
+// down (nextRelayURLDown), which is well before that url leaves rotation.
+//
+// revivable is true for a provider that is dead only because it is on the blocked list while its
+// urls are back in rotation. With no other primary to move to, a pinned request gets such a
+// provider released and is served by it (releaseBlockedProvidersIfPoolEmpty).
+//
+// A provider with no url for the request's method in its config is not dead: the claim stays for
+// the methods it serves, and GetSessions serves this one request elsewhere (MAG-5857).
+func (csm *SessionManager) stickyClaimIsDead(ctx context.Context, provider string, addon string, extensions []string, relayRoute *RelayRoute) (dead bool, revivable bool) {
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	if held := csm.pairing[provider]; held != nil && held.lacksURLForMethod(addon, extensions, relayRoute) {
+		return false, false
+	}
+	// Resolved as selection resolves the pin the claim becomes, so the two agree on a name whose
+	// letter case changed in the config.
+	if address, _ := resolveSelectedProviderAddress(provider, csm.getValidAddresses(addon, extensions, ctx)); address != "" {
+		return !csm.canHoldStickyClaimLocked(address, addon, extensions, relayRoute), false
+	}
+	held := csm.pairing[provider]
+	return true, held != nil && held.IsSupportingAddon(addon) && held.IsSupportingExtensions(extensions, ctx) &&
+		csm.canHoldStickyClaimLocked(provider, addon, extensions, relayRoute)
+}
+
+// alreadyAskedForThisRequest reports whether this request was already sent to provider. The
+// caller's own router-providers-block list does not count.
+func alreadyAskedForThisRequest(usedProviders UsedProvidersInf, extensions []string, provider string) bool {
+	if _, unwanted := usedProviders.GetUnwantedProvidersToSend(NewRouterKey(extensions))[provider]; !unwanted {
+		return false
+	}
+	if caller, ok := usedProviders.(interface{ CallerBlockedProviders() map[string]struct{} }); ok {
+		_, blocked := caller.CallerBlockedProviders()[provider]
+		return !blocked
+	}
+	return true
+}
+
 // stickyCandidate picks the upstream this pod would choose for a session it has never seen,
 // using the ordinary optimizer path. Held under the read lock only for the pick itself: the
 // fleet-store round trip that follows must never happen while csm.lock is held, or a slow
 // backend would stall pairing updates and provider blocking fleet-wide.
 //
-// A primary none of whose urls can take a relay (inRotation) is no candidate, blocked or not. A
-// provider joins the blocked list only once a request picks it and finds nothing to dial, so until
-// then selection still offers it, and a claim on it held the session to a dead node on every
+// A primary none of whose urls can take a relay (inRotation), or whose next url is down
+// (nextRelayURLDown), is no candidate, blocked or not. A provider joins the blocked list only once a
+// request picks it and finds nothing to dial, so until then selection still offers it, and a claim on it held the session to a dead node on every
 // replica until the claim expired, two epochs later (MAG-5078). With no candidate left this returns
 // PairingListEmptyError, and the request is served unclaimed, as during an outage of every primary.
 //
@@ -5647,11 +5718,9 @@ func (csm *SessionManager) stickyCandidate(ctx context.Context, cuNeededForSessi
 	defer choices.write(ctx)
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
-	scoped := addon != "" || len(extensions) > 0
 	outOfRotation := map[string]struct{}{}
 	for _, address := range csm.getValidAddresses(addon, extensions, ctx) {
-		provider := csm.pairing[address]
-		if provider == nil || !provider.inRotation() || (scoped && len(provider.relayURLs(addon, extensions, relayRoute)) == 0) || provider.methodURLsOut(addon, extensions, relayRoute) {
+		if !csm.canHoldStickyClaimLocked(address, addon, extensions, relayRoute) {
 			outOfRotation[address] = struct{}{}
 		}
 	}
@@ -5669,21 +5738,37 @@ func (csm *SessionManager) stickyCandidate(ctx context.Context, cuNeededForSessi
 
 // resolveStickyPin turns a client's sticky id into the upstream the WHOLE FLEET routes it to.
 //
-// The fast path is a locally confirmed claim, which costs nothing: a confirmed claim cannot go
-// stale while this pod still trusts it (stickyPinLive), because the store keeps it at least that
-// long and first-writer-wins stops any peer claiming a different upstream in the meantime. Only
-// a pod that does not hold the session's live claim pays a round trip.
+// The fast path is a locally confirmed claim, which costs nothing. The registry keeps the claim at
+// least as long as this pod trusts it (stickyPinLive), and first-writer-wins stops a peer claiming
+// a different upstream meanwhile, with one exception: a peer that finds the upstream gone or down
+// moves the session. So a copy is read again once it is stickyClaimRecheckInterval old, and at
+// once when its upstream is dead here.
+//
+// A claim whose upstream is dead on this pod (stickyClaimIsDead) is moved: this pod proposes
+// another upstream in its place, and the fleet follows (MAG-6881). Pods whose views differ can
+// move a session more than once. During a rolling config change that replaces every provider, old
+// and new pods hold no upstream in common, and the session changes upstream between them until the
+// last old pod is gone. The alternative is refusing the session on half the fleet. For up to a minute
+// after a node comes back, a pod whose next poll of it is backed off still finds it down, and moves a
+// session a peer has just claimed to it. Moves only ever leave an upstream that is dead here.
 //
 // Every failure is returned, never swallowed. Answering "no claim" when the truth is "could not
 // find out" would let this pod invent its own upstream while a peer routes the same session
 // elsewhere, which is the split cross-pod stickiness exists to remove.
-func (csm *SessionManager) resolveStickyPin(ctx context.Context, stickiness string, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32) (provider string, localKey string, err error) {
+func (csm *SessionManager) resolveStickyPin(ctx context.Context, stickiness string, usedProviders UsedProvidersInf, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32) (provider string, localKey string, err error) {
 	scope := StickyServiceScope(addon, extensions)
 	localKey = StickyLocalKey(scope, stickiness)
 
+	// held is the upstream of this pod's own live copy, while that upstream can serve the session.
+	held := ""
 	if pin, ok := csm.stickySessions.Get(localKey); ok && pin.Confirmed && csm.stickyPinLive(pin) {
+		if dead, _ := csm.stickyClaimIsDead(ctx, pin.Provider, addon, extensions, relayRoute); !dead {
+			held = pin.Provider
+		}
+	}
+	if held != "" && !csm.stickySessions.TakeRecheck(localKey, stickyClaimRecheckInterval) {
 		csm.recordStickyOutcome(stickyOutcomeLocalHit)
-		return pin.Provider, localKey, nil
+		return held, localKey, nil
 	}
 
 	digest := StickyIDDigest(stickiness)
@@ -5695,32 +5780,66 @@ func (csm *SessionManager) resolveStickyPin(ctx context.Context, stickiness stri
 	claimed, epoch, timeLeft, found, fetchErr := csm.sharedSticky.Fetch(fetchCtx, chainID, apiInterface, scope, digest)
 	cancelFetch()
 	if fetchErr != nil {
+		if held != "" {
+			// The copy is still within the life the registry gave it, so an unreachable registry
+			// does not refuse the session: it is served as it was a moment ago.
+			csm.recordStickyOutcome(stickyOutcomeLocalHit)
+			return held, localKey, nil
+		}
 		csm.recordStickyOutcome(stickyOutcomeError)
 		return "", localKey, utils.FormatWarning("sticky session: could not read the fleet claim", ErrStickyUnavailable,
 			utils.LogAttr("error", fetchErr), utils.LogAttr("chainID", chainID), utils.LogAttr("GUID", ctx))
 	}
 	// A claim the registry returned with its remaining life is live, and is adopted whatever its
 	// epoch. Only a registry that does not report the remaining life leaves the epoch to decide.
+	deadUpstream := ""
 	if found && (timeLeft > 0 || csm.stickyEpochValid(epoch)) {
-		csm.stickySessions.Set(localKey, &StickySession{Provider: claimed, Epoch: epoch, Confirmed: true, Expires: stickyClaimExpiry(fetchSent, timeLeft)})
-		csm.recordStickyOutcome(stickyOutcomeAdopted)
-		return claimed, localKey, nil
+		dead, revivable := csm.stickyClaimIsDead(ctx, claimed, addon, extensions, relayRoute)
+		// A request its upstream was already asked for stays with it, and fails there: it may be a
+		// write, and asking a second upstream could run it twice.
+		if !dead || alreadyAskedForThisRequest(usedProviders, extensions, claimed) || (revivable && !csm.hasStickyCandidate(ctx, addon, extensions, relayRoute)) {
+			csm.stickySessions.Set(localKey, &StickySession{Provider: claimed, Epoch: epoch, Confirmed: true, Expires: stickyClaimExpiry(fetchSent, timeLeft), CheckedAt: fetchSent})
+			if claimed == held {
+				csm.recordStickyOutcome(stickyOutcomeConfirmed)
+			} else {
+				csm.recordStickyOutcome(stickyOutcomeAdopted)
+			}
+			return claimed, localKey, nil
+		}
+		deadUpstream = claimed
 	}
 
-	// Nobody holds a live claim, so this pod proposes one. The claim is what makes the choice
-	// fleet-wide; the local pick alone would only be this pod's opinion.
-	candidate, candidateErr := csm.stickyCandidate(ctx, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful)
-	if candidateErr != nil {
-		// Not a registry failure — this pod simply has nothing to offer for this request. Kept
-		// off the error series so an alert on it means what it says.
-		csm.recordStickyOutcome(stickyOutcomeNoCandidate)
-		return "", localKey, candidateErr
+	// Nobody holds a live claim, or the one there is names an upstream that is dead here, so this
+	// pod proposes one. The claim is what makes the choice fleet-wide; the local pick alone would
+	// only be this pod's opinion. A registry that lost the claim this pod still holds is offered
+	// the same upstream again, so losing it does not move the session.
+	candidate := held
+	if candidate == "" || deadUpstream != "" {
+		var candidateErr error
+		candidate, candidateErr = csm.stickyCandidate(ctx, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful)
+		if candidateErr != nil {
+			// Not a registry failure — this pod simply has nothing to offer for this request. Kept
+			// off the error series so an alert on it means what it says.
+			csm.recordStickyOutcome(stickyOutcomeNoCandidate)
+			return "", localKey, candidateErr
+		}
 	}
 
 	publishCtx, cancelPublish := context.WithTimeout(ctx, stickyStoreTimeout)
+	defer cancelPublish()
 	publishSent := time.Now()
-	winner, winnerEpoch, winnerLeft, created, publishErr := csm.sharedSticky.PublishIfAbsent(publishCtx, chainID, apiInterface, scope, digest, candidate, csm.atomicReadCurrentEpoch(), csm.stickyClaimTTL())
-	cancelPublish()
+	var (
+		winner      string
+		winnerEpoch uint64
+		winnerLeft  time.Duration
+		created     bool
+		publishErr  error
+	)
+	if deadUpstream != "" {
+		winner, winnerEpoch, winnerLeft, created, publishErr = csm.sharedSticky.Replace(publishCtx, chainID, apiInterface, scope, digest, deadUpstream, candidate, csm.atomicReadCurrentEpoch(), csm.stickyClaimTTL())
+	} else {
+		winner, winnerEpoch, winnerLeft, created, publishErr = csm.sharedSticky.PublishIfAbsent(publishCtx, chainID, apiInterface, scope, digest, candidate, csm.atomicReadCurrentEpoch(), csm.stickyClaimTTL())
+	}
 	if publishErr != nil {
 		csm.recordStickyOutcome(stickyOutcomeError)
 		return "", localKey, utils.FormatWarning("sticky session: could not claim an upstream for the fleet", ErrStickyUnavailable,
@@ -5734,9 +5853,18 @@ func (csm *SessionManager) resolveStickyPin(ctx context.Context, stickiness stri
 	if winnerLeft <= 0 {
 		won = winner == candidate
 	}
-	if won {
+	switch {
+	case won && deadUpstream != "":
+		csm.recordStickyOutcome(stickyOutcomeMoved)
+		utils.FormatDebug("sticky session: moved off an upstream that cannot serve it",
+			utils.LogAttr("from", deadUpstream), utils.LogAttr("to", winner), utils.LogAttr("chainID", chainID), utils.LogAttr("GUID", ctx))
+	case won:
 		csm.recordStickyOutcome(stickyOutcomeClaimed)
-	} else {
+	case winner == deadUpstream:
+		// A cache server older than Replace kept the claim. The request fails on the dead upstream
+		// below, and the session with it until the claim expires or the cache server is upgraded.
+		csm.recordStickyOutcome(stickyOutcomeAdopted)
+	default:
 		// A peer claimed this session first. Adopting its winner here — rather than using our
 		// own pick and letting the two pods disagree until the claim expires — is why the write
 		// returns the effective claim instead of a bare success.
@@ -5744,20 +5872,28 @@ func (csm *SessionManager) resolveStickyPin(ctx context.Context, stickiness stri
 		utils.FormatTrace("sticky session: adopting a peer's claim after losing the race",
 			utils.LogAttr("ourPick", candidate), utils.LogAttr("winner", winner), utils.LogAttr("GUID", ctx))
 	}
-	csm.stickySessions.Set(localKey, &StickySession{Provider: winner, Epoch: winnerEpoch, Confirmed: true, Expires: stickyClaimExpiry(publishSent, winnerLeft)})
+	csm.stickySessions.Set(localKey, &StickySession{Provider: winner, Epoch: winnerEpoch, Confirmed: true, Expires: stickyClaimExpiry(publishSent, winnerLeft), CheckedAt: publishSent})
 	return winner, localKey, nil
+}
+
+// hasStickyCandidate reports whether any selectable primary could hold a claim of this service
+// class for the request (stickyCandidate would find one).
+func (csm *SessionManager) hasStickyCandidate(ctx context.Context, addon string, extensions []string, relayRoute *RelayRoute) bool {
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	return slices.ContainsFunc(csm.withoutProvidersLackingMethodLocked(csm.getValidAddresses(addon, extensions, ctx), addon, extensions, relayRoute), func(address string) bool {
+		return csm.canHoldStickyClaimLocked(address, addon, extensions, relayRoute)
+	})
 }
 
 // invalidateStickyPin drops a pod-local claim whose upstream turned out to be unusable here.
 //
-// Without it the pin wedges. The resolved claim is enforced as a hard pin, so an upstream that
-// has been drained — or that cannot serve this request's add-on — makes the request fail; and
-// the local fast path would then replay that same dead decision on every following request
-// until the pin aged out, an epoch or two later. Dropping it means the next request re-reads
-// the registry instead of re-deciding from memory.
+// It covers an upstream that stopped being selectable between resolving the claim and selecting
+// on it. Dropping the copy means the next request reads the registry again, and moves the session
+// if the upstream is still dead (resolveStickyPin).
 //
-// The FLEET claim is deliberately left alone. Selectability is judged per pod, so releasing it
-// here would let one pod's local view evict a claim its peers are still serving happily.
+// The FLEET claim is left alone here. A claim is only ever moved by a write that names the upstream
+// to move to, never released: a gap with no claim would let two pods fill it with two upstreams.
 func (csm *SessionManager) invalidateStickyPin(localKey string) {
 	if localKey == "" {
 		return

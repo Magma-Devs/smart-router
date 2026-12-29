@@ -107,6 +107,10 @@ const (
 	// real failures — not after burning another 50 client requests (MAG-2550). A successful real relay
 	// (Endpoint.ResetHealth) upgrades the endpoint to the full budget.
 	probeReenableTrialBudget uint64 = 3
+	// stickyDownAfterFailures is how many client requests in a row a url has to fail, with its last
+	// health poll failing too, before a sticky session leaves it (Endpoint.isDown). It is as many as
+	// a url the probe has just let back in gets.
+	stickyDownAfterFailures = probeReenableTrialBudget
 	// endpointDisableWarningWindow is how close to MaxConsecutiveConnectionAttempts an endpoint has
 	// to be before each further failure leaves a breadcrumb (MAG-2599). Disabling every endpoint of
 	// a provider is what blocks the provider, and before this the approach was silent: the first

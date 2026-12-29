@@ -34,11 +34,16 @@ import (
 // means the store did not say, and the reader falls back to the epoch rule. Created is true only
 // on the write that stored the claim: a write that found a live claim gets that claim back with
 // Created false, whichever upstream it names.
+//
+// Replaces is the opposite: read on the way IN and never stored or returned. It names the upstream
+// of the one claim this write may take the place of (MAG-6881), so a router can move a session off
+// an upstream that is gone or down. Empty means the write takes the place of nothing.
 type StickyPin struct {
 	Provider string
 	Epoch    uint64
 	TimeLeft time.Duration
 	Created  bool
+	Replaces string
 }
 
 // EndpointObservation is one pod's published poll result for one upstream endpoint: the block
@@ -110,6 +115,11 @@ type KVStore interface {
 	// last-write-wins: it must not overwrite a live claim. Pods judge upstream health locally,
 	// so under last-write-wins two pods with different health views would overwrite each other
 	// indefinitely and the id would never settle.
+	//
+	// The one claim a write may take the place of is the one naming pin.Replaces, compared and
+	// written in the same atomic step (MAG-6881). A claim naming any other upstream stands, so of
+	// two pods moving a session off one dead upstream, the second is handed the first one's choice.
+	// The claim it stores is a new one, with the whole ttl to live.
 	//
 	// SetStickyIfAbsent returns the EFFECTIVE pin — the claim just accepted, or the live claim
 	// that beat it. Returning the winner rather than a bare "did I win" is what lets a losing

@@ -5900,6 +5900,8 @@ func runProbeCycleCore(
 		scored++
 		obs, _ := getObservation(ep.Endpoint.NetworkAddress)
 		verdict := probing.RenderEndpointVerdict(obs, baseline, hasBaseline, now, cfg)
+		// A poll that failed for want of a method definition says nothing about the url (MAG-5134).
+		ep.Endpoint.RecordPollOutcome(obs.ConsecutivePollFailures > 0 && !obs.LastPollNoDefinition)
 		// Proactive re-enable from POST-DISABLE successful-poll evidence only (F1). RecordProbeVerdict
 		// releases the endpoint mutex before returning, so onRecover (which takes csm.lock) cannot
 		// nest under endpoint.mu — no lock-order inversion (F2).

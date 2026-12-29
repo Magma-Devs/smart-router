@@ -183,19 +183,23 @@ func TestGRPCListener_AWriteWhoseOutcomeIsUnknownIsUnknownWithItsHash(t *testing
 	require.Equal(t, int32(1), calls.Load(), "the write is sent once")
 }
 
-// Ticket tests 16 and 17 (decision D16): a sticky session whose provider was removed from the
-// config cannot be asked. Under --shared-state the session's fleet claim is a hard pin, so the
-// request is not served by another provider: the router answers UNAVAILABLE, PROVIDER_UNAVAILABLE,
-// and asks no provider. A write is told it was not sent (Router-Write-Outcome: not_sent, also in
-// the detail), never UNKNOWN: nothing ran, and it is safe to send again.
-func TestGRPCListener_AStickyRequestWhoseProviderLeftTheConfigIsUnavailable(t *testing.T) {
-	for _, write := range []bool{false, true} {
-		t.Run(fmt.Sprintf("write=%t", write), func(t *testing.T) {
+// A sticky session whose provider was removed from the config moves to one that is there (MAG-6881),
+// under --shared-state as without it: the call is served, once, and the session stays on the provider
+// that served it.
+//
+// A cache server older than MAG-6881 cannot move the claim. The claim is then a hard pin on a provider
+// that cannot be asked, and the router answers UNAVAILABLE, PROVIDER_UNAVAILABLE, and asks no provider
+// (decision D16). A write is told it was not sent (Router-Write-Outcome: not_sent, also in the
+// detail), never UNKNOWN: nothing ran, and it is safe to send again.
+func TestGRPCListener_AStickyRequestWhoseProviderLeftTheConfig(t *testing.T) {
+	for _, tc := range []struct{ write, olderCacheServer bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
+		write := tc.write
+		t.Run(fmt.Sprintf("write=%t older cache server=%t", write, tc.olderCacheServer), func(t *testing.T) {
 			addrA, callsA := startGRPCNodeAnsweringAfter(t, 0)
 			addrB, callsB := startGRPCNodeAnsweringAfter(t, 0)
 			router := startGRPCRouterOverSlowNodes(t, write, []string{addrA, addrB})
 			csm := router.server.sessionManager
-			csm.SetSharedStickyStore(&stickyClaimsTestRegistry{claims: map[string]string{}}, 15*time.Minute)
+			csm.SetSharedStickyStore(&stickyClaimsTestRegistry{claims: map[string]string{}, noReplace: tc.olderCacheServer}, 15*time.Minute)
 
 			call := func() (metadata.MD, error) {
 				return callGRPCRouter(t, router.client, relayEndGRPCMethod, common.STICKINESS_HEADER_NAME, "session-1")
@@ -216,6 +220,15 @@ func TestGRPCListener_AStickyRequestWhoseProviderLeftTheConfigIsUnavailable(t *t
 			before := callsA.Load() + callsB.Load()
 
 			trailer, err := call()
+			if !tc.olderCacheServer {
+				require.NoError(t, err, "the session moves to the provider that is left")
+				_, err = call()
+				require.NoError(t, err)
+				time.Sleep(100 * time.Millisecond)
+				require.Equal(t, before+2, callsA.Load()+callsB.Load(), "each call was sent once")
+				require.Equal(t, int64(2), []*atomic.Int64{callsA, callsB}[kept].Load(), "to the provider that is left")
+				return
+			}
 			info := requireGRPCRouterReply(t, err, trailer, codes.Unavailable, chainlib.RouterReplyProviderUnavailable)
 			require.NotContains(t, status.Convert(err).Message(), router.names[claimed], "the reply never says which provider, or why")
 			time.Sleep(100 * time.Millisecond)

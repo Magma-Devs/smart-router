@@ -97,6 +97,9 @@ def rpc(method, params, sticky=None, select=None, request_id=1, timeout=30):
             return Reply(response.status, response.headers, response.read())
     except urllib.error.HTTPError as exc:
         return Reply(exc.code, exc.headers, exc.read())
+    except OSError as exc:
+        # No reply in time, or the ingress closed the connection.
+        return Reply(0, {}, json.dumps({"error": {"message": f"no reply: {exc}"}}).encode())
 
 
 def head(sticky=None):
@@ -422,6 +425,69 @@ def s_cache_recovers():
     ])
 
 
+def s_claims_before_outage():
+    """Fresh claims, recorded for s_sessions_move, made while every upstream is up."""
+    h = tip()
+    ok, lines, claims = sessions_hold(
+        "leaves-dead", lambda sticky: [fetch_block(h - 200, sticky=sticky, request_id=i) for i in range(REPLICAS)])
+    with open(STATE, "w") as state:
+        json.dump(claims, state)
+    return report("Claims made before their upstream goes away", ok, [
+        f"{SESSIONS} session ids, one request per replica each",
+        *lines,
+    ])
+
+
+def s_sessions_move(limit=180):
+    """Sessions on an upstream that is down, or gone from the config, move to another (MAG-6881).
+
+    STICKY_QA_GONE names the upstreams run-qa.sh took away. A session claimed to one of them must be
+    served, by one other upstream, whichever replica is asked. A session claimed elsewhere must not
+    move.
+
+    A replica finds an upstream down from three failed requests in a row and a failed health check,
+    so the check first waits, up to limit seconds, for nine served rounds in a row (three per replica).
+    """
+    gone = set(filter(None, os.environ.get("STICKY_QA_GONE", "").split(",")))
+    try:
+        with open(STATE) as state:
+            claims = json.load(state)
+    except (OSError, ValueError):
+        claims = {}
+    stranded = [sticky for sticky, upstream in claims.items() if upstream in gone]
+    if not stranded:
+        return report("Sessions leave an upstream that went away", False, [
+            f"no recorded session is claimed to {sorted(gone)}: run claims-before-outage first and set STICKY_QA_GONE"])
+    h = tip()
+    started, refused, in_a_row = time.time(), 0, 0
+    while in_a_row < 3 * REPLICAS and time.time() - started < limit:
+        if all(fetch_block(h - 300, sticky=sticky).ok for sticky in stranded):
+            in_a_row += 1
+        else:
+            refused, in_a_row = refused + 1, 0
+            time.sleep(0.5)
+    waited = time.time() - started
+
+    wrong, lines, everything = 0, [], []
+    for sticky, before in claims.items():
+        replies = [fetch_block(h - 301 - i, sticky=sticky, request_id=i) for i in range(9)]
+        servers, _, _ = tally(replies)
+        if before in gone:
+            wrong += len(servers) != 1 or bool(set(servers) & gone)
+        else:
+            wrong += set(servers) != {before}
+        lines.append(f"  {sticky}: before {before}{' (gone)' if before in gone else ''}, after {dict(servers)}")
+        everything += replies
+    _, cached, failed = tally(everything)
+    return report("Sessions leave an upstream that went away", wrong == 0 and not cached and not failed, [
+        f"gone: {', '.join(sorted(gone))}; {len(stranded)} of {len(claims)} sessions were on it",
+        f"served again on every replica after {waited:.1f}s, {refused} refused rounds",
+        *lines,
+        f"sessions in the wrong place: {wrong} (must be 0)",
+        *anomalies(cached, failed),
+    ])
+
+
 def s_id_required_on_every_call(rounds=10, block_time=1.0, fetch_only_rounds=30):
     """The session id has to be on EVERY call in the sequence, not just the fetch.
 
@@ -469,6 +535,8 @@ SCENARIOS = {
     "select-provider": s_select_provider_wins,
     "claims-before-restart": s_claims_before_restart,
     "restarted-pod": s_restarted_pod_adopts,
+    "claims-before-outage": s_claims_before_outage,
+    "sessions-move": s_sessions_move,
     "cache-down": s_cache_down_fails_closed,
     "cache-recovered": s_cache_recovers,
 }

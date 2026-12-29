@@ -13,11 +13,14 @@ FAILED=0
 # The claims made before the replica restart, read back by the check after it in another process.
 STICKY_QA_STATE="$(mktemp)" || { echo "mktemp failed"; exit 2; }
 export STICKY_QA_STATE
+# The config with every provider renamed. It sits here because a Docker VM may share only the
+# checkout with its containers, and not the system's temp directory.
+SWAPPED_CONFIG="./.router-swapped.$$.yml"
 
 run() { python3 qa_scenarios.py "$1" || FAILED=$((FAILED+1)); }
 
 cleanup() {
-  rm -f "$STICKY_QA_STATE"
+  rm -f "$STICKY_QA_STATE" "$SWAPPED_CONFIG"
   if [[ "${KEEP:-0}" != "1" ]]; then
     "${COMPOSE[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
   fi
@@ -54,6 +57,39 @@ if "${COMPOSE[@]}" restart router-a >/dev/null 2>&1; then
 else
   echo "  [FAIL] Restarted replica adopts the existing claim"
   echo "         router-a did not restart, so there was nothing to adopt"
+  FAILED=$((FAILED+1))
+fi
+
+echo
+echo "=== AN UPSTREAM GOES DOWN ==="
+run claims-before-outage
+# The upstream most of the recorded sessions are claimed to, so the check always has some to move;
+# upstream-primary-2 when any is on it, because it lists its node several times (plain, debug, trace).
+GONE="$(python3 -c 'import collections, json, os
+claims = json.load(open(os.environ["STICKY_QA_STATE"]))
+several = "upstream-primary-2"
+print(several if several in claims.values() else collections.Counter(claims.values()).most_common(1)[0][0])')"
+NODE="node-${GONE#upstream-}"
+"${COMPOSE[@]}" stop "$NODE" >/dev/null 2>&1
+STICKY_QA_GONE="$GONE" run sessions-move
+"${COMPOSE[@]}" start "$NODE" >/dev/null 2>&1
+# Each replica learns that the node is back from its own next health poll, which backs off while the
+# node is down. Restarted replicas start from the same view, as the next check needs.
+"${COMPOSE[@]}" restart router-a router-b router-c >/dev/null 2>&1
+sleep 15
+
+echo
+echo "=== EVERY PROVIDER IS REPLACED (blue/green node swap) ==="
+run claims-before-outage
+sed 's/name: upstream-/name: swapped-/' router-lagging-pool.yml > "$SWAPPED_CONFIG"
+# The ingress resolves its replicas once, at start, and a recreated replica may have a new address.
+if STICKY_ROUTER_CONFIG="$SWAPPED_CONFIG" "${COMPOSE[@]}" up -d --no-deps --force-recreate router-a router-b router-c >/dev/null 2>&1 &&
+   "${COMPOSE[@]}" restart ingress >/dev/null 2>&1; then
+  sleep 15
+  STICKY_QA_GONE="upstream-primary-0,upstream-primary-1,upstream-primary-2" run sessions-move
+else
+  echo "  [FAIL] Sessions leave an upstream that went away"
+  echo "         the replicas did not restart on the new config"
   FAILED=$((FAILED+1))
 fi
 

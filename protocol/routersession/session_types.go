@@ -258,8 +258,11 @@ type Endpoint struct {
 	// added. It only goes up, so the metrics publisher can tell from it that the url went out even
 	// when it came back before the publisher looked. Nil until the first time the endpoint goes out.
 	outOfRotationCounts map[EndpointDisableReason]uint64
-	Addons              map[string]struct{}
-	Extensions          map[string]struct{}
+	// pollFailing is whether the url's last health poll failed (RecordPollOutcome). It never takes
+	// the url out of rotation; a sticky claim reads it beside ConnectionRefusals (isDown).
+	pollFailing bool
+	Addons      map[string]struct{}
+	Extensions  map[string]struct{}
 	// StandaloneAddons mirrors common.NodeUrl.StandaloneAddons: this endpoint
 	// serves ONLY the collections its Addons name, not those plus the base one.
 	// Set for a url whose add-on REPLACES the base api surface rather than
@@ -283,7 +286,7 @@ type Endpoint struct {
 	// chain router's method routes do (chainlib/chain_router.go). Nil takes every other api
 	// (MAG-5667).
 	Methods map[string]struct{}
-	mu      sync.RWMutex // Protects Connections, ConnectionRefusals, Enabled, consecutiveHealthyProbes, disabledAt, disableReason, lastRecoveryPoll, probeReenabled, reenableProbeFlaps, stateReasons, outOfRotationCounts
+	mu      sync.RWMutex // Protects Connections, ConnectionRefusals, Enabled, consecutiveHealthyProbes, disabledAt, disableReason, lastRecoveryPoll, probeReenabled, reenableProbeFlaps, stateReasons, outOfRotationCounts, pollFailing
 
 	// siblings are the provider entry's other endpoints, for an endpoint with a methods list
 	// (LinkProviderSiblings, MAG-5861). Set before the endpoint is published and never written
@@ -713,6 +716,29 @@ func (e *Endpoint) EjectForRefusal(at time.Time) (ejected bool) {
 		utils.LogAttr("is_direct_rpc", isDirect),
 	)
 	return true
+}
+
+// RecordPollOutcome keeps whether the url's last health poll failed. The probe loop calls it every
+// cycle, for a url in rotation or out of it.
+func (e *Endpoint) RecordPollOutcome(failing bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.pollFailing = failing
+}
+
+// isDown reports whether the url has stopped answering, on two signals that have to agree: its last
+// stickyDownAfterFailures client requests or more failed in a row, and so did its last health poll.
+// One answer to either clears it. Only sticky claims ask (stickyClaimIsDead): rotation waits for
+// --bench-after failed requests, which other traffic retries past and a session pinned to the url
+// cannot.
+//
+// A url the probe has let back in, and that has answered no request since, is left to rotation: its
+// count starts near the threshold (reenableFromProbeLocked), so the count says nothing about failed
+// requests, and stickyDownAfterFailures of them take the url out anyway.
+func (e *Endpoint) isDown() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.pollFailing && !e.probeReenabled && e.ConnectionRefusals >= stickyDownAfterFailures
 }
 
 // RecordProbeVerdict applies one probe-cycle health verdict to the endpoint's enable state — the
@@ -1353,6 +1379,24 @@ func (cswp *ProviderSessions) relayURLs(addon string, extensions []string, relay
 		urls = append(urls, endpoint.NetworkAddress)
 	}
 	return urls
+}
+
+// nextRelayURLDown reports whether the url the provider's next relay of this request goes to is down
+// (isDown): the first in config order that serves it and is in rotation. The urls behind it do not
+// count. No request reaches them while the first is in rotation, so they never fail one, and a
+// session waiting for them would fail until --bench-after. A url held off after a rate limit keeps
+// its place here, though the pick tries it last: the hold-off is short and moves no session. It is
+// false when there is no such url: rotation answers for that provider.
+func (cswp *ProviderSessions) nextRelayURLDown(addon string, extensions []string, relayRoute *RelayRoute) bool {
+	cswp.Lock.RLock()
+	defer cswp.Lock.RUnlock()
+	restriction := cswp.routeRestrictionLocked(addon, extensions, relayRoute)
+	for _, endpoint := range cswp.Endpoints {
+		if endpoint.servesRequest(addon, extensions, restriction, relayRoute) && endpoint.IsUsable() {
+			return endpoint.isDown()
+		}
+	}
+	return false
 }
 
 // lacksURLForMethod reports whether no url of this provider may take a relay of relayRoute's method
