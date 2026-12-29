@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -39,7 +41,9 @@ func requireSameForm(t *testing.T, reply []byte) (taken bool) {
 }
 
 func TestCanonicalReplyForm(t *testing.T) {
-	nested := func(depth int) string { return strings.Repeat("[", depth) + strings.Repeat("]", depth) }
+	nested := func(depth int) string {
+		return strings.Repeat(`{"b":0,"a":`, depth) + "0" + strings.Repeat("}", depth)
+	}
 
 	for name, tc := range map[string]struct {
 		reply string
@@ -55,9 +59,13 @@ func TestCanonicalReplyForm(t *testing.T) {
 		"escape moves a name": {`{"<":1,"\u003b":2,"=":3}`, true},
 		"numbers as written":  {`[1.0,1,1e2,1E+2,100,-0,-0.0,9007199254740993,1e999]`, true},
 		"replacement char":    {"{\"a\":\"\uFFFD\"}", true},
-		"deepest nesting":     {nested(10000), true},
+		"deepest nesting":     {nested(canonicalReplyFormMaxDepth), true},
+		"wide, not deep":      {"[" + strings.Repeat(`{"b":[],"a":{}},`, 100) + "0]", true},
+		"brackets in strings": {`{"b":"` + strings.Repeat("[{", 100) + `","a\"` + strings.Repeat("{", 100) + `":1}`, true},
 
-		"too deep":                {nested(10001), false},
+		"too deep":                {nested(canonicalReplyFormMaxDepth + 1), false},
+		"too deep in lists":       {strings.Repeat("[", 33) + strings.Repeat("]", 33), false},
+		"too deep for the decode": {strings.Repeat("[", 10001) + strings.Repeat("]", 10001), false},
 		"name twice":              {`{"a":1,"a":2}`, false},
 		"name twice, one escaped": {`{"a":1,"\u0061":2}`, false},
 		"invalid utf-8":           {"{\"a\":\"\xff\"}", false},
@@ -86,6 +94,10 @@ func TestCanonicalResponseHashDigestVersion1(t *testing.T) {
 		`{"jsonrpc":"2.0","id":1,"result":"0x10"}`:                `{"id":1,"jsonrpc":"2.0","result":"0x10"}`,
 		`{ "result": "<a> & b", "id": 1.0 }`:                      `{"id":1.0,"result":"\u003ca\u003e \u0026 b"}`,
 		`{"b":{"d":[{"z":1,"y":{}}],"c":[]},"a":null,"a":"last"}`: `{"a":"last","b":{"c":[],"d":[{"y":{},"z":1}]}}`,
+		`["\u0008\u000C\u000a\u000D\u0009","\u0000\u001F\u007f"]`: `["\b\f\n\r\t","\u0000\u001f` + "\u007f" + `"]`,
+		`["\/\\\u0022","\u00E9\ud83d\ude00"]`:                     `["/\\\"","é😀"]`,
+		"[\"\u2028\u2029\"]":                                      `["\u2028\u2029"]`,
+		"[\"\xff\",\"\\ud800\"]":                                  "[\"\uFFFD\",\"\uFFFD\"]",
 	} {
 		want := sha256.Sum256([]byte(form))
 		got := canonicalResponseHash([]byte(reply))
@@ -103,4 +115,26 @@ func FuzzCanonicalReplyForm(f *testing.F) {
 		f.Add([]byte(seed))
 	}
 	f.Fuzz(func(t *testing.T, reply []byte) { requireSameForm(t, reply) })
+}
+
+// BenchmarkCanonicalReplyFormDepth is where canonicalReplyFormMaxDepth comes from: a 400 KB reply of
+// unsorted objects nested to each depth, written as canonicalReplyForm does with no limit, and decoded.
+func BenchmarkCanonicalReplyFormDepth(b *testing.B) {
+	for _, depth := range []int{8, 32, 64, 1000} {
+		level := `{"to":"0x1","input":"` + strings.Repeat("a", 400_000/depth) + `","from":"0x2","calls":`
+		reply := []byte(strings.Repeat(level, depth) + "[]" + strings.Repeat("}", depth))
+		b.Run(fmt.Sprintf("depth %d/reorder", depth), func(b *testing.B) {
+			for i := 0; i < b.N; i++ {
+				_, err := jsontext.AppendFormat(make([]byte, 0, len(reply)), reply, jsontext.ReorderRawObjects(true))
+				if err != nil || nestsDeeperThan(reply, depth+1) {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("depth %d/decode", depth), func(b *testing.B) {
+			for i := 0; i < b.N; i++ {
+				decodedForm(reply)
+			}
+		})
+	}
 }
