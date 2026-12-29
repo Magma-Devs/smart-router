@@ -1,10 +1,12 @@
 package relaycore
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"net/http"
@@ -918,8 +920,13 @@ func (rp *RelayProcessor) HasRequiredNodeResults(tries int) (bool, int) {
 // {"id","jsonrpc","result"} from another. Hashing the raw bytes would split
 // these into separate buckets and falsely fail agreement (see MAG-2062).
 //
-// It decodes into an interface{} and re-marshals; Go's encoding/json sorts map
-// keys alphabetically on marshal, yielding a deterministic canonical byte form.
+// The canonical form is the reply decoded into an interface{} and re-marshalled;
+// Go's encoding/json sorts map keys alphabetically on marshal, yielding a
+// deterministic byte form. canonicalReplyForm writes those same bytes without the
+// decode, and a reply it does not take is decoded here. The compliance record
+// publishes this hash as a versioned digest (crossValidationRecordDigestAlgorithmVersion),
+// so the two must never differ.
+//
 // json.Number (via UseNumber) preserves the literal numeric token rather than
 // coercing through float64 — without this, two distinct large integers could
 // round to the same float64 and produce a *false agreement*, which is worse
@@ -938,6 +945,9 @@ func (rp *RelayProcessor) HasRequiredNodeResults(tries int) (bool, int) {
 // (e.g. "{...}A" vs "{...}B") would collapse into one bucket — a false agreement
 // that the raw-byte hash would otherwise have caught.
 func canonicalResponseHash(data []byte) [32]byte {
+	if canonical, ok := canonicalReplyForm(data); ok {
+		return sha256.Sum256(canonical)
+	}
 	// Not exactly one JSON value (invalid, trailing bytes, concatenated documents): hash the raw bytes.
 	v, ok := decodeSingleJSONValue(data)
 	if !ok {
@@ -948,6 +958,37 @@ func canonicalResponseHash(data []byte) [32]byte {
 		return sha256.Sum256(data)
 	}
 	return sha256.Sum256(canonical)
+}
+
+// canonicalReplyForm returns the bytes json.Marshal gives for data decoded by
+// decodeSingleJSONValue, without building the decoded tree. It reports false for a
+// reply whose bytes it cannot promise to be the same, and the caller decodes it:
+//   - one that is not a single JSON object or array. The first byte tells a protobuf
+//     payload apart before anything is allocated for it;
+//   - one with a member name twice in an object, or with invalid UTF-8 or half a
+//     surrogate pair: the decode keeps the last member and writes U+FFFD, and jsontext
+//     refuses all three;
+//   - one that holds a character outside the Basic Multilingual Plane, an emoji for
+//     one: jsontext orders names by their UTF-16 units and json.Marshal by their UTF-8
+//     bytes, and the two orders differ only for such characters.
+func canonicalReplyForm(data []byte) ([]byte, bool) {
+	trimmed := bytes.TrimLeft(data, " \t\r\n")
+	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return nil, false
+	}
+	// json.Marshal escapes <, >, & and U+2028/U+2029, so the two escape options are part of the form.
+	canonical, err := jsontext.AppendFormat(make([]byte, 0, len(trimmed)), trimmed,
+		jsontext.ReorderRawObjects(true), jsontext.EscapeForHTML(true), jsontext.EscapeForJS(true))
+	if err != nil {
+		return nil, false
+	}
+	// 0xF0 to 0xF4 are the bytes that start a four-byte UTF-8 character, and canonical is valid UTF-8.
+	for lead := byte(0xF0); lead <= 0xF4; lead++ {
+		if bytes.IndexByte(canonical, lead) >= 0 {
+			return nil, false
+		}
+	}
+	return canonical, true
 }
 
 // responseContentHash is the single content-hash rule for every cross-validation comparison:
