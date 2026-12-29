@@ -322,17 +322,74 @@ func TestStickyClaimMove_ARegistryThatLostTheClaimDoesNotMoveTheSession(t *testi
 	}
 }
 
-// Old and new pods of a rolling change that replaces every provider hold none in common. The session
-// changes provider between them, and every request is served.
+// Old and new pods of a rolling change that replaces every provider hold none in common. Every request
+// is served, and each pod keeps the session on one provider: the session is on two, one old and one
+// new, and does not take another at every read of the registry.
 func TestStickyClaimMove_PodsWithNoProviderInCommonServeTheSession(t *testing.T) {
 	store := newFakeSharedSticky()
-	oldPod := stickyCSMWithProviders(t, store, "blue1", "blue2")
-	newPod := stickyCSMWithProviders(t, store, "green1", "green2")
-	for i := 0; i < 5; i++ {
-		require.Contains(t, []string{"blue1", "blue2"}, resolvedProvider(t, oldPod, "s1"))
-		require.Contains(t, []string{"green1", "green2"}, resolvedProvider(t, newPod, "s1"))
+	oldPod := stickyCSMWithProviders(t, store, "blue1", "blue2", "blue3")
+	newPod := stickyCSMWithProviders(t, store, "green1", "green2", "green3")
+	onOld := resolvedProvider(t, oldPod, "s1")
+	onNew := resolvedProvider(t, newPod, "s1")
+	require.Contains(t, []string{"blue1", "blue2", "blue3"}, onOld)
+	require.Contains(t, []string{"green1", "green2", "green3"}, onNew)
+	for i := 0; i < 12; i++ {
 		makeRecheckDue(t, oldPod, "s1")
 		makeRecheckDue(t, newPod, "s1")
+		require.Equal(t, onOld, resolvedProvider(t, oldPod, "s1"), "read %d", i)
+		require.Equal(t, onNew, resolvedProvider(t, newPod, "s1"), "read %d", i)
+	}
+}
+
+// A roll has several new pods. One that first reads the session while the claim names an old provider
+// takes its own pick. It joins its peer when it reads the peer's claim, and from then no pod moves.
+func TestStickyClaimMove_NewPodsOfARollSettleOnOneProvider(t *testing.T) {
+	store := newFakeSharedSticky()
+	greens := []string{"green1", "green2", "green3"}
+	oldPod := stickyCSMWithProviders(t, store, "blue1", "blue2", "blue3")
+	newA := stickyCSMWithProviders(t, store, greens...)
+	newB := stickyCSMWithProviders(t, store, greens...)
+	onOld := resolvedProvider(t, oldPod, "s1")
+	onNew := resolvedProvider(t, newA, "s1")
+	makeRecheckDue(t, oldPod, "s1")
+	require.Equal(t, onOld, resolvedProvider(t, oldPod, "s1"))
+	require.Equal(t, onOld, fleetClaim(t, oldPod, store, "s1"), "the claim names the old provider again")
+	require.Contains(t, greens, resolvedProvider(t, newB, "s1"))
+
+	pods := []*SessionManager{oldPod, newA, newB}
+	names := []string{"old", "new A", "new B"}
+	want := []string{onOld, onNew, onNew}
+	for read := 0; read < 8; read++ {
+		for _, pod := range pods {
+			makeRecheckDue(t, pod, "s1")
+		}
+		for turn := range pods {
+			k := (read + turn) % len(pods)
+			require.Equal(t, want[k], resolvedProvider(t, pods[k], "s1"), "%s pod, read %d", names[k], read)
+		}
+	}
+}
+
+// Both at once, as when the old nodes of a swap are shut down while old pods still run: the claim
+// names a provider this pod does not have, and the provider this pod holds the session on is dead.
+// The pod does not propose the one it holds. It moves the session to another of its own.
+func TestStickyClaimMove_AHeldProviderThatIsDeadIsNotProposed(t *testing.T) {
+	blues := []string{"blue1", "blue2", "blue3"}
+	for name, blocked := range map[string]bool{"blocked": true, "down, still in rotation": false} {
+		t.Run(name, func(t *testing.T) {
+			store := newFakeSharedSticky()
+			oldPod := stickyCSMWithProviders(t, store, blues...)
+			newPod := stickyCSMWithProviders(t, store, "green1", "green2", "green3")
+			onOld := resolvedProvider(t, oldPod, "s1")
+			onNew := resolvedProvider(t, newPod, "s1")
+			require.Equal(t, onNew, fleetClaim(t, newPod, store, "s1"))
+
+			takeProviderDown(t, oldPod, onOld, blocked)
+			moved := resolvedProvider(t, oldPod, "s1")
+			require.Contains(t, blues, moved)
+			require.NotEqual(t, onOld, moved)
+			require.Equal(t, moved, fleetClaim(t, oldPod, store, "s1"))
+		})
 	}
 }
 

@@ -209,7 +209,7 @@ func requireStickyUnavailable(t *testing.T, csm *SessionManager, stickyID string
 
 // An outage of the registry costs only the sessions this pod holds no claim for. A session whose claim
 // it confirmed before the outage is answered from memory, by the same provider, for as long as the
-// claim lives: the registry could not have given it to another provider in the meantime. A new session
+// claim lives: a claim leaves its provider only when a pod finds that provider dead. A new session
 // that fails during the outage takes nothing away from it (MAG-6867).
 func TestSharedSticky_ConfirmedClaimIsServedWhileTheRegistryIsUnreachable(t *testing.T) {
 	store := newFakeSharedSticky()

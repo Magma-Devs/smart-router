@@ -5747,10 +5747,14 @@ func (csm *SessionManager) stickyCandidate(ctx context.Context, cuNeededForSessi
 // A claim whose upstream is dead on this pod (stickyClaimIsDead) is moved: this pod proposes
 // another upstream in its place, and the fleet follows (MAG-6881). Pods whose views differ can
 // move a session more than once. During a rolling config change that replaces every provider, old
-// and new pods hold no upstream in common, and the session changes upstream between them until the
-// last old pod is gone. The alternative is refusing the session on half the fleet. For up to a minute
-// after a node comes back, a pod whose next poll of it is backed off still finds it down, and moves a
-// session a peer has just claimed to it. Moves only ever leave an upstream that is dead here.
+// and new pods hold no upstream in common: the claim goes back and forth, and each pod keeps the
+// session on the upstream it holds it on. A pod that first reads the claim while it names an upstream
+// dead here takes its own pick, and keeps it until it reads a claim of a pod it shares providers
+// with, which it then joins. Once every pod has, the session is on two upstreams, one old and one
+// new, until the last old pod is gone. The alternative is refusing the session on half the fleet.
+// For up to a minute after a node comes back, a pod whose next poll of it is backed off still finds
+// it down, and moves a session a peer has just claimed to it. Moves only ever leave an upstream
+// that is dead here.
 //
 // Every failure is returned, never swallowed. Answering "no claim" when the truth is "could not
 // find out" would let this pod invent its own upstream while a peer routes the same session
@@ -5811,10 +5815,12 @@ func (csm *SessionManager) resolveStickyPin(ctx context.Context, stickiness stri
 
 	// Nobody holds a live claim, or the one there is names an upstream that is dead here, so this
 	// pod proposes one. The claim is what makes the choice fleet-wide; the local pick alone would
-	// only be this pod's opinion. A registry that lost the claim this pod still holds is offered
-	// the same upstream again, so losing it does not move the session.
+	// only be this pod's opinion. While the upstream this pod holds the session on can serve it,
+	// that is the one proposed: a registry that lost the claim does not move the session, and
+	// against a peer whose claim names an upstream dead here, the session stays on one upstream
+	// on this pod and does not take a new one at every read.
 	candidate := held
-	if candidate == "" || deadUpstream != "" {
+	if candidate == "" || candidate == deadUpstream {
 		var candidateErr error
 		candidate, candidateErr = csm.stickyCandidate(ctx, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful)
 		if candidateErr != nil {
