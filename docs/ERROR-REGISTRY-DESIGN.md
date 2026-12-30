@@ -75,7 +75,7 @@ Errors returned by the blockchain node itself (not execution/state errors).
 |------|------|-------------|-----------|---------------|
 | **Generic Node Errors (2000-2099)** |||||
 | 2001 | `NODE_METHOD_NOT_FOUND` | Node reports the method is not on its surface; another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | JSON-RPC -32601 |
-| 2002 | `NODE_METHOD_NOT_SUPPORTED` | Method exists but is DISABLED on this specific node (provider tier / policy / admin config), or a part of it is, such as the pending block tag (MAG-5021). Retryable on a different provider (SubCategoryNodeCapability) | Yes | JSON-RPC -32004 / MessageContains("method not supported" / "pending state is not supported"); a CometBFT node's answer about what its config leaves out: indexing switched off, the psql indexer, ABCI results it does not keep (rule 3 below), on gRPC and REST too where a Cosmos SDK node passes it on |
+| 2002 | `NODE_METHOD_NOT_SUPPORTED` | Method exists but is DISABLED on this specific node (provider tier / policy / admin config), or a part of it is, such as the pending block tag (MAG-5021). Retryable on a different provider (SubCategoryNodeCapability) | Yes | JSON-RPC -32004 / MessageContains("method not supported" / "pending state is not supported"); a CometBFT node's answer about what its config leaves out: indexing switched off, the psql indexer, ABCI results it does not keep (rule 3 below), on gRPC and REST too where a Cosmos SDK node passes it on; java-tron's `BLOCK_UNSOLIDIFIED` refusal of a broadcast (§10, MAG-6912) |
 | 2003 | `NODE_INTERNAL_ERROR` | Internal node error. CometBFT's -32603 is read with its `data` first, and the reasons rule 3 below names get their own codes (MAG-5325) | Yes | JSON-RPC -32603 |
 | 2004 | `NODE_SERVER_ERROR` | Generic server error | Yes | JSON-RPC -32000 |
 | 2005 | `NODE_RATE_LIMITED` | Rate limited by node (SubCategoryRateLimit). On JSON-RPC the two wording rows still read "rate limit" and "too many requests" anywhere in a node's message, on every chain, until the release that ships MAG-5248 items 2 and 3; the provider rows decide once they go (MAG-5487). A node's "enhance_your_calm" is no rate limit: the HTTP/2 signal is read from the transport's error (2025). A JSON-RPC batch reply is one when every element is one by its own code and message (`common.JSONRPCBatchRateLimit`) | Yes | HTTP 429 / JSON-RPC code 429 / MessageContains("rate limit", "too many requests") on JSON-RPC, until MAG-5248 / a provider's code and sentence together: Ankr's -32090 "too many requests", QuickNode's -32007 "request limit reached" / proxyd's "over rate limit" on EVM / a chain's own row: XRPL `tooBusy`, Tron: the rate limiter's whole servlet-error message (§9.4) / gRPC: a status whose text names a rate limit / Go's HTTP/2 GOAWAY with ENHANCE_YOUR_CALM for a stream the server never received ("Transport received GOAWAY from server"), on JSON-RPC and REST |
@@ -1331,6 +1331,7 @@ in a catch-all, so a refusal is never `UNKNOWN_ERROR`, which is retried and scor
 | Tron `TOO_BIG_TRANSACTION_ERROR` | `CHAIN_TX_TOO_LARGE` | no |
 | Tron `BANDWITH_ERROR` | `CHAIN_INSUFFICIENT_FUNDS` | no |
 | Tron `SERVER_BUSY` | `NODE_RATE_LIMITED` (held off) | no |
+| Tron `BLOCK_UNSOLIDIFIED` | `NODE_METHOD_NOT_SUPPORTED` | no |
 | Tron `NOT_ENOUGH_EFFECTIVE_CONNECTION` with "P2P broadcast failed." | `CHAIN_TX_ALREADY_KNOWN` | no |
 | Tron `NO_CONNECTION`, any other `NOT_ENOUGH_EFFECTIVE_CONNECTION` | `NODE_SERVICE_UNAVAILABLE` | **yes** |
 | any other Tron code | `CHAIN_TX_REJECTED` | no |
@@ -1343,7 +1344,12 @@ hanging apis, it still gives the optimizer an availability sample with the refus
 refusal that comes after a sibling's acceptance is released without a score. A Tron node with too
 few peers broadcasts nothing, which is its health, as XRPL's `noNetwork` is. "P2P broadcast failed."
 is not that: java-tron sends it after it took the transaction into its pending pool, when every peer
-had already announced the transaction, so the node holds it and is not blamed. Every refusal sets
+had already announced the transaction, so the node holds it and is not blamed. `BLOCK_UNSOLIDIFIED` is
+not about the transaction either (MAG-6912): the node's operator set java-tron's
+`unsolidifiedBlockCheck`, off by default, so it takes no transaction while the chain's head is too far
+past its last solidified block. Another node may take the same transaction. The lag comes from the
+network, when too few block producers are up, so every node with the setting refuses at once and each
+still serves reads: none is blamed or held off. Every refusal sets
 `router-identified-node-error: true` when it reaches the client, and is counted in
 `smartrouter_errors_total` under its code. A gRPC refusal is the node's protobuf message, so it is
 not redacted: a rewritten string would break it. It is the one node error reply that is not, read by

@@ -820,6 +820,12 @@ func tronTxRefusedSaying(code, message string) ErrorMatcher {
 //     anything. That is the node's health, as XRPL's noNetwork is: retried elsewhere, and at fault.
 //   - SERVER_BUSY: too many transactions pending. Healthy but busy, as XRPL's tooBusy: held off,
 //     not scored, and nothing was broadcast.
+//   - BLOCK_UNSOLIDIFIED: the chain's head is too far past its last solidified block, and this node's
+//     operator set unsolidifiedBlockCheck, which is off by default, to take no transaction then
+//     (TronNetDelegate.isBlockUnsolidified). A node without the setting takes the same transaction, so
+//     another node's answer decides. Blocks stop solidifying when too few block producers are up, so
+//     every node with the setting refuses at once while each still serves reads: neither at fault nor
+//     held off (MAG-6912).
 //
 // One NOT_ENOUGH_EFFECTIVE_CONNECTION comes after the transaction instead: "P2P broadcast failed."
 // java-tron sends it once pushTransaction has taken the transaction into the node's pending pool,
@@ -831,11 +837,12 @@ func tronTxRefusedSaying(code, message string) ErrorMatcher {
 // Every other code is about the transaction, the same from every node, and keeps the availability
 // gate off the node: a bad signature, a transaction already known, one too big, an account that
 // cannot pay for its bandwidth, and, through the catch-all, CONTRACT_VALIDATE_ERROR,
-// CONTRACT_EXE_ERROR, TAPOS_ERROR, TRANSACTION_EXPIRATION_ERROR, BLOCK_UNSOLIDIFIED and OTHER_ERROR.
+// CONTRACT_EXE_ERROR, TAPOS_ERROR, TRANSACTION_EXPIRATION_ERROR and OTHER_ERROR.
 var tronTxRefusalRows = []errorMapping{
 	{tronTxRefusedSaying("NOT_ENOUGH_EFFECTIVE_CONNECTION", "P2P broadcast failed."), RouterErrorChainTxAlreadyKnown},
 	{tronTxRefused("NO_CONNECTION", "NOT_ENOUGH_EFFECTIVE_CONNECTION"), RouterErrorNodeServiceUnavailable},
 	{tronTxRefused("SERVER_BUSY"), RouterErrorNodeRateLimited},
+	{tronTxRefused("BLOCK_UNSOLIDIFIED"), RouterErrorNodeMethodNotSupported},
 	{tronTxRefused("SIGERROR"), RouterErrorChainInvalidSignature},
 	{tronTxRefused("DUP_TRANSACTION_ERROR"), RouterErrorChainTxAlreadyKnown},
 	{tronTxRefused("TOO_BIG_TRANSACTION_ERROR"), RouterErrorChainTxTooLarge},

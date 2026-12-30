@@ -76,7 +76,7 @@ func TestTronTxRefusalRows(t *testing.T) {
 		"CONTRACT_EXE_ERROR":              RouterErrorChainTxRejected,
 		"TAPOS_ERROR":                     RouterErrorChainTxRejected,
 		"TRANSACTION_EXPIRATION_ERROR":    RouterErrorChainTxRejected,
-		"BLOCK_UNSOLIDIFIED":              RouterErrorChainTxRejected,
+		"BLOCK_UNSOLIDIFIED":              RouterErrorNodeMethodNotSupported,
 		"OTHER_ERROR":                     RouterErrorChainTxRejected,
 		"SIGERROR_FROM_A_FUTURE_VERSION":  RouterErrorChainTxRejected,
 	} {
@@ -94,6 +94,10 @@ func TestTronTxRefusalRows(t *testing.T) {
 	isolated := ClassifyNodeErrorForRetry(ChainFamilyTron, TransportREST, 200, TronTxRefusalMessage("NO_CONNECTION", "No connection."))
 	require.True(t, isolated.IsNodeAtFault, "a node with no peers cannot broadcast")
 	require.False(t, isolated.IsNonRetryable)
+	unsolidified := ClassifyNodeErrorForRetry(ChainFamilyTron, TransportREST, 200, TronTxRefusalMessage("BLOCK_UNSOLIDIFIED", "Block unsolidified."))
+	require.False(t, unsolidified.IsNonRetryable, "another node may take the transaction")
+	require.False(t, unsolidified.IsNodeAtFault, "the node still serves reads, and every node with the setting refuses at once")
+	require.False(t, unsolidified.IsRateLimited, "nor is it held off")
 	duplicate := ClassifyNodeErrorForRetry(ChainFamilyTron, TransportREST, 200, TronTxRefusalMessage("DUP_TRANSACTION_ERROR", ""))
 	require.True(t, duplicate.IsNonRetryable)
 	require.False(t, duplicate.IsNodeAtFault)
