@@ -28,6 +28,25 @@ import (
 // right for one chain and wrong for every other one the process serves.
 const PollDivisorFlagName = "chain-tracker-poll-divisor"
 
+// GateFullIntervalFlagName lets a reading replace a poll for a full poll interval.
+//
+// The traffic gate skips a poll while a client relay or another pod has read the endpoint inside its
+// window (resolveGateWindow). The built-in window is one block time. At a divisor under 1 a poll goes
+// out only every few block times, so most readings are past the window when the next poll is due and
+// save nothing.
+//
+// It is an operator's choice, not a default, because the router knows only the block time the spec
+// declares. A reading can be two poll intervals old before the next poll. Where the blocks the chain
+// really makes in that time exceed its lag limit (relaycore.EndpointLagThreshold), a healthy provider
+// can read as too far behind. At MinPollDivisor two intervals are 8 declared blocks, and the lag limit
+// is never under 10, so a chain has to run at least a quarter faster than its spec to get there. Where
+// MinPollInterval sets the interval, on a chain whose declared blocks are under 100ms, two intervals
+// are more declared blocks than 8.
+//
+// The window is wider than a block time wherever the interval is: at a divisor under 1, and at any
+// divisor where MinPollInterval is longer than the block time.
+const GateFullIntervalFlagName = "chain-tracker-gate-full-interval"
+
 const (
 	// DefaultPollDivisor is the built-in cadence: avgBlockTime/2, two polls per block time.
 	// Used when the operator supplies nothing (0) or an out-of-range value.
@@ -121,6 +140,20 @@ func resolvePollDivisor(divisor float64, chainID, apiInterface string) float64 {
 // expression into a divide-by-zero panic.
 func resolveFlatPollInterval(averageBlockTime time.Duration, divisor float64) time.Duration {
 	return max(time.Duration(float64(averageBlockTime)/divisor), MinPollInterval)
+}
+
+// resolveGateWindow is how old a relay's or another pod's reading may be and still replace a poll:
+// one block time, or with fullInterval the longer of that and the interval the trackers wait. A
+// reading borrowed at the end of the window is two intervals old when the next cycle runs. While that
+// cycle's poll answers, this is inside chainstate.StalenessWindow: 8 of its 10 block times at
+// MinPollDivisor, and 800ms of its 2s where MinPollInterval sets the interval. A poll that fails
+// there waits its backoff first, so the tip can pass the window before the retry, as it can with the
+// window at one block time.
+func resolveGateWindow(averageBlockTime, interval time.Duration, fullInterval bool) time.Duration {
+	if !fullInterval {
+		return averageBlockTime
+	}
+	return max(averageBlockTime, interval)
 }
 
 // worstCaseGapBetweenPolls is the longest the traffic gate can hold off a real poll at this poll
