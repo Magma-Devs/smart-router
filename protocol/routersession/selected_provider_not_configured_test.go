@@ -118,9 +118,11 @@ func TestSelectedProvider_WithNoConfiguredListNothingIsMarked(t *testing.T) {
 }
 
 // A sticky claim fills the same selection value as the header once it is resolved, but its
-// provider being gone is not the caller's mistake: only a name the caller sent is checked.
+// provider being gone is not the caller's mistake: only a name the caller sent is checked. Such a claim
+// reaches selection only from a cache server that cannot move it (MAG-6881).
 func TestSelectedProvider_AStickyClaimWhoseProviderIsGoneIsNotMarked(t *testing.T) {
 	store := newFakeSharedSticky()
+	store.noReplace = true
 	csm := stickyCSM(t, store)
 	configureFromPairing(csm)
 	store.claims["stub|stub|base|"+StickyIDDigest("session-1")] = StickySession{Provider: "provider-gone", Epoch: firstEpochHeight}

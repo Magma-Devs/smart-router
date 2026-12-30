@@ -404,6 +404,11 @@ func (r *EndpointObservationReply) GetAgeMs() int64 {
 // second round trip. Last-write-wins was rejected deliberately — pods judge node health
 // locally, so pods with different health views would otherwise overwrite each other in a loop.
 //
+// Replaces names the one upstream whose claim this write may take the place of: the router sets it
+// when that upstream is gone from its config or out of rotation, and the server overwrites the live
+// claim only if it still names it (MAG-6881). A cache server older than the field ignores it and
+// replies with the claim it holds, which the router reads as a refusal.
+//
 // StickyId is an opaque digest of the client's session id computed by the router. The raw id is
 // customer-supplied and may carry a user identifier, and the fleet only needs a stable key to
 // agree on, so the plaintext never crosses this wire.
@@ -428,6 +433,7 @@ type StickySessionSet struct {
 	Provider string `json:"provider"`
 	Epoch    uint64 `json:"epoch"`
 	TtlMs    int64  `json:"ttl_ms"`
+	Replaces string `json:"replaces"`
 	// KeyPrefix scopes the claim to the router's keyspace, like every other key
 	// (see RelayCacheGet.KeyPrefix): a claim names an upstream by NAME, and a
 	// router on a different node set has no upstream by that name to route to.

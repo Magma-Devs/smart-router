@@ -7,8 +7,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/chaintracker"
 	"github.com/magma-Devs/smart-router/protocol/endpointtip"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
@@ -65,6 +67,14 @@ func (f *fakePeerStore) set(block int64, podID string, age time.Duration) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.block, f.podID, f.age, f.found = block, podID, age, true
+}
+
+// fail makes every call to the store fail with err, or work again when err is nil. The observation
+// the store holds is kept.
+func (f *fakePeerStore) fail(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fetchErr, f.publishErr = err, err
 }
 
 // newPeerGatedMonitor builds a monitor with the fake store wired and a deterministic
@@ -364,6 +374,93 @@ func TestGateErrors_FetchAndPublishAreReported(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	require.Equal(t, 1, errs[metrics.TrackerGateOpFetch], "a failed fetch is reported")
+}
+
+// A store outage costs polls only while it lasts. While the store is down the pod polls at every tick
+// and each failed call is counted. From the first tick after the store works again the pod borrows as
+// it did before, with nothing restarted, and no error is counted (MAG-6871). The tracker is real and
+// runs on the clock of a synctest bubble, so the counts are exact.
+func TestGate_BorrowsAgainOnceTheStoreWorksAgain(t *testing.T) {
+	const (
+		url       = "http://ep:8545"
+		blockTime = 12 * time.Second
+		tick      = blockTime / DefaultPollDivisor
+		// The skips the tracker allows in a row, and the poll it then forces.
+		round = chaintracker.DefaultMaxRelaySkipsBeforePoll + 1
+		// What mockDirectRPCConnection answers. The other pod's note holds the same block: were it
+		// higher, this pod's polls would be stragglers and it would publish none of them.
+		head = int64(0x100)
+	)
+	// did is what the pod did in a number of ticks.
+	type did struct{ polled, borrowed, published, fetchErrors, publishErrors int32 }
+
+	ensureRandSeeded()
+	parser := newRealChainParser(t, "ETH1", spectypes.APIInterfaceJsonRPC)
+	synctest.Test(t, func(t *testing.T) {
+		store := &fakePeerStore{}
+		store.set(head, "other-pod/abcd", time.Second)
+		conn := &countingDirectRPCConnection{mockDirectRPCConnection: mockDirectRPCConnection{url: url}}
+		var borrowed, fetchErrors, publishErrors atomic.Int32
+		m := NewEndpointMonitor(t.Context(), EndpointChainTrackerConfig{
+			ChainParser: parser,
+			// Tips and hold-offs are kept per chain for the whole process, so not another test's chain.
+			ChainID:          t.Name(),
+			ApiInterface:     spectypes.APIInterfaceJsonRPC,
+			AverageBlockTime: blockTime,
+			BlocksToSave:     1,
+			PeerObservations: store,
+			OnGateSkip: func(_ string, source string) {
+				if source == metrics.TrackerGateSkipSourcePeer {
+					borrowed.Add(1)
+				}
+			},
+			OnGateError: func(_ string, op string) {
+				switch op {
+				case metrics.TrackerGateOpFetch:
+					fetchErrors.Add(1)
+				case metrics.TrackerGateOpPublish:
+					publishErrors.Add(1)
+				}
+			},
+		})
+		t.Cleanup(m.Stop)
+		_, err := m.GetOrCreateTracker("", &routersession.Endpoint{NetworkAddress: url, Enabled: true}, conn)
+		require.NoError(t, err)
+		// Every bubble's clock starts at the same moment, so a tip left behind would be in the future of
+		// the next run.
+		t.Cleanup(func() { m.RemoveTracker(url) })
+		time.Sleep(tick / 2) // from here on, always half a tick away from the tracker
+		synctest.Wait()
+
+		total := func() did {
+			return did{conn.sends.Load(), borrowed.Load(), store.publishes.Load(), fetchErrors.Load(), publishErrors.Load()}
+		}
+		run := func(ticks int) did {
+			before := total()
+			time.Sleep(time.Duration(ticks) * tick)
+			synctest.Wait()
+			after := total()
+			return did{
+				after.polled - before.polled, after.borrowed - before.borrowed, after.published - before.published,
+				after.fetchErrors - before.fetchErrors, after.publishErrors - before.publishErrors,
+			}
+		}
+
+		sharing := did{polled: 1, borrowed: round - 1, published: 1}
+		require.Equal(t, sharing, run(round), "the store works: the pod borrows, but for the poll the tracker forces")
+
+		const outage = 4 * round
+		store.fail(errors.New("cache unavailable"))
+		require.Equal(t, did{polled: outage, published: outage, fetchErrors: outage, publishErrors: outage}, run(outage),
+			"the store is down: the pod polls at every tick, and each failed call is counted")
+
+		store.fail(nil)
+		require.Equal(t, did{borrowed: 1}, run(1), "the store works again: the next tick borrows")
+		require.Equal(t, did{polled: 1, borrowed: round - 2, published: 1}, run(round-1), "and so do the ticks after it")
+		for range 3 {
+			require.Equal(t, sharing, run(round), "the pod shares polls as it did before the outage, and no error is counted")
+		}
+	})
 }
 
 // The gate's precondition as a cycle: a healthy pod borrows, one failed local poll withdraws the

@@ -220,8 +220,8 @@ func TestSelectedProvider_AnExactNameIsNotFoldedOntoItsTwinPrimary(t *testing.T)
 }
 
 // A sticky claim under --shared-state travels in the same selection value as the header, and it
-// names a primary. With that primary blocked on this pod the claim is refused, as before: it does
-// not land on a backup whose name differs only in case.
+// names a primary. With that primary blocked on this pod the session moves to another primary
+// (MAG-6881): the claim does not land on a backup whose name differs only in case.
 func TestSelectedProvider_AStickyClaimNeverResolvesToABackup(t *testing.T) {
 	ctx := context.Background()
 	store := newFakeSharedSticky()
@@ -229,10 +229,10 @@ func TestSelectedProvider_AStickyClaimNeverResolvesToABackup(t *testing.T) {
 	store.claims[csm.rpcEndpoint.ChainID+"|"+csm.rpcEndpoint.ApiInterface+"|"+StickyServiceScope("", nil)+"|"+StickyIDDigest("session-1")] = StickySession{Provider: "NodeA", Epoch: csm.atomicReadCurrentEpoch()}
 	require.NoError(t, csm.blockProvider(ctx, "NodeA", BlockReasonExplicitSignal, false, firstEpochHeight, 0, 0, nil))
 
-	_, err := csm.GetSessions(ctx, 1, cuForFirstRequest, NewUsedProviders(nil), servicedBlockNumber, "", nil, common.NO_STATE, 0, "session-1", "")
-	require.Error(t, err, "the claim's primary is blocked here")
-	sessions, _ := csm.GetSessions(ctx, 1, cuForFirstRequest, NewUsedProviders(nil), servicedBlockNumber, "", nil, common.NO_STATE, 0, "session-1", "")
-	require.NotContains(t, sessions, "nodea", "a claim is resolved among the primaries alone")
+	moved := resolvedProvider(t, csm, "session-1")
+	require.NotEqual(t, "nodea", moved, "a claim is resolved among the primaries alone")
+	require.Contains(t, csm.pairing, moved, "the session is claimed to a primary")
+	require.Equal(t, moved, resolvedProvider(t, csm, "session-1"), "and stays there")
 
 	// The header, on the same manager, does reach that backup.
 	require.Equal(t, "nodea", pinnedTo(t, csm, common.NO_STATE, "nodea"))
@@ -240,13 +240,15 @@ func TestSelectedProvider_AStickyClaimNeverResolvesToABackup(t *testing.T) {
 
 // A header sent with router-select-provider-allow-retry is dropped when its provider has no url for
 // the method, and under --shared-state the session's claim then fills the same selection value. That
-// value is the claim's, not the header's: a claim whose provider is not on this pod is refused, as it
-// is with no header at all, and does not land on a backup whose name differs only in case.
+// value is the claim's, not the header's: a claim whose provider is not on this pod does not land on a
+// backup whose name differs only in case. The registry here is a cache server that cannot move a claim
+// (MAG-6881), so the dead claim itself reaches selection.
 func TestSelectedProvider_AClaimBehindADroppedHeaderNeverResolvesToABackup(t *testing.T) {
 	primaries := append(gapFleet(t), urlPickProvider("callonly", methodsEndpoint(t, "http://127.0.0.1:5", "", "eth_call")))
 	backups := []*ProviderSessions{urlPickProvider("GONE", methodsEndpoint(t, "http://127.0.0.1:9", ""))}
 	csm := lcCSM(t, primaries, backups)
 	store := newFakeSharedSticky()
+	store.noReplace = true
 	csm.SetSharedStickyStore(store, 15*time.Minute)
 	store.claims[fleetClaimKey(csm, StickyServiceScope("", nil), "session")] = StickySession{Provider: "gone", Epoch: csm.atomicReadCurrentEpoch()}
 

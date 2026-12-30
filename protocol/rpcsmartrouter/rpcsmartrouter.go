@@ -31,7 +31,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	cachecore "github.com/magma-Devs/smart-router/ecosystem/cache/core"
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
@@ -1851,7 +1850,7 @@ func buildDebugMux(deps debugMuxDeps) *http.ServeMux {
 	// array of self-describing records (ChainID + ApiInterface). SharedSticky says whether the fleet-wide
 	// claim registry is wired (--shared-state with a cache backend that holds claims), and
 	// SharedStickyReason says why when it is not: never requested, or requested and refused by the backend.
-	// Outcomes holds the seven counts smartrouter_csm_sticky_claims_total carries, cumulative since the
+	// Outcomes holds the nine counts smartrouter_csm_sticky_claims_total carries, cumulative since the
 	// process started, every outcome present. The counts are this process's alone: PodID names the process
 	// that answered (endpointstate.LocalPodID: the host name and a per-process suffix), and the debug
 	// Service balances across a router's pods, so a reader pins one pod (a port-forward) or compares two
@@ -1860,8 +1859,8 @@ func buildDebugMux(deps debugMuxDeps) *http.ServeMux {
 	// peer's; a pod that dropped its local copy of its own claim (invalidated) reads it back as adopted
 	// too, and the registry does not say whose claim it holds, so the two cannot be split here.
 	// /debug/reset-all is not such a case: it clears this pod's local pins and flushes the shared claims
-	// with them (one cache backs both), so the next request re-claims (claimed), while peers keep their
-	// confirmed local pins and keep serving the old upstream from local_hit until those pins age out.
+	// with them (one cache backs both), so the next request re-claims (claimed), while peers keep serving
+	// the old upstream from local_hit until their next read of the registry, within 5 s.
 	// That reset drops the pins through Clear(), so invalidated does not move on it. Without the registry
 	// every count stays 0, so SharedSticky is what tells "off" from "never fired". Read-only; nil-router
 	// safe.
@@ -2988,30 +2987,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		configuredNames = configuredProviderNames(options.staticProvidersList, options.backupProvidersList)
 	}
 	sessionManager.SetConfiguredProviderNames(configuredNames)
-	// Cross-pod sticky sessions. Gated on --shared-state, the same operator signal the chain-tip
-	// and tracker-gate sharing use: "this chain runs on several replicas behind one cache". A
-	// single-replica router needs no registry, and its absence leaves stickiness pod-local.
-	// Claim lifetime is sized in epochs, which every pod derives from wall clock identically, so
-	// no clock agreement is needed between them.
-	if options.stateShare {
-		epochDuration := rpsr.epochTimer.GetEpochDuration()
-		// Readers honour a claim for two epochs, so the store must keep it at least that long.
-		// The store clamps what it is asked for, and a long epoch can push the request past the
-		// ceiling — leaving a window where the claim is gone while pods still route on their
-		// local copies, which is the split this feature removes. A pod that is told how long the
-		// store still holds a claim follows the store and has no such window (MAG-4128); behind a
-		// cache server too old to say, it still does. Warn rather than fail: the feature still
-		// helps, and refusing to start over a tuning choice is worse.
-		if wanted := epochDuration * routersession.StickyClaimEpochSpan; wanted > cachecore.MaxStickyTTL {
-			utils.FormatWarning("cross-pod sticky sessions: epoch duration exceeds the claim TTL ceiling; a claim lives no longer than the ceiling, and behind a cache server that does not report a claim's remaining life it may expire while pods still honour it", nil,
-				utils.LogAttr("epochDuration", epochDuration),
-				utils.LogAttr("requestedClaimTTL", wanted),
-				utils.LogAttr("ceiling", cachecore.MaxStickyTTL),
-				utils.LogAttr("chain", rpcEndpoint.ChainID),
-			)
-		}
-		sessionManager.SetSharedStickyStore(performance.NewCacheStickyStore(options.cache), epochDuration)
-	}
+	wireSharedStickyClaims(sessionManager, options.stateShare, options.cache, rpsr.epochTimer.GetEpochDuration())
 
 	// Read per manager rather than once for the process: one manager serves one chain +
 	// api-interface, so the value is already scoped where a per-chain override would need it.

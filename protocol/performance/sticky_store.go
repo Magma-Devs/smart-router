@@ -56,7 +56,15 @@ func (c *cacheStickyStore) Fetch(ctx context.Context, chainID, apiInterface, ser
 }
 
 func (c *cacheStickyStore) PublishIfAbsent(ctx context.Context, chainID, apiInterface, service, stickyID, provider string, epoch uint64, ttl time.Duration) (string, uint64, time.Duration, bool, error) {
-	winner, err := c.backend.SetStickySessionIfAbsent(ctx, chainID, apiInterface, service, stickyID, core.StickyPin{Provider: provider, Epoch: epoch}, ttl)
+	return c.publish(ctx, chainID, apiInterface, service, stickyID, core.StickyPin{Provider: provider, Epoch: epoch}, ttl)
+}
+
+func (c *cacheStickyStore) Replace(ctx context.Context, chainID, apiInterface, service, stickyID, dead, provider string, epoch uint64, ttl time.Duration) (string, uint64, time.Duration, bool, error) {
+	return c.publish(ctx, chainID, apiInterface, service, stickyID, core.StickyPin{Provider: provider, Epoch: epoch, Replaces: dead}, ttl)
+}
+
+func (c *cacheStickyStore) publish(ctx context.Context, chainID, apiInterface, service, stickyID string, pin core.StickyPin, ttl time.Duration) (string, uint64, time.Duration, bool, error) {
+	winner, err := c.backend.SetStickySessionIfAbsent(ctx, chainID, apiInterface, service, stickyID, pin, ttl)
 	if err != nil {
 		return "", 0, 0, false, err
 	}

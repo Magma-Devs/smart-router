@@ -889,10 +889,10 @@ type stickyPinValue struct {
 	Epoch    uint64 `json:"epoch"`
 }
 
-// setStickyIfAbsentScript claims a key only when no live claim exists, and returns the
-// EFFECTIVE claim either way, as {claim, milliseconds it still has to live, 1 if this call
-// stored it or 0}. It must stay a script rather than a GET-then-SET pair in the adapter:
-// resolving the race between two pods is the entire purpose, and two round trips reintroduce
+// setStickyIfAbsentScript claims a key only when no live claim exists, or when the live claim
+// names the upstream in ARGV[3] (empty for none), and returns the EFFECTIVE claim either way, as
+// {claim, milliseconds it still has to live, 1 if this call stored it or 0}. It must stay a script
+// rather than a GET-then-SET pair in the adapter: resolving the race between two pods is the entire purpose, and two round trips reintroduce
 // the window the claim exists to close. The remaining life is read inside the script for the
 // same reason: it belongs to the claim returned, never to one that replaced it a moment later.
 //
@@ -902,7 +902,14 @@ type stickyPinValue struct {
 var setStickyIfAbsentScript = redis.NewScript(`
 local cur = redis.call('GET', KEYS[1])
 if cur then
-  return {cur, redis.call('PTTL', KEYS[1]), 0}
+  local replace = false
+  if ARGV[3] ~= '' then
+    local ok, claim = pcall(cjson.decode, cur)
+    replace = ok and type(claim) == 'table' and claim['provider'] == ARGV[3]
+  end
+  if not replace then
+    return {cur, redis.call('PTTL', KEYS[1]), 0}
+  end
 end
 redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
 return {ARGV[1], tonumber(ARGV[2]), 1}
@@ -954,7 +961,7 @@ func (s *Store) SetStickyIfAbsent(ctx context.Context, key string, pin core.Stic
 	if err != nil {
 		return core.StickyPin{}, err
 	}
-	reply, err := setStickyIfAbsentScript.Run(ctx, s.write, []string{s.key(key)}, string(encoded), ttl.Milliseconds()).Slice()
+	reply, err := setStickyIfAbsentScript.Run(ctx, s.write, []string{s.key(key)}, string(encoded), ttl.Milliseconds(), pin.Replaces).Slice()
 	if err != nil {
 		return core.StickyPin{}, err
 	}
