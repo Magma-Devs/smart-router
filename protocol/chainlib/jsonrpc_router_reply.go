@@ -357,8 +357,17 @@ func jsonRPCFailedRelayReplyOf(relayResult *common.RelayResult, err error, guid 
 // not_sent" row), and its body states the outcome as every reply the router writes to a write does
 // (Part IV section 4, "error.data"), for a client that reads the body alone. A read, and a write
 // whose headers say anything but not_sent, get none: a refused request reached no node, so not_sent
-// is the only outcome it can carry.
+// is the only outcome it can carry. A batch's headers hold one value per request (Part I section 2,
+// R-O), so a refused batch is read from the outcome its writes share (RelayResult.BatchWriteOutcome):
+// its one error object carries write_outcome not_sent, as R-C gives a refused batch
+// ("data.write_outcome: not_sent when it holds a write"), and no tx_hash, which names one write.
 func refusedWriteFields(relayResult *common.RelayResult) map[string]string {
+	if relayResult != nil && relayResult.BatchWriteOutcome != "" {
+		if relayResult.BatchWriteOutcome != jsonRPCWriteOutcomeNotSent {
+			return nil
+		}
+		return map[string]string{"write_outcome": jsonRPCWriteOutcomeNotSent}
+	}
 	var outcome, txHash string
 	for _, md := range relayResult.GetReply().GetMetadata() {
 		switch {

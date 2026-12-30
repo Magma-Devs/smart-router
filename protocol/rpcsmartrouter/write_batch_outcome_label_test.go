@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
@@ -135,6 +136,44 @@ func TestSplitWriteOutcomeHeaders_TheWorstOutcomeIsReadFromEveryWrite(t *testing
 			split := &writeBatchSplit{elements: make([]chainlib.BatchElement, tc.requests)}
 			_, worst := splitWriteOutcomeHeaders([]pairingtypes.Metadata{}, split, writeValues{outcomes: tc.outcomes}, tc.router)
 			require.Equal(t, tc.worst, worst)
+		})
+	}
+}
+
+// A batch that holds a write and is pinned to a name the router does not have is refused whole, as
+// main refuses it (MAG-3800): HTTP 400, one REQUEST_REFUSED object under id null. Its body states the
+// outcome, as every router reply to a write does (Part IV section 4, "error.data"), for a client that
+// reads the body alone: Part I R-C gives a refused batch "data.write_outcome: not_sent when it holds a
+// write". The per-request Router-Write-Outcome list is no one value, so the body reads the outcome its
+// writes share (RelayResult.BatchWriteOutcome), and names no hash: a batch's one object names no write.
+func TestWriteBatch_APinnedRefusalStatesNotSentInItsBody(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	accepted := `"result":"` + evmRawTxHash0 + `"`
+	write, otherWrite := sendRawTransactionRequest(`"w"`, evmRawTx), sendRawTransactionRequest(`"w2"`, evmRawTx)
+	for _, tc := range []struct {
+		name, body, id, header string
+		txHash                 bool
+	}{
+		{"a read and a write", "[" + chainIDRequest + "," + write + "]", "null", "-, not_sent", false},
+		{"two writes", "[" + write + "," + otherWrite + "]", "null", "not_sent, not_sent", false},
+		{"one write in a batch", "[" + write + "]", "null", "not_sent", false},
+		{"a lone write, as on main", write, `"w"`, "not_sent", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			iface := writeIface("jsonrpc batch", "ETH1", "jsonrpc", http.MethodPost, "/", tc.body)
+			iface.headers = map[string]string{common.SELECT_PROVIDER_HEADER_NAME: "no-such-provider"}
+			read := countedListenerRouter(t, newOutcomeCounters(t), iface,
+				evmBatchNode(t, `"result":"0x1"`, accepted, 0), evmBatchNode(t, `"result":"0x1"`, accepted, 0))()
+			require.Equal(t, http.StatusBadRequest, read.status, read.body)
+			require.Equal(t, tc.id, gjson.Get(read.body, "id").Raw, "one error object: %s", read.body)
+			require.Equal(t, int64(chainlib.RouterReplyRequestRefused.Code), gjson.Get(read.body, "error.code").Int(), read.body)
+			require.Equal(t, tc.header, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), read.body)
+			require.Equal(t, "not_sent", gjson.Get(read.body, "error.data.write_outcome").String(),
+				"the body states the outcome (Router-Tx-Hash %q): %s", read.header.Get(common.TX_HASH_HEADER_NAME), read.body)
+			require.Equal(t, tc.txHash, gjson.Get(read.body, "error.data.tx_hash").Exists(), read.body)
 		})
 	}
 }
