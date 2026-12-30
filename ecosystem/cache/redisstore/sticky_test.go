@@ -2,6 +2,7 @@ package redisstore
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 
@@ -149,4 +150,117 @@ func TestSticky_ClaimWithNoExpiryReportsNoTimeLeft(t *testing.T) {
 	require.Equal(t, "node-a", lost.Provider)
 	require.False(t, lost.Created)
 	require.Zero(t, lost.TimeLeft)
+}
+
+// TestSticky_ClaimLivesForItsClampedLifetime joins the two halves of a claim's lifetime: the engine
+// clamps what a router asks for (core.ClampStickyTTL) and this store holds the claim for what it is
+// handed, so only the two together say how long a claim lives on a RESP backend. A router asks for two
+// epochs. Above the ceiling the store must drop the claim at the ceiling, and under it the claim must
+// live for all of what was asked (MAG-6869).
+func TestSticky_ClaimLivesForItsClampedLifetime(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		asked, holds time.Duration
+	}{
+		{"asked for more than the ceiling", 8 * time.Hour, 6 * time.Hour},
+		{"asked for less than the ceiling", 2 * time.Hour, 2 * time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, mr := newTestStore(t)
+			engine := &core.Engine{Store: store}
+			ctx := context.Background()
+			claim := func(provider string) core.StickyPin {
+				t.Helper()
+				pin, err := engine.SetStickyIfAbsent(ctx, "ETH1", "jsonrpc", "base", "id", core.StickyPin{Provider: provider, Epoch: 1}, tc.asked)
+				require.NoError(t, err)
+				return pin
+			}
+
+			made := claim("node-a")
+			require.True(t, made.Created)
+			require.Equal(t, tc.holds, made.TimeLeft, "the lifetime the router is told")
+			require.Equal(t, tc.holds, mr.TTL("sr:"+core.StickyKey("ETH1", "jsonrpc", "base", "id")), "the lifetime the backend holds the key for")
+
+			mr.FastForward(tc.holds - time.Minute)
+			held, found, err := engine.GetSticky(ctx, "ETH1", "jsonrpc", "base", "id")
+			require.NoError(t, err)
+			require.True(t, found, "a minute before its end the claim is still held")
+			require.Equal(t, "node-a", held.Provider)
+			require.Equal(t, time.Minute, held.TimeLeft)
+
+			mr.FastForward(2 * time.Minute)
+			_, found, err = engine.GetSticky(ctx, "ETH1", "jsonrpc", "base", "id")
+			require.NoError(t, err)
+			require.False(t, found, "past its end the claim is gone")
+			require.Equal(t, "node-b", claim("node-b").Provider, "and the session can be claimed again")
+		})
+	}
+}
+
+// A write that names the upstream it replaces takes the place of a live claim on that upstream, and of
+// no other (MAG-6881). The name is compared as stored, whatever characters it holds.
+func TestSticky_ReplacesOnlyAClaimOnTheNamedUpstream(t *testing.T) {
+	for _, dead := range []string{"node-a", `node:a|b"c,{}<&>é`} {
+		store, mr := newTestStore(t)
+		ctx := context.Background()
+		_, err := store.SetStickyIfAbsent(ctx, "sticky:k", core.StickyPin{Provider: dead, Epoch: 1}, 30*time.Minute)
+		require.NoError(t, err)
+		mr.FastForward(20 * time.Minute)
+
+		moved, err := store.SetStickyIfAbsent(ctx, "sticky:k", core.StickyPin{Provider: "node-b", Epoch: 2, Replaces: dead}, 30*time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, core.StickyPin{Provider: "node-b", Epoch: 2, TimeLeft: 30 * time.Minute, Created: true}, moved)
+
+		late, err := store.SetStickyIfAbsent(ctx, "sticky:k", core.StickyPin{Provider: "node-c", Epoch: 2, Replaces: dead}, 30*time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, "node-b", late.Provider, "the second pod to move the session is handed the first one's choice")
+		require.False(t, late.Created)
+
+		read, found, err := store.GetSticky(ctx, "sticky:k")
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, core.StickyPin{Provider: "node-b", Epoch: 2, TimeLeft: 30 * time.Minute}, read, "a moved claim has its whole life ahead")
+
+		free, err := store.SetStickyIfAbsent(ctx, "sticky:free", core.StickyPin{Provider: "node-b", Epoch: 2, Replaces: dead}, 30*time.Minute)
+		require.NoError(t, err)
+		require.True(t, free.Created, "a claim that expired in between leaves the session free to claim")
+	}
+}
+
+// A claim the store cannot read is not one it may replace.
+func TestSticky_ACorruptClaimIsNotReplaced(t *testing.T) {
+	for _, corrupt := range []string{"not-json", `"dead"`, "7"} {
+		store, mr := newTestStore(t)
+		require.NoError(t, mr.Set("sr:sticky:k", corrupt))
+		_, err := store.SetStickyIfAbsent(context.Background(), "sticky:k", core.StickyPin{Provider: "node-b", Epoch: 2, Replaces: "dead"}, time.Minute)
+		require.Error(t, err)
+		kept, err := mr.Get("sr:sticky:k")
+		require.NoError(t, err)
+		require.Equal(t, corrupt, kept)
+	}
+}
+
+// The same replacement on the server at RESP_CACHE_TEST_VALKEY_ADDR when it is set: the script reads
+// the stored claim with the server's own JSON decoder.
+func TestSticky_ReplacesAClaimOnTheServer(t *testing.T) {
+	addr, prefix, _ := mergeClaimServer(t)
+	store, err := New(Config{Addresses: []string{addr}, KeyPrefix: prefix})
+	require.NoError(t, err)
+	defer store.Close()
+	ctx := context.Background()
+	for i, dead := range []string{"node-a", `node:a|b"c,{}<&>é`} {
+		key := "sticky:" + strconv.Itoa(i)
+		write := func(provider, replaces string) core.StickyPin {
+			pin, err := store.SetStickyIfAbsent(ctx, key, core.StickyPin{Provider: provider, Epoch: 1, Replaces: replaces}, time.Minute)
+			require.NoError(t, err)
+			return pin
+		}
+		require.True(t, write(dead, "").Created)
+		require.Equal(t, dead, write("node-b", "node-other").Provider)
+		moved := write("node-b", dead)
+		require.True(t, moved.Created)
+		require.Equal(t, "node-b", moved.Provider)
+		require.Equal(t, time.Minute, moved.TimeLeft)
+		require.Equal(t, "node-b", write("node-c", dead).Provider)
+	}
 }

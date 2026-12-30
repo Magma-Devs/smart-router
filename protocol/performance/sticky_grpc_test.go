@@ -172,3 +172,48 @@ func TestStickySession_AnOlderCacheServerReportsNoTimeLeft(t *testing.T) {
 	require.EqualValues(t, 4, epoch)
 	require.Zero(t, left)
 }
+
+// noReplaceServer is a cache server built before MAG-6881: it does not know the replaces field.
+type noReplaceServer struct {
+	relaytypes.RelayerCacheServer
+}
+
+func (s noReplaceServer) SetStickySession(ctx context.Context, req *relaytypes.StickySessionSet) (*relaytypes.StickySessionReply, error) {
+	older := *req
+	older.Replaces = ""
+	return s.RelayerCacheServer.SetStickySession(ctx, &older)
+}
+
+// Moving a claim off a dead upstream reaches the cache server through the real hop: adapter, cache
+// client, JSON wire, cache server, store (MAG-6881). An older cache server keeps the claim and says so,
+// and the router then fails the session's request as it did before the field existed.
+func TestStickySession_ReplaceMovesAClaimOffADeadUpstream(t *testing.T) {
+	const lifetime = 30 * time.Minute
+	for name, older := range map[string]bool{"current cache server": false, "older cache server": true} {
+		t.Run(name, func(t *testing.T) {
+			var srv relaytypes.RelayerCacheServer = cachetest.NewServer(t, cachetest.TTLs{Finalized: time.Hour, NonFinalized: time.Second, NodeErrors: time.Second})
+			if older {
+				srv = noReplaceServer{srv}
+			}
+			pod := performance.NewCacheStickyStore(cachetest.Serve(t, srv))
+			ctx := context.Background()
+			_, _, _, _, err := pod.PublishIfAbsent(ctx, "ETH1", "jsonrpc", "base", "digest-1", "dead", 1, lifetime)
+			require.NoError(t, err)
+
+			want := "node-b"
+			if older {
+				want = "dead"
+			}
+			winner, _, left, created, err := pod.Replace(ctx, "ETH1", "jsonrpc", "base", "digest-1", "dead", "node-b", 2, lifetime)
+			require.NoError(t, err)
+			require.Equal(t, want, winner)
+			require.Equal(t, !older, created)
+			require.Greater(t, left, lifetime-time.Minute)
+
+			claimed, _, _, found, err := pod.Fetch(ctx, "ETH1", "jsonrpc", "base", "digest-1")
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, want, claimed)
+		})
+	}
+}

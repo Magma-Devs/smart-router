@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gofiber/websocket/v2"
+	"github.com/fasthttp/websocket"
 	"github.com/stretchr/testify/require"
 )
 

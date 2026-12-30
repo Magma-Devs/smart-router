@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/stretchr/testify/require"
 )
@@ -62,12 +62,11 @@ func BenchmarkResponseCompression(b *testing.B) {
 		for _, mode := range compressionBenchModes {
 			b.Run(fmt.Sprintf("%s/%s", size.name, mode), func(b *testing.B) {
 				app := fiber.New(fiber.Config{
-					DisableStartupMessage: true,
 					// Allow 1 GB bodies through fasthttp (default is 4 MB).
 					BodyLimit: 2 * 1024 * 1024 * 1024,
 				})
 				applyResponseCompression(app, mode)
-				app.Get("/", func(c *fiber.Ctx) error {
+				app.Get("/", func(c fiber.Ctx) error {
 					c.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
 					return c.Send(payload)
 				})
@@ -77,7 +76,7 @@ func BenchmarkResponseCompression(b *testing.B) {
 				for i := 0; i < b.N; i++ {
 					req := httptest.NewRequest(fiber.MethodGet, "/", nil)
 					req.Header.Set(fiber.HeaderAcceptEncoding, "br, gzip, deflate")
-					resp, err := app.Test(req, -1)
+					resp, err := app.Test(req, fiber.TestConfig{Timeout: 0})
 					if err != nil {
 						b.Fatalf("request %d: %v", i, err)
 					}
@@ -117,18 +116,17 @@ func TestCompressionRatios(t *testing.T) {
 		payload := generateJSONRPCPayload(size.bytes)
 		for _, mode := range compressionBenchModes {
 			app := fiber.New(fiber.Config{
-				DisableStartupMessage: true,
-				BodyLimit:             2 * 1024 * 1024 * 1024,
+				BodyLimit: 2 * 1024 * 1024 * 1024,
 			})
 			applyResponseCompression(app, mode)
-			app.Get("/", func(c *fiber.Ctx) error {
+			app.Get("/", func(c fiber.Ctx) error {
 				c.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
 				return c.Send(payload)
 			})
 
 			req := httptest.NewRequest(fiber.MethodGet, "/", nil)
 			req.Header.Set(fiber.HeaderAcceptEncoding, "br, gzip, deflate")
-			resp, err := app.Test(req, -1)
+			resp, err := app.Test(req, fiber.TestConfig{Timeout: 0})
 			require.NoError(t, err)
 			encoded, err := io.ReadAll(resp.Body)
 			resp.Body.Close()
