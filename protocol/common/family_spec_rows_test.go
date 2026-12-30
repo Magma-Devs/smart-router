@@ -491,7 +491,9 @@ type declaredGroup struct {
 
 // declaredGroups are the groups declaredDifferences joins.
 var declaredGroups = []declaredGroup{
-	{chains: eth1EVMChains, lines: eth1DecisionRowLines(ChainFamilyEVM)},
+	{chains: chainsExcept(eth1EVMChains, "PLASMA", "PLASMAT"), lines: eth1DecisionRowLines(ChainFamilyEVM)},
+	// PLASMA reads "invalid chain ID" with a row of its own (lava-specs #355).
+	{chains: []string{"PLASMA", "PLASMAT"}, lines: eth1DecisionRowLines(ChainFamilyEVM, "erigon.invalid_chain_id")},
 	{chains: eth1CosmosSDKChains, lines: eth1DecisionRowLines(ChainFamilyCosmosSDK)},
 	{chains: []string{"FVM", "FVMT"}, lines: lotusRowsPairedWithETH1Lines()},
 }
@@ -539,10 +541,13 @@ var eth1DecisionRows = []struct{ id, verdict, write, reason string }{
 }
 
 // eth1DecisionRowLines are the lines eth1DecisionRows give a chain of family that reads them, after
-// the chain's name.
-func eth1DecisionRowLines(family ChainFamily) map[string]string {
+// the chain's name, without the rows named in except.
+func eth1DecisionRowLines(family ChainFamily, except ...string) map[string]string {
 	lines := map[string]string{}
 	for _, row := range eth1DecisionRows {
+		if slices.Contains(except, row.id) {
+			continue
+		}
 		for _, familyVerdict := range []string{"UNKNOWN_ERROR", "NODE_INTERNAL_ERROR"} {
 			line := fmt.Sprintf(" jsonrpc: spec row %s gives %s where the %s family gives %s (for example", row.id, row.verdict, family, familyVerdict)
 			lines[line] = row.reason

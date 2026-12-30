@@ -119,7 +119,7 @@ func chainsExcept(chains []string, except ...string) []string {
 
 // researchedRowUpdates are the differences init declares, a change at a time.
 var researchedRowUpdates = []specUpdate{
-	{ // lava-specs #336: 18396 keys
+	{ // lava-specs #336: 17892 keys
 		chains: eth1EVMChains, apiInterface: "jsonrpc", family: "EVM",
 		reason:     eth1ReadPathRowsDifference,
 		answerRows: []string{"geth.block_not_found", "geth.receipt_not_found", "geth.tx_not_found"},
@@ -135,9 +135,6 @@ var researchedRowUpdates = []specUpdate{
 			}},
 			{"erigon.getlogs_range_limit", "class C3/limit", []string{"USER_INVALID_PARAMS"}},
 			{"erigon.getlogs_result_limit", "CHAIN_LOG_RESPONSE_TOO_LARGE", []string{"USER_INVALID_PARAMS"}},
-			{"erigon.invalid_chain_id", "CHAIN_INVALID_SIGNATURE", []string{
-				"CHAIN_BLOCK_NOT_FOUND", "CHAIN_STATE_PRUNED",
-			}},
 			{"erigon.not_executed", "NODE_SYNCING", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
 			{"erigon.state_pruned", "CHAIN_STATE_PRUNED", []string{
 				"CHAIN_BLOCK_NOT_FOUND", "NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
@@ -187,7 +184,6 @@ var researchedRowUpdates = []specUpdate{
 				"NODE_INTERNAL_ERROR", "NODE_LIMIT_EXCEEDED", "NODE_RESOURCE_UNAVAILABLE", "UNKNOWN_ERROR",
 				"USER_INVALID_PARAMS",
 			}},
-			{"geth.invalid_sender", "CHAIN_INVALID_SIGNATURE", []string{"CHAIN_BLOCK_NOT_FOUND", "CHAIN_STATE_PRUNED"}},
 			{"geth.kzg_verification_error", "CHAIN_TX_REJECTED", []string{
 				"CHAIN_BLOCK_NOT_FOUND", "CHAIN_STATE_PRUNED",
 			}},
@@ -247,13 +243,39 @@ var researchedRowUpdates = []specUpdate{
 			{"nethermind.state_unavailable", "CHAIN_STATE_PRUNED", []string{"NODE_RESOURCE_UNAVAILABLE"}},
 		},
 	},
-	{ // lava-specs #336: 372 keys
-		chains: chainsExcept(eth1EVMChains, "BERA", "BERAB"), apiInterface: "jsonrpc", family: "EVM",
+	// A chain whose own rows read these words decides them itself: PLASMA (lava-specs #355), XDC (#365)
+	// and 0G's block not found (#360).
+	{ // lava-specs #336: 248 keys
+		chains: chainsExcept(eth1EVMChains, "PLASMA", "PLASMAT"), apiInterface: "jsonrpc", family: "EVM",
 		reason: eth1ReadPathRowsDifference,
 		rows: []specUpdateRow{
-			{"geth.gas_cap_exceeded", "class C3/limit", []string{
-				"CHAIN_BLOCK_NOT_FOUND", "NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			{"erigon.invalid_chain_id", "CHAIN_INVALID_SIGNATURE", []string{
+				"CHAIN_BLOCK_NOT_FOUND", "CHAIN_STATE_PRUNED",
 			}},
+		},
+	},
+	{ // lava-specs #336: 244 keys
+		chains:       chainsExcept(eth1EVMChains, "PLASMA", "PLASMAT", "XDC", "XDCT"),
+		apiInterface: "jsonrpc", family: "EVM",
+		reason: eth1ReadPathRowsDifference,
+		rows: []specUpdateRow{
+			{"geth.invalid_sender", "CHAIN_INVALID_SIGNATURE", []string{"CHAIN_BLOCK_NOT_FOUND", "CHAIN_STATE_PRUNED"}},
+		},
+	},
+	{ // lava-specs #336: 244 keys
+		chains:       chainsExcept(eth1EVMChains, "BERA", "BERAB", "PLASMA", "PLASMAT"),
+		apiInterface: "jsonrpc", family: "EVM",
+		reason: eth1ReadPathRowsDifference,
+		rows: []specUpdateRow{
+			{"geth.gas_cap_exceeded", "class C3/limit", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+		},
+	},
+	{ // lava-specs #336: 120 keys
+		chains:       chainsExcept(eth1EVMChains, "0G", "0GT", "BERA", "BERAB", "PLASMA", "PLASMAT"),
+		apiInterface: "jsonrpc", family: "EVM",
+		reason: eth1ReadPathRowsDifference,
+		rows: []specUpdateRow{
+			{"geth.gas_cap_exceeded", "class C3/limit", []string{"CHAIN_BLOCK_NOT_FOUND"}},
 		},
 	},
 	{ // lava-specs #336: 1192 keys
