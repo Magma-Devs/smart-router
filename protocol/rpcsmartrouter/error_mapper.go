@@ -79,11 +79,7 @@ func classifyDirectRPCErrorWithSpecRows(err error, scope common.ChainScope, requ
 				ctx.Body = httpErr.Body
 				if verdict, acts := policy.ActingVerdict(common.ChainScopeOf(request.chainID), records[0], ctx); acts {
 					classified := verdict.Classified()
-					retry := classified
-					if rowPendingInsideA5xx(httpErr, scope) {
-						retry = retryVerdict(err, classified, scope, transport)
-					}
-					return classified, common.NewSenderRouterErrorWrapping(retry, err)
+					return classified, common.NewSenderRouterErrorWrapping(classified, err)
 				}
 			}
 		}
@@ -103,8 +99,7 @@ func classifyDirectRPCErrorWithSpecRows(err error, scope common.ChainScope, requ
 //   - the caller's own request (callersMistake): every provider answers it the same;
 //   - a verdict the chain's own rows gave (common.ChainRowVerdictIn; a spec row's, in
 //     classifyDirectRPCErrorWithSpecRows): the chain says what its node meant, under any status
-//     (MAG-5248 item 5, MAG-4448). Except a row whose reading inside a 5xx waits for a ruling
-//     (common.ChainRowPendingInsideA5xx), which keeps main's reading by its status.
+//     (MAG-5248 item 5, MAG-4448).
 //
 // Both hold under any 5xx, a gateway's 502 or 504 included: a well-formed JSON-RPC error in the body
 // decides whatever the status, and only 429, 401, 402 and 403 are read by their status alone (Part
@@ -115,7 +110,7 @@ func retryVerdict(err error, classified *common.RouterError, scope common.ChainS
 	if !ok || httpErr == nil || len(httpErr.Body) == 0 || !endsRelay(classified, err) {
 		return classified
 	}
-	if callersMistake(classified, httpErr.Body) || (chainRowRead(err, classified, scope) && !rowPendingInsideA5xx(err, scope)) {
+	if callersMistake(classified, httpErr.Body) || chainRowRead(err, classified, scope) {
 		return classified
 	}
 	statusOnly, _, _ := chainlib.ClassifyNodeErrorWithDetailsIn(
@@ -157,15 +152,6 @@ func callersMistake(classified *common.RouterError, body []byte) bool {
 func chainRowRead(err error, classified *common.RouterError, scope common.ChainScope) bool {
 	errorCode, errorMessage := chainlib.ExtractNodeErrorDetails(err)
 	return classified != nil && common.ChainRowVerdictIn(scope, errorCode, errorMessage) == classified
-}
-
-// rowPendingInsideA5xx reports whether err's JSON-RPC body is read by a chain row whose reading
-// inside a 5xx still waits (common.ChainRowPendingInsideA5xx): Solana's -32010. Its status decides
-// its retry there, as on main, so the relay fails over and another provider is asked. Solana's -32009
-// no longer waits: its row is a retryable not-found row, so it fails over by its own verdict.
-func rowPendingInsideA5xx(err error, scope common.ChainScope) bool {
-	errorCode, errorMessage := chainlib.ExtractNodeErrorDetails(err)
-	return common.ChainRowPendingInsideA5xx(scope, errorCode, errorMessage)
 }
 
 // callersMistakeInStatusError reports whether err is an upstream's error status whose JSON-RPC body

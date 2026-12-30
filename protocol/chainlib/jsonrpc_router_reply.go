@@ -10,7 +10,7 @@ import (
 	"strings"
 
 	gojson "github.com/goccy/go-json"
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/valyala/fasthttp"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
@@ -80,13 +80,12 @@ import (
 // [4] A write's own reply is built where the write is judged (rpcsmartrouter's writeOutcomeReply)
 // and forwarded as an answer; this row is the listener's fallback for one that reaches it bare.
 // [5] A block of every provider the request could be sent to is no refused request: Part I R-C and
-// R-Q read it as a provider that cannot be asked, PROVIDER_UNAVAILABLE, not_sent on a write (Part I,
-// "lava-providers-block blocks every provider the request could be sent to ... PROVIDER_UNAVAILABLE
-// (not_sent on a write)"). A write gets the router's 200 not-sent write reply, which the write path
-// builds with this code; a read gets this row's reply, at the status the pin's PROVIDER_UNAVAILABLE
-// gets, [3]: R-C names no status for it, and its list of statuses (400, 405, 429, 503, 504, 502, 500)
-// has no row for it. REST answers the block with 400 REQUEST_REFUSED instead: that is #919's merged
-// behaviour (ticket 5255), not one of the questions Avi decided on it, and it differs from R-C.
+// R-Q read it as a provider that cannot be asked, PROVIDER_UNAVAILABLE, not_sent on a write. A write
+// gets the router's 200 not-sent write reply, which the write path builds with this code; a read gets
+// this row's reply, at the status the pin's PROVIDER_UNAVAILABLE gets, [3]: R-C names no status for
+// it, and its list of statuses (400, 405, 429, 503, 504, 502, 500) has no row for it. REST answers the
+// block with 400 REQUEST_REFUSED instead: that is #919's merged behaviour (ticket 5255), not
+// one of the questions Avi decided on it, and it differs from R-C.
 //
 // Every other reply of the router's own, one that answers a request it relayed, answers each
 // request of a batch that has an id, under that id, in the batch's order (jsonRPCReplyTo). A
@@ -525,8 +524,8 @@ const everyProviderThrottledMessage = "Every provider asked is rate-limiting req
 //     5), whose clients read the error object;
 //   - the relay's verdict that every provider asked refused the request for rate, when none sent back
 //     an answer to forward (RelayProcessor's buildFailureResult puts 429 on such a result: a 429 on a
-//     WebSocket handshake), keeps its 429, as a forwarded 429 does (Part I client contract, "A 429,
-//     401, 402 or 403 with Lava-Provider-Address"), with NO_PROVIDER_ANSWER beside it: the router's
+//     WebSocket handshake), keeps its 429, as a forwarded 429 does (Part I client contract: a 429,
+//     401, 402 or 403 with Router-Provider-Address), with NO_PROVIDER_ANSWER beside it: the router's
 //     own 429 code, CLIENT_RATE_LIMITED, is for its own per-client limit alone (decided 22 Oct, Q30);
 //   - a router-providers-block that excludes every provider the request could be sent to is
 //     PROVIDER_UNAVAILABLE (table note [5]), where REST refuses it.
@@ -578,9 +577,9 @@ func jsonRPCListenerOptions(cmdFlags common.CmdFlags, chainID string) listenerAp
 // jsonRPCFrameworkErrorHandler, as REST refuses it (refuseOtherFaviconMethods). The favicon route used
 // to answer it with a bare 405 and an empty body. No provider is asked.
 func refuseOtherFaviconMethodsJSONRPC(app *fiber.App) {
-	app.Use(faviconPath, func(fiberCtx *fiber.Ctx) error {
+	app.Use(faviconPath, func(fiberCtx fiber.Ctx) error {
 		method := fiberCtx.Method()
-		if fiberCtx.Path() != faviconPath || method == fiber.MethodGet || method == fiber.MethodHead || method == fiber.MethodOptions {
+		if requestPath(fiberCtx) != faviconPath || method == fiber.MethodGet || method == fiber.MethodHead || method == fiber.MethodOptions {
 			return fiberCtx.Next()
 		}
 		fiberCtx.Set(fiber.HeaderAllow, strings.Join(faviconMethods, ", "))
@@ -606,14 +605,14 @@ func refuseOtherFaviconMethodsJSONRPC(app *fiber.App) {
 //     could not read the request only for a 400.
 //   - Anything else: ROUTER_FAULT, at the framework's 5xx or 500.
 func jsonRPCFrameworkErrorHandler(cmdFlags common.CmdFlags, chainID string) fiber.ErrorHandler {
-	return func(fiberCtx *fiber.Ctx, err error) error {
+	return func(fiberCtx fiber.Ctx, err error) error {
 		guid := strconv.FormatUint(utils.GenerateUniqueIdentifier(), 10)
 		reply := jsonRPCFrameworkErrorReply(fiberCtx, err)
 		attrs := []utils.Attribute{
 			utils.LogAttr("GUID", guid),
 			utils.LogAttr("chain_id", chainID),
 			utils.LogAttr("method", fiberCtx.Method()),
-			utils.LogAttr("path", fiberCtx.Path()),
+			utils.LogAttr("path", requestPath(fiberCtx)),
 			utils.LogAttr("status", reply.status),
 			utils.LogAttr("router_error", reply.code.Name),
 			utils.LogAttr("error", err),
@@ -629,7 +628,7 @@ func jsonRPCFrameworkErrorHandler(cmdFlags common.CmdFlags, chainID string) fibe
 }
 
 // jsonRPCFrameworkErrorReply is jsonRPCFrameworkErrorHandler's reply to err.
-func jsonRPCFrameworkErrorReply(fiberCtx *fiber.Ctx, err error) jsonRPCRouterReply {
+func jsonRPCFrameworkErrorReply(fiberCtx fiber.Ctx, err error) jsonRPCRouterReply {
 	refused := func(status int, message string) jsonRPCRouterReply {
 		return jsonRPCRouterReply{status: status, code: RouterReplyRequestRefused, message: message, wholeRequest: true}
 	}
@@ -678,7 +677,7 @@ func jsonRPCMethodNotServedMessage(method string) string {
 
 // sendJSONRPCRouterReply writes reply, a refusal of the request as a whole, on fiberCtx with
 // Router-Guid guid. The body is not read: the id is null.
-func sendJSONRPCRouterReply(fiberCtx *fiber.Ctx, guid string, reply jsonRPCRouterReply) error {
+func sendJSONRPCRouterReply(fiberCtx fiber.Ctx, guid string, reply jsonRPCRouterReply) error {
 	fiberCtx.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSONCharsetUTF8)
 	fiberCtx.Set(common.GUID_HEADER_NAME, guid)
 	fiberCtx.Status(reply.status)
@@ -686,7 +685,7 @@ func sendJSONRPCRouterReply(fiberCtx *fiber.Ctx, guid string, reply jsonRPCRoute
 }
 
 // refuseUnknownMethodsJSONRPC puts the router's 405 on a request in a method the web framework does
-// not know (PROPFIND, a misspelled verb), which the framework answers with a plain-text 400 before any
+// not know (PROPFIND, a misspelled verb), which newFiberApp answers with a plain-text 400 before any
 // middleware or route runs: Allow names the methods the listener serves, with REQUEST_REFUSED,
 // Router-Guid and the CORS headers. No provider is asked.
 func refuseUnknownMethodsJSONRPC(app *fiber.App, cmdFlags common.CmdFlags, chainID string, allow []string) {

@@ -1426,6 +1426,7 @@ func (h *HTTPDirectRPCConnection) DoHTTPRequest(
 //     POST collection overrides it to application/x-www-form-urlencoded (Horizon rejects
 //     anything else on /transactions with 415). This matches the chainlib REST proxy;
 //   - the caller's headers, where an empty value deletes the header (the spec's nullify);
+//   - the router's User-Agent, for a request none of these gave one;
 //   - Accept-Encoding last, so no caller header can override it.
 func (h *HTTPDirectRPCConnection) do(
 	ctx context.Context,
@@ -1461,6 +1462,7 @@ func (h *HTTPDirectRPCConnection) do(
 			req.Header.Set(header.Name, header.Value)
 		}
 	}
+	common.SetDefaultUserAgent(req.Header)
 	// Accept-Encoding is the url's own (NodeUrl.AcceptEncoding): identity unless
 	// the operator opted it in to gzip. Setting any value keeps Go's http client
 	// from adding `gzip` and decoding it on its own. That path cost the eth router
@@ -1887,11 +1889,11 @@ func (g *GRPCDirectRPCConnection) initialize(ctx context.Context) error {
 	// an out-of-bounds value is not cosmetic: a nanosecond fails every lookup on the
 	// endpoint for as long as it is configured.
 	//
-	// Boot checks the whole grpc-config (common.GrpcConfig.Validate, through
-	// GRPCConfigRefusals) and keeps an invalid url only where its chain has no valid
-	// static url. This is what fails such a url, and any connection a test or a tool
-	// builds, before it dials. The rest of Validate is the descriptor source's own
-	// load below.
+	// Boot checks the url and the whole grpc-config (GRPCNodeURLError and
+	// common.GrpcConfig.Validate, through GRPCConfigRefusals) and keeps an invalid
+	// url only where its chain has no valid static url. validateURL above and this
+	// are what fail such a url, and any connection a test or a tool builds, before
+	// it dials. The rest of Validate is the descriptor source's own load below.
 	if err := g.nodeUrl.GrpcConfig.ValidateReflectionTimeout(); err != nil {
 		return err
 	}
@@ -1966,7 +1968,7 @@ func (g *GRPCDirectRPCConnection) initialize(ctx context.Context) error {
 
 	utils.FormatDebug("gRPC direct connection initialized",
 		utils.LogAttr("endpoint", g.logName()),
-		utils.LogAttr("tls", parsedURL.Scheme == "grpcs"))
+		utils.LogAttr("tls", connectorNodeUrl.AuthConfig.UseTLS))
 
 	// Start the descriptor sweep behind this call. On the prewarmed path Prewarm has
 	// already started it and is waiting on it; this is the fallback for a connection
@@ -2266,28 +2268,50 @@ func (g *GRPCDirectRPCConnection) logNodeError(log func(string, error, ...utils.
 	return utils.FormatErrorSilent(description, err, attributes...)
 }
 
-// validateURL checks if the gRPC URL is valid
+// validateURL refuses a url the router does not relay to as written (GRPCNodeURLError).
 func (g *GRPCDirectRPCConnection) validateURL() error {
-	parsedURL, err := url.Parse(g.nodeUrl.Url)
-	if err != nil {
+	if err := GRPCNodeURLError(&g.nodeUrl); err != nil {
 		return g.logNodeError(utils.FormatError, "invalid gRPC URL", err)
 	}
-
-	scheme := strings.ToLower(parsedURL.Scheme)
-	if scheme != "grpc" && scheme != "grpcs" {
-		return utils.FormatError("invalid gRPC URL scheme", nil,
-			utils.LogAttr("endpoint", g.logName()),
-			utils.LogAttr("scheme", scheme),
-			utils.LogAttr("expected", "grpc:// or grpcs://"))
-	}
-
-	// Check insecure connections
-	if scheme == "grpc" && !g.nodeUrl.GrpcConfig.AllowInsecure {
-		return utils.FormatError("insecure gRPC (grpc://) not allowed without allow-insecure: true", nil,
-			utils.LogAttr("endpoint", g.logName()))
-	}
-
 	return nil
+}
+
+// The faults GRPCNodeURLError finds in a gRPC node url that parses.
+var (
+	errGRPCURLScheme   = errors.New("the url needs a grpcs:// scheme, or grpc:// for a node without TLS")
+	errGRPCURLInsecure = errors.New("grpc:// sends in plaintext, which needs grpc-config allow-insecure: true, or auth-config use-tls: true for a node with TLS")
+)
+
+// GRPCNodeURLError is why the router does not relay to a gRPC node url as it is written, nil when it
+// does. The scheme says whether the connection is TLS, and nothing else does: the router does not guess
+// it for a url without one, and sends in plaintext only where the config allows it.
+//
+// Every path to a node takes this one rule. Boot refuses the url for it (GRPCConfigRefusals), before
+// anything asks the node, and the connection a relay takes checks it again before it dials, for a url
+// boot kept. The rule used to be the relay's alone: boot verification and the chain tracker dial a bare
+// host:port, so a provider written that way was admitted and then failed every relay (MAG-6219).
+//
+// The error may quote the url, so a caller names the node in it (metrics.NodeError).
+func GRPCNodeURLError(nodeUrl *common.NodeUrl) error {
+	// url.Parse reads "host.example:443" as scheme "host.example", and refuses "127.0.0.1:9090".
+	if !strings.Contains(nodeUrl.Url, "://") {
+		return errGRPCURLScheme
+	}
+	parsed, err := url.Parse(nodeUrl.Url)
+	if err != nil {
+		return err
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "grpcs":
+		return nil
+	case "grpc":
+		if nodeUrl.GrpcConfig.AllowInsecure || nodeUrl.AuthConfig.UseTLS {
+			return nil
+		}
+		return errGRPCURLInsecure
+	default:
+		return errGRPCURLScheme
+	}
 }
 
 // initializeDescriptorSource loads and validates the configured descriptor source

@@ -64,18 +64,38 @@ func isLegalGrpcHeaderName(name string) bool {
 	return true
 }
 
+// grpcUserAgentKey is the User-Agent's gRPC metadata key.
+const grpcUserAgentKey = "user-agent"
+
 // GrpcAuthDialOptions returns the dial options that attach this endpoint's configured
 // auth-headers to every outgoing gRPC call. It returns nil when no auth headers are
 // configured, so callers can append unconditionally.
+//
+// A configured User-Agent is not among them: grpc-go sends its own on every call, so the
+// configured one went out as a second user-agent field beside it. It is set on the channel
+// instead (grpcUserAgent).
 //
 // Header names are lowercased (grpc-go does this anyway) and screened; illegal names are
 // dropped with an error rather than being allowed to fail opaquely at call time.
 func (url *NodeUrl) GrpcAuthDialOptions() []grpc.DialOption {
 	headers := url.GRPCAuthHeaders()
+	delete(headers, grpcUserAgentKey)
 	if len(headers) == 0 {
 		return nil
 	}
 	return []grpc.DialOption{grpc.WithPerRPCCredentials(grpcAuthCredentials{headers: headers})}
+}
+
+// grpcUserAgent is the User-Agent of this endpoint's gRPC channels: the one its auth-headers
+// configure, or else the router's (DefaultUserAgent). grpc-go adds its own name and version
+// after it, and has no option not to.
+func (url *NodeUrl) grpcUserAgent() string {
+	for name, value := range url.GetAuthHeaders() {
+		if strings.EqualFold(name, grpcUserAgentKey) {
+			return value
+		}
+	}
+	return DefaultUserAgent()
 }
 
 // GRPCAuthHeaders returns the same validated endpoint credentials to both the grpc-go

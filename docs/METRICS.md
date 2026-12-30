@@ -79,8 +79,7 @@ name and the `disabled` sentinel live in
 > unconditionally, so `rpc_optimizer_selection_score` is populated on `/metrics`
 > regardless of telemetry config. Remote shipping of these reports now flows through the
 > OTel usage pipeline (`--usage-otel-enabled`), not a dedicated push address. (There is no
-> separate `GET /provider_optimizer_metrics` endpoint; that handler was removed along with
-> the dead consumer metrics manager.)
+> separate `GET /provider_optimizer_metrics` endpoint.)
 
 ### Conventions
 
@@ -1004,6 +1003,10 @@ WS and gRPC subscription paths and the per-url chain tracker key the registry by
 keys are reduced to `scheme://host` before they become a label, so a `sum by (provider)`
 shows a tracker's or a subscription's 429s under the host, not the provider name, because node URLs can embed
 API keys in their path or query and a credential must never reach a Prometheus series.
+A url the router holds off for replacement subscriptions alone, after one failed there (MAG-5405), is
+not rate-limited, and neither family counts it: the log shows it, at info (MAG-6835,
+[RATE-LIMIT-HOLDOFF.md](RATE-LIMIT-HOLDOFF.md#metrics)). A replacement the url refused for rate is
+counted, as a client's subscription is.
 
 ```promql
 # upstreams currently tripping their caps
@@ -1136,9 +1139,9 @@ each request that waited, once, by the `layer` it waited on and how its wait end
 | `ending` | The request |
 | --- | --- |
 | `served` | was answered with the other request's reply and made no provider call. |
-| `not_shared` | waited until the other request ended with a reply the cache does not keep, or with no reply, and then went to a provider. On `layer="store"` also when the other process's claim ended and the store holds no entry: its write failed, or the claim expired first. |
+| `not_shared` | waited until the other request ended with a reply the cache does not keep, or with no reply, and then went to a provider. On `layer="store"` also when the other process's write of the entry failed, and when its claim was already gone, with no entry, at the request's first read of it. |
 | `failed_check` | was not handed the reply, because a lookup would not have served it the stored entry: the reply was taken at a block older than this request's caller has seen. On `layer="store"` it is the lookup itself that did not serve the entry it found. The request then went to a provider. |
-| `waited_out` | waited `--inflight-merge-wait`, or half its own attempt window when that is shorter, and then went to a provider. |
+| `waited_out` | waited until the other request had been out for `--inflight-merge-wait`, or for half its own attempt window when that is shorter, and then went to a provider. On `layer="store"` a wait ends when the other process's claim runs out or at this request's own limit, whichever comes first. The claim lives for that same time from when the other request took it, so a request that came late to it waits for less than the limit. A cache reset that removes the claim is counted here too. A rate that is high says that providers are often slower than the wait. |
 | `cancelled` | was ended by its own caller while it waited. |
 | `store_error` | waited on another router process until a call to the store failed, ran over its budget or was skipped by the backend's breaker, and then went to a provider. `layer="store"` only. |
 
@@ -1339,6 +1342,7 @@ tested in this order and the first that applies is the reason.
 | `never_cache` | the GraphQL root field, gRPC method or REST path is never cached. |
 | `force_refresh` | the request carries `router-force-cache-refresh`. |
 | `node_pin` | the request is pinned to a node with `router-select-provider` or `router-stickiness`, and the answer is that node's view. |
+| `node_exclusion` | the request excludes nodes with `router-providers-block`, and the answer is the view of a node the caller's list left. |
 | `node_error` | it is a node error. |
 | `failed_batch_element` | it is a batch reply with a failed element beside a successful one. |
 | `not_found_answer` | it says a record was not found, which a provider that holds the record answers differently. |
@@ -1347,7 +1351,7 @@ tested in this order and the first that applies is the reason.
 | `no_block` | the method names no block, so there is no entry to file it under. |
 | `status` | its HTTP status is `429`, `504` or outside `2xx`. |
 | `size` | its body exceeds `--cache-max-entry-bytes` (off by default). Counts secondary-tier hits too large to copy to the primary too. |
-| `empty_result` | its JSON-RPC or Tendermint RPC `result` is `null` or `[]`, in the reply or in any element of a batch, or a batch reply holds more or fewer elements than the request. |
+| `empty_result` | its JSON-RPC or Tendermint RPC `result` is `null` or `[]`, in the reply or in any element of a batch, or a batch reply holds more or fewer elements than the request. A `[]` is not refused when it answers a single `debug_traceBlockByNumber` that names its block by number, or a single `debug_traceBlockByHash`: that is the answer for a block with no transactions. |
 | `no_answer_for_block` | its body answers nothing (`null`, `{}`, an error document) for a block at or below the router's tip. |
 | `graphql_not_clean` | it is a GraphQL reply with an error, or with a root field that is `null` or an empty list. |
 | `key_error` | the request's cache hash could not be computed. |
@@ -1414,8 +1418,8 @@ For one method, on a router run with `--additional-cache-metrics`, in this order
 ##### How many series
 
 With `--additional-cache-metrics` the six families above hold one series per method and value
-seen. The most one method of one listener can reach is 96: 10 for writes (5 kinds of key × 2 stores), 45 for lookups (5 kinds × 9
-results), 9 bypass reasons, 24 skip reasons, 7 spellings and 1 for in-flight misses
+seen. The most one method of one listener can reach is 97: 10 for writes (5 kinds of key × 2 stores), 45 for lookups (5 kinds × 9
+results), 9 bypass reasons, 25 skip reasons, 7 spellings and 1 for in-flight misses
 (`TestCacheDecisionSeries_AreBoundedByTheEnums`). A method reaches few of them, because the kind of
 key follows from the request: a read by number moves between `final_block`, `recent_block` and
 `latest`, and a read by hash stays on `identity`. The spellings follow from the interface: a
@@ -1425,7 +1429,7 @@ The six requests of
 11 series. `method` is the bounded label the other cache families carry. On the RESP backend the
 flag adds 7 series more per router: 2 stores on each of the two byte counters and 3 lifetimes.
 
-Without the flag a method of a listener holds at most one of the 96,
+Without the flag a method of a listener holds at most one of the 97,
 `smartrouter_cache_write_skipped_total{reason="size"}`, and the RESP backend none of the 7.
 
 > **Migration note (secondary-cache release).** These series previously had no
@@ -1515,7 +1519,7 @@ went out, and which" — so read the alerting note under the table before buildi
 | `smartrouter_csm_blocked_providers_by_reason` | Gauge | `spec`, `apiInterface`, `reason` | How many providers are blocked, split by **why**: `all-endpoints-disabled`, `explicit-block-signal`, `blocked-in-previous-epoch`, `unspecified`. (`too-many-dead-sessions` and `never-served-successfully` were removed with FAILOVER-TASKS section 2 — both block triggers are gone, so the series no longer exist.) Every reason is republished on every tick including the zeros, so a reason that stops applying returns to 0 rather than sticking. It counts **both pools**, so the identity is `sum()` == `smartrouter_csm_blocked_providers` + `smartrouter_csm_blocked_backup_providers` — not the first alone. A provider cannot sit in both pools (the router refuses that configuration at boot), so the three count the same blocks. Deliberately carries **no provider label** — with one, a provider re-blocked under a different reason would leave the old reason's series stuck at 1. Use `smartrouter_csm_provider_blocked` or `/debug/provider-routing` for *which* provider; a provider that the per-provider gauge reads out on its urls alone, with no block, has no reason here. |
 | `smartrouter_csm_blocked_backup_providers` | Gauge | `spec`, `apiInterface` | Size of the blocked-backup-providers store; `smartrouter_csm_provider_blocked` says which backups. |
 | `smartrouter_csm_sticky_sessions` | Gauge | `spec`, `apiInterface` | Live sticky-session affinities held by THIS pod. With `--shared-state` this is a read-through cache of the fleet's claims, not the fleet total. A fleet claim whose lifetime has ended is not routed on, but it leaves this pod's table, and this count, only at the next epoch boundary: for a session that stopped sending requests the gauge can read high for up to one epoch. |
-| `smartrouter_csm_sticky_claims_total` | Counter | `spec`, `apiInterface`, `outcome` | Cross-pod sticky-session claim resolutions. `outcome`: `local_hit` (answered from this pod, no round trip), `adopted` (routed by a live claim read from the registry rather than one held in memory: a peer's claim, or this pod's own read back after it dropped its local copy — see `invalidated`), `claimed` (this pod's write created the claim, so the sum over the fleet's pods is the number of claims made), `lost_race` (this pod found no live claim and wrote one, but a peer's write landed first, so it adopted the peer's claim, whichever upstream it names), `error` (the registry could not be reached, so the request failed rather than being served off an unverified pin), `no_candidate` (this pod had no upstream to offer at all — a pairing problem, not a registry one), `invalidated` (a local claim was dropped because its upstream could not serve here). **`adopted` staying at zero on a multi-replica fleet means the feature is wired but never firing** — and note that `no_candidate` and `invalidated` are the two series that climb during an incident, so an alert built only on `error` will read healthy while every sticky request for those sessions is failing. The same counts, per endpoint, are readable at `GET /debug/sticky-claims` on the debug server (`--debug-address`; nothing passes that flag by default, so the deployment or the harness has to). There `SharedSticky` tells a router without the claim registry from one where it never fired, `SharedStickyReason` says whether the registry was never requested (`--shared-state` off) or was requested and refused by the cache backend, and `PodID` names the process that answered. The counts are per process and cumulative for its lifetime: the debug Service balances across a router's pods, so pin one pod (a port-forward) or compare two readings only when their `PodID` matches. A rise in `adopted` on a pod whose `invalidated` did not move is a peer's claim; the registry does not say whose claim it holds, so the route cannot split the two further. `/debug/reset-all` does not produce `adopted`: it clears the receiving pod's local pins and flushes the shared claims with them (one cache backs both), so that pod's next request re-claims (`claimed`), while the other pods keep their confirmed local pins and keep serving the old upstream from `local_hit` until those pins age out — the fleet is split until then. The reset drops the pins without counting `invalidated`; the one reset that leaves a claim to read back is a skipped flush (a cache pod predating the `FlushCache` RPC), which the reset's response shows by omitting `cache-be` from its cleared list. |
+| `smartrouter_csm_sticky_claims_total` | Counter | `spec`, `apiInterface`, `outcome` | Cross-pod sticky-session claim resolutions. `outcome`: `local_hit` (answered from this pod, no round trip), `confirmed` (a claim this pod holds was 5 s old, so it read the registry again and found it unchanged: at most one per session, pod and 5 s), `adopted` (routed by a live claim read from the registry rather than one held in memory: a peer's claim, or this pod's own read back after it dropped its local copy — see `invalidated`), `claimed` (this pod's write created the claim, so the sum over the fleet's pods is the number of claims made), `lost_race` (this pod found no live claim and wrote one, but a peer's write landed first, so it adopted the peer's claim, whichever upstream it names), `moved` (the claim's upstream was gone from the config, down or out of rotation, so this pod moved the session to another one for the whole fleet; down is three client requests in a row that failed on this pod, or that it did not send because the upstream had gone silent and fallen too far behind the tip, while the upstream's last health poll failed too), `error` (the registry could not be reached and this pod held no live copy it could serve from, so the request failed rather than being served off an unverified pin), `no_candidate` (this pod had no primary upstream to offer, so backup serves the request if there is one — a pairing problem, not a registry one), `invalidated` (the request failed: its claim's upstream could not serve here and the claim could not be moved, because the cache server is too old to move one or because the upstream went away while the request was being placed). **`adopted` staying at zero on a multi-replica fleet means the feature is wired but never firing** — and note that `moved`, `no_candidate` and `invalidated` are the series that climb during an upstream incident, not `error`. Of the three, `invalidated` is the one that counts failed requests. The same counts, per endpoint, are readable at `GET /debug/sticky-claims` on the debug server (`--debug-address`; nothing passes that flag by default, so the deployment or the harness has to). There `SharedSticky` tells a router without the claim registry from one where it never fired, `SharedStickyReason` says whether the registry was never requested (`--shared-state` off) or was requested and refused by the cache backend, and `PodID` names the process that answered. The counts are per process and cumulative for its lifetime: the debug Service balances across a router's pods, so pin one pod (a port-forward) or compare two readings only when their `PodID` matches. A rise in `adopted` on a pod whose `invalidated` did not move is a peer's claim; the registry does not say whose claim it holds, so the route cannot split the two further. `/debug/reset-all` does not produce `adopted`: it clears the receiving pod's local pins and flushes the shared claims with them (one cache backs both), so that pod's next request re-claims (`claimed`), while the other pods keep serving the old upstream from `local_hit` until their next read of the registry, within 5 s — the fleet is split until then. The reset drops the pins without counting `invalidated`; the one reset that leaves a claim to read back is a skipped flush (a cache pod predating the `FlushCache` RPC), which the reset's response shows by omitting `cache-be` from its cleared list. |
 | `smartrouter_csm_reported_providers` | Gauge | `spec`, `apiInterface` | Size of the reported-providers register. |
 
 **When a url is head-stalled.** A url is marked `head-stalled`, and leaves rotation, while it keeps
@@ -1531,6 +1535,14 @@ answer: the first answer of a pod, or one that arrives after the tip went stale 
 nothing to be checked against, and a far-too-high block that comes then becomes the tip. So while
 the tip is unchecked (`Provisional` in `/debug/chain-state`), or is not fresh, no URL is marked. The
 mark clears once the URL's block goes above the one it was stuck on.
+
+An answer the chain could not have reached does not count as the URL's highest block either. The
+limit is the outlier limit above the checked tip, plus the blocks the chain could have made since the
+tip last moved, at the most. So a URL that once answered a far-too-high block, went back to the real
+head and then froze is marked like any other. Such an answer shows as a `LastAnsweredBlock` above
+`HighestBlockSeen` in `/debug/endpoint-state`. While a URL's last answer is above its highest block,
+the URL is not marked, and one that was out comes back: it may be ahead of a tip that lags. If the
+answer was wrong, the URL is judged on its highest block again from its next answer.
 
 A URL that stands still on the tip's own block cannot hold the tip there while another URL climbs
 far ahead of it. When no majority of the URLs has agreed on a block and the tip has not moved, both
@@ -1553,8 +1565,8 @@ because a pod start is the same case. That picture needs a person to check the n
 frozen ones out of the config.
 
 When every url of a provider is out, `smartrouter_csm_provider_blocked` reads 1 for it. See
-`/debug/endpoint-state` fields `StateReasons`, `SameBlockCycles`, `HighestBlockSeen`,
-`HighestBlockSince`.
+`/debug/endpoint-state` fields `StateReasons`, `SameBlockCycles`, `LastAnsweredBlock`,
+`HighestBlockSeen`, `HighestBlockSince`.
 
 **Alert on the maximum over a window, not the instant value.** When every provider is blocked
 the failover cascade releases the whole blocked list so the pool has something left to serve
@@ -1674,6 +1686,45 @@ the check deadline); a provider has one retry in flight at a time (MAG-5727).
 | `smartrouter_provider_verification_failed{scope="none"} > 0` | A `Warning` check is failing. The provider serves everything it did; the node lacks what the check looks for (an index, a method). |
 
 A long outage is retried at most every 15m, so keep the window above it.
+
+#### Urls per route
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `smartrouter_route_urls` | Gauge | `spec`, `apiInterface`, `route`, `state` | How many distinct node urls, primaries and backups, a route has in each state (MAG-6837). |
+
+The serving tier is about a whole chain and interface. A route can lose its last url while the tier
+stays at `2`: the only archive url dies while the pruned ones serve on, or `/v3` goes down while `/v2`
+answers. This gauge is per route.
+
+`route` is `<add-on or extension, or ->/<internal path, or ->`: `-/-` is the base route, `archive/-` the
+archive one, `-/v3` the base collection on `/v3`, `archive/v3` archive on `/v3`. The routes come from
+the configured node urls, so the label is bounded by the add-ons and extensions they declare times the
+internal paths the router dials for them. An internal path that holds what may be a key reads
+`redacted`. An add-on the spec does not define is no route, and a route no url is configured for has no
+series.
+
+`state`:
+
+- `in_rotation`: requests are sent to the url.
+- `fallback`: a request is sent to the url only while no url of the route is in rotation. It is paused
+  after a rate limit, or out for a reason `rpc_endpoint_url_out_of_rotation` names.
+
+A url that verification refused, or whose provider is out of the pairing, takes no request and is in
+neither state. Both states are written every probe cycle (5 s by default) for every configured route,
+`0` included, so a route whose every url was refused at boot reads `0` and `0`.
+
+A url that several entries list, under two providers or twice under one, counts once per route, and is
+in rotation while any of its entries is. A ws/wss url takes no relay and is not counted. A url with a
+`methods` list takes only the methods it names, so it counts only on a route where every configured url
+has such a list.
+
+Suggested alerts (Part I, R-I):
+
+| Condition | Meaning |
+| --- | --- |
+| `smartrouter_route_urls{state="in_rotation"} == 0 and ignoring(state) smartrouter_route_urls{state="fallback"} > 0`, for 5m | Route on fallback: every url the route still has is out of rotation, and requests go to one of them. Warning. |
+| `smartrouter_route_urls{state="in_rotation"} == 0`, for 30m | Route down: no url of the route came back into rotation. Page. |
 
 ---
 

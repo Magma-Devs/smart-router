@@ -70,6 +70,14 @@ const (
 	// verification on subsequent connections to the same host.
 	// Each cached session saves ~10-15% CPU on TLS handshakes.
 	DefaultTLSSessionCacheSize = 1024
+
+	// HTTP2MaxReadFrameSize is the largest HTTP/2 frame the router's HTTP clients ask a node for:
+	// 16 KiB, the protocol's own default (RFC 9113, 6.5.2) and what net/http asked for up to Go 1.26.
+	// Go 1.27 asks for 1 MiB when a transport sets no size (golang/go#83655). The client answers a
+	// frame with WINDOW_UPDATE frames as it is read, two for every 4 KB of a gzip reply, so hundreds
+	// for a 1 MiB one. Envoy, which fronts several providers, takes more than about 20 per frame it
+	// sent for a flood: it closes the connection, and every reply still on it is lost.
+	HTTP2MaxReadFrameSize = 16 << 10
 )
 
 var (
@@ -103,6 +111,7 @@ func OptimizedHttpTransport() *http.Transport {
 			KeepAlive: DefaultKeepAlive,
 		}).DialContext),
 		ForceAttemptHTTP2:     true,
+		HTTP2:                 &http.HTTP2Config{MaxReadFrameSize: HTTP2MaxReadFrameSize},
 		MaxIdleConns:          DefaultMaxIdleConns,
 		MaxIdleConnsPerHost:   DefaultMaxIdleConnsPerHost,
 		MaxConnsPerHost:       DefaultMaxConnsPerHost,

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/magma-Devs/smart-router/internal/testutil"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/utils/testcert"
 	"github.com/stretchr/testify/require"
@@ -87,4 +88,17 @@ func TestTransactionWireConnectionIsObserved(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, reply, response.Data)
 	})
+}
+
+// A write whose connection is cut has an unknown outcome, so its transport asks for small HTTP/2
+// frames too (common.HTTP2MaxReadFrameSize).
+func TestTransactionWireAsksForSmallHTTP2Frames(t *testing.T) {
+	size := testutil.AnnouncedMaxFrameSize(t, nil, func(address string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		connection := &GRPCDirectRPCConnection{nodeUrl: common.NodeUrl{Url: "grpc://" + address}}
+		_, err := connection.invokeTransaction(ctx, wireTransactionMethod, []byte{10, 1, 1})
+		require.Error(t, err)
+	})
+	require.EqualValues(t, 16<<10, size)
 }

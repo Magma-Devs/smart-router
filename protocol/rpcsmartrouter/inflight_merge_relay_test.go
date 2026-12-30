@@ -13,9 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
 
+	"github.com/magma-Devs/smart-router/ecosystem/cache/core"
+	"github.com/magma-Devs/smart-router/ecosystem/cache/redisstore"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
@@ -795,6 +798,41 @@ func TestInflightMerge_ARequestBetweenTheAnswerAndTheWrite(t *testing.T) {
 	require.Equal(t, common.CacheTierPrimary, result.CacheLookup.ServedTier)
 	require.Equal(t, int32(1), taken.Load())
 	require.Equal(t, float64(1), mergesCounted(t, read, common.CacheMergeServed))
+}
+
+// hangingSetCache is the RESP backend, its lifetimes included, with every write held for delay.
+type hangingSetCache struct {
+	*performance.RespCache
+	delay time.Duration
+}
+
+func (c *hangingSetCache) SetEntry(ctx context.Context, set *pairingtypes.RelayCacheSet) error {
+	time.Sleep(c.delay)
+	return c.RespCache.SetEntry(ctx, set)
+}
+
+// A store that hangs on the write does not have the answer handed out past the time the cache would
+// serve it: once the entry's lifetime is over, the next request goes to a provider.
+func TestInflightMerge_AWriteThatHangsPastTheEntrysLifetime(t *testing.T) {
+	rand.InitRandomSeed()
+	const lifetime = 400 * time.Millisecond
+	entries, err := redisstore.New(redisstore.Config{Addresses: []string{miniredis.RunT(t).Addr()}})
+	require.NoError(t, err)
+	store := performance.NewRespCache(entries, core.Policy{Finalized: lifetime, NonFinalized: lifetime, NodeErrors: lifetime})
+	t.Cleanup(func() { _ = store.Close() })
+	cache := &hangingSetCache{RespCache: store, delay: 2 * time.Second}
+	taken := &atomic.Int32{}
+	server, _ := mergeRouter(t, cache, 2*time.Second, relayEndNode{"node-a", echoNode(constantResult(`"0x10"`), 0, taken)})
+
+	for id := range 2 {
+		_, err := sendRelayEnd(t, server, uint64(9960+id), relayEndShortWait, "", balanceWithID(id, "0x64"))
+		require.NoError(t, err)
+	}
+	require.Equal(t, int32(1), taken.Load(), "the flight answers while the entry would live")
+	time.Sleep(lifetime)
+	_, err = sendRelayEnd(t, server, 9963, relayEndShortWait, "", balanceWithID(3, "0x64"))
+	require.NoError(t, err)
+	require.Equal(t, int32(2), taken.Load(), "the write is still out, and the entry it carries would be gone")
 }
 
 // Identical batches share one call, and each caller's elements come back under its own ids.

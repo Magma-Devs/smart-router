@@ -64,7 +64,7 @@ func TestGetSessions_PreferredProvider(t *testing.T) {
 		}
 	})
 
-	t.Run("a preferred backup is chosen, which a header pin cannot reach", func(t *testing.T) {
+	t.Run("a preferred backup is chosen", func(t *testing.T) {
 		csm := newCSM(t)
 		require.Equal(t, "provider@backup0", getOne(t, csm, "", "", "provider@backup0"))
 	})

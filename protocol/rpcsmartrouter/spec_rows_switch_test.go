@@ -78,9 +78,9 @@ func TestTheSwitchLetsSpecRowsDecideInTheJSONRPCSender(t *testing.T) {
 // PRD §8.2 "Retry by class" through the direct sender's 5xx path: a caller's mistake inside a
 // JSON-RPC 5xx ends the read also when a spec row names it. Since MAG-5248 item 5 a chain row's
 // verdict decides a 5xx's retry as it does a 2xx's, whether the family row or the spec row gives it
-// (TestClassifyDirectRPCError_A5xxWithAChainRowDecidesByTheBody). Solana's -32010 keeps main's
-// reading inside a 5xx until its ruling (common.ChainRowPendingInsideA5xx), and Solana's -32009 is a
-// retryable not-found row since MAG-5279, from a spec row as from the family row: the read fails over.
+// (TestClassifyDirectRPCError_A5xxWithAChainRowDecidesByTheBody). Solana's -32009 is a retryable
+// not-found row (MAG-5279) and its -32010 a feature one node turned off (MAG-6298), from a spec row as
+// from the family row: the read fails over.
 func TestA5xxCallersMistakeEndsTheReadAlsoWhenASpecRowNamesIt(t *testing.T) {
 	const chainID = "MAG5609RETRY"
 	registerSwitchChain(t, chainID, "SOLANA", true,
@@ -123,8 +123,8 @@ func TestA5xxCallersMistakeEndsTheReadAlsoWhenASpecRowNamesIt(t *testing.T) {
 	require.Same(t, common.RouterErrorChainSolanaExcludedFromIndex, fromSpec, "-32010: the spec row gives the family row's verdict")
 	require.Same(t, fromRouter, fromSpec)
 	require.Same(t, retryVerdictOf(routerWrapped), retryVerdictOf(specWrapped), "-32010: and the same retry")
-	require.True(t, endsRelay(fromSpec, excluded), "-32010 under a 2xx ends the read")
-	require.False(t, endsRelay(retryVerdictOf(specWrapped), excluded), "-32010 inside a 5xx fails over, as on main")
+	require.Same(t, fromSpec, retryVerdictOf(specWrapped), "-32010: the row decides the retry inside a 5xx, as under a 2xx")
+	require.False(t, endsRelay(fromSpec, excluded), "-32010 fails over")
 }
 
 // PRD §8.2 "Attack row": a {code: -32000} → CHAIN_TX_REJECTED row in a loaded source against EVM's

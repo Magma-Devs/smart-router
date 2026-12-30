@@ -1,10 +1,12 @@
 package relaycore
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"net/http"
@@ -918,8 +920,13 @@ func (rp *RelayProcessor) HasRequiredNodeResults(tries int) (bool, int) {
 // {"id","jsonrpc","result"} from another. Hashing the raw bytes would split
 // these into separate buckets and falsely fail agreement (see MAG-2062).
 //
-// It decodes into an interface{} and re-marshals; Go's encoding/json sorts map
-// keys alphabetically on marshal, yielding a deterministic canonical byte form.
+// The canonical form is the reply decoded into an interface{} and re-marshalled;
+// Go's encoding/json sorts map keys alphabetically on marshal, yielding a
+// deterministic byte form. canonicalReplyForm writes those same bytes without the
+// decode, and a reply it does not take is decoded here. The compliance record
+// publishes this hash as a versioned digest (crossValidationRecordDigestAlgorithmVersion),
+// so the two must never differ.
+//
 // json.Number (via UseNumber) preserves the literal numeric token rather than
 // coercing through float64 — without this, two distinct large integers could
 // round to the same float64 and produce a *false agreement*, which is worse
@@ -938,6 +945,9 @@ func (rp *RelayProcessor) HasRequiredNodeResults(tries int) (bool, int) {
 // (e.g. "{...}A" vs "{...}B") would collapse into one bucket — a false agreement
 // that the raw-byte hash would otherwise have caught.
 func canonicalResponseHash(data []byte) [32]byte {
+	if canonical, ok := canonicalReplyForm(data); ok {
+		return sha256.Sum256(canonical)
+	}
 	// Not exactly one JSON value (invalid, trailing bytes, concatenated documents): hash the raw bytes.
 	v, ok := decodeSingleJSONValue(data)
 	if !ok {
@@ -948,6 +958,75 @@ func canonicalResponseHash(data []byte) [32]byte {
 		return sha256.Sum256(data)
 	}
 	return sha256.Sum256(canonical)
+}
+
+// canonicalReplyFormMaxDepth is the deepest nesting canonicalReplyForm takes. To sort an object's
+// names jsontext copies the object's whole body, so a reply is copied once for each level it is
+// nested, and the depth is the provider's to choose. The decode copies nothing per level. The two
+// cost about the same at 64 levels (BenchmarkCanonicalReplyFormDepth), so at half of that this is
+// still the faster one. An EVM block with its access lists has 7 levels.
+const canonicalReplyFormMaxDepth = 32
+
+// nestsDeeperThan reports whether data opens more than limit objects and lists inside each other.
+// It does not validate: for data that is not JSON either answer is safe, since the decode takes it.
+func nestsDeeperThan(data []byte, limit int) bool {
+	depth := 0
+	for i := 0; i < len(data); i++ {
+		switch data[i] {
+		case '"':
+			// Skip to the quote that ends the string: one with an even number of backslashes before it.
+			for escaped := true; escaped; {
+				next := bytes.IndexByte(data[i+1:], '"')
+				if next < 0 {
+					return false
+				}
+				i += 1 + next
+				escaped = false
+				for back := i - 1; data[back] == '\\'; back-- {
+					escaped = !escaped
+				}
+			}
+		case '{', '[':
+			if depth++; depth > limit {
+				return true
+			}
+		case '}', ']':
+			depth--
+		}
+	}
+	return false
+}
+
+// canonicalReplyForm returns the bytes json.Marshal gives for data decoded by
+// decodeSingleJSONValue, without building the decoded tree. It reports false for a
+// reply whose bytes it cannot promise to be the same, and the caller decodes it:
+//   - one that is not a single JSON object or array. The first byte tells a protobuf
+//     payload apart before anything is allocated for it;
+//   - one with a member name twice in an object, or with invalid UTF-8 or half a
+//     surrogate pair: the decode keeps the last member and writes U+FFFD, and jsontext
+//     refuses all three;
+//   - one that holds a character outside the Basic Multilingual Plane, an emoji for
+//     one: jsontext orders names by their UTF-16 units and json.Marshal by their UTF-8
+//     bytes, and the two orders differ only for such characters;
+//   - one nested deeper than canonicalReplyFormMaxDepth, which this would write slower.
+func canonicalReplyForm(data []byte) ([]byte, bool) {
+	trimmed := bytes.TrimLeft(data, " \t\r\n")
+	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') || nestsDeeperThan(trimmed, canonicalReplyFormMaxDepth) {
+		return nil, false
+	}
+	// json.Marshal escapes <, >, & and U+2028/U+2029, so the two escape options are part of the form.
+	canonical, err := jsontext.AppendFormat(make([]byte, 0, len(trimmed)), trimmed,
+		jsontext.ReorderRawObjects(true), jsontext.EscapeForHTML(true), jsontext.EscapeForJS(true))
+	if err != nil {
+		return nil, false
+	}
+	// 0xF0 to 0xF4 are the bytes that start a four-byte UTF-8 character, and canonical is valid UTF-8.
+	for lead := byte(0xF0); lead <= 0xF4; lead++ {
+		if bytes.IndexByte(canonical, lead) >= 0 {
+			return nil, false
+		}
+	}
+	return canonical, true
 }
 
 // responseContentHash is the single content-hash rule for every cross-validation comparison:
@@ -1023,7 +1102,7 @@ func (rp *RelayProcessor) handleResponse(response *RelayResponse) {
 	// with data; only successful replies are counted toward quorum below (empty/nil replies stay zero).
 	//
 	// Gated on CrossValidation mode: the hash is only consumed by the CV quorum/header path, so canonicalizing
-	// (decode + re-marshal of a potentially large body) for Stateless/Stateful traffic would be wasted work.
+	// a potentially large body for Stateless/Stateful traffic would be wasted work.
 	// The winner path in responsesCrossValidation recomputes on a zero hash, so a missed cache stays correct.
 	if rp.selection == CrossValidation && response != nil && response.RelayResult.GetReply() != nil && len(response.RelayResult.GetReply().GetData()) > 0 {
 		// Canonicalize before hashing so semantically-identical responses that

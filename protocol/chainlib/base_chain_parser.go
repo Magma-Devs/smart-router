@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -162,8 +163,13 @@ func (bcp *BaseChainParser) HandleHeaders(metadata []pairingtypes.Metadata, apiC
 		if headerDirective.Kind == headersDirection || headerDirective.Kind == spectypes.Header_pass_both {
 			retMetadata = append(retMetadata, header)
 			if headerDirective.FunctionTag == spectypes.FUNCTION_TAG_SET_LATEST_IN_METADATA {
-				// this header sets the latest requested block
+				// This header names the block the request asks for. A height of 0 names none: the
+				// node answers from its latest block, as it does without the header, so the request
+				// is read as one without it (MAG-6712).
 				overwriteRequestedBlock = header.Value
+				if height, err := strconv.ParseInt(header.Value, 10, 64); err == nil && height == 0 {
+					overwriteRequestedBlock = ""
+				}
 			}
 		}
 	}
@@ -522,7 +528,9 @@ func (bcp *BaseChainParser) ExtensionParsing(addon string, parsedMessageArg *bas
 		}
 		parsedMessageArg.OverrideExtensions(extensionInfo.AdditionalExtensions, &bcp.extensionParser)
 	}
-	if extensionInfo.RouterExtensions != nil {
+	// An override says what the request takes, so the router adds nothing to it: a request with
+	// router-extension: none keeps none (MAG-6713).
+	if extensionInfo.RouterExtensions != nil && extensionInfo.ExtensionOverride == nil {
 		parsedMessageArg.addRouterExtensions(extensionInfo.RouterExtensions, &bcp.extensionParser)
 	}
 }
@@ -928,6 +936,30 @@ func addDisabledCollectionApis(serverApis map[ApiKey]ApiContainer, apiCollection
 	}
 }
 
+// dropDisabledSingleSegmentTwins removes a disabled REST api whose name is an enabled one's but for
+// {name} where the enabled one has {name=**}. addServerApi keeps the enabled one of two apis on one
+// key, and these two shared a key while {name=**} read as a single segment. They are two keys now
+// (MAG-6218), and left in, the disabled one would win every one-segment path as the more specific
+// name: Cosmos SDK 0.50 disables /ibc/apps/transfer/v1/denom_traces/{hash} beside the
+// /ibc/apps/transfer/v1/denom_traces/{hash=**} it serves, so its chains would refuse
+// /denom_traces/<hash>, which their nodes answer.
+//
+// The other way round needs nothing: a disabled {name=**} beside an enabled {name} is refused only for
+// the paths {name} does not cover.
+func dropDisabledSingleSegmentTwins(serverApis map[ApiKey]ApiContainer) {
+	for apiKey, apiCont := range serverApis {
+		// A container with no matcher is dropped by matchSpecApiByName; skip it here rather than panic.
+		if !apiCont.api.Enabled || apiCont.restMatcher == nil || apiCont.restMatcher.multiSegment == 0 {
+			continue
+		}
+		twinKey := apiKey
+		twinKey.Name = restApiNameToRegex(strings.ReplaceAll(apiCont.api.Name, restMultiSegmentSuffix, "}"))
+		if twin, ok := serverApis[twinKey]; ok && !twin.api.Enabled {
+			delete(serverApis, twinKey)
+		}
+	}
+}
+
 func getServiceApis(
 	spec spectypes.Spec,
 	rpcInterface string,
@@ -1085,6 +1117,9 @@ func getServiceApis(
 		for _, apiCollection := range disabledCollections {
 			addDisabledCollectionApis(serverApis, apiCollection, rpcInterface)
 		}
+		if rpcInterface == spectypes.APIInterfaceRest {
+			dropDisabledSingleSegmentTwins(serverApis)
+		}
 	}
 	markPathsServingRoot(retInternalPaths, baseApis, subscriptionApis)
 	for _, name := range spectypes.TakeUnknownSeverities() {
@@ -1154,24 +1189,54 @@ func (bcp *BaseChainParser) ExtensionsParser() *extensionslib.ExtensionParser {
 	return &bcp.extensionParser
 }
 
-// restPlaceholderRegex finds the {placeholder} segments of a REST spec api name, and the
-// two patterns each one compiles into: an inner segment must not be empty, a trailing one may.
+// restPlaceholderRegex finds the {placeholder} segments of a REST spec api name.
 var restPlaceholderRegex = regexp.MustCompile(`{[^}]+}`)
 
+// The patterns a placeholder compiles into (restApiNameToRegex): an inner one, with a slash after it,
+// must not be empty; a trailing one may.
+//
+// {name} is one path segment. {name=**} is one or more, slashes included, as grpc-gateway reads it: an
+// IBC denom is itself a path (transfer/channel-0/uatom), so a node serves
+// /ibc/apps/transfer/v1/denom_traces/transfer/channel-0/uatom on /denom_traces/{hash=**} (MAG-6218).
+//
+// A multi-segment pattern never ends on a slash. A path with a trailing slash reaches it as it reaches
+// a single-segment one, through the slash-insensitive match, so it cannot claim an exact match that
+// would outrank a more specific sibling.
 const (
-	restSegmentPattern = `[^\/\s]+`
-	restTailPattern    = `[^\/\s]*`
+	restSegmentPattern      = `[^\/\s]+`
+	restTailPattern         = `[^\/\s]*`
+	restMultiSegmentPattern = `[^\/\s](?:\S*[^\/\s])?`
+	restMultiTailPattern    = `(?:` + restMultiSegmentPattern + `)?`
+
+	// restMultiSegmentSuffix ends a placeholder that spans path segments.
+	restMultiSegmentSuffix = "=**}"
 )
 
-// restApiNameToRegex turns a REST spec api name into the pattern stored on its ApiKey:
-// each {placeholder} becomes a single path segment, everything else is literal. A trailing
-// placeholder may match empty, an inner one may not.
+// restApiNameToRegex turns a REST spec api name into the pattern stored on its ApiKey: each
+// {placeholder} becomes a single path segment, each {placeholder=**} one or more, and everything else
+// is literal. A trailing placeholder may match empty, an inner one may not.
 func restApiNameToRegex(apiName string) string {
-	processedName := string(restPlaceholderRegex.ReplaceAll([]byte(apiName), []byte("replace-me-with-regex")))
-	processedName = regexp.QuoteMeta(processedName)
-	processedName = strings.ReplaceAll(processedName, "replace-me-with-regex/", restSegmentPattern+"/")
-	processedName = strings.ReplaceAll(processedName, "replace-me-with-regex", restTailPattern)
-	return processedName
+	var pattern strings.Builder
+	literalStart := 0
+	for _, placeholder := range restPlaceholderRegex.FindAllStringIndex(apiName, -1) {
+		start, end := placeholder[0], placeholder[1]
+		pattern.WriteString(regexp.QuoteMeta(apiName[literalStart:start]))
+		literalStart = end
+		inner := strings.HasPrefix(apiName[end:], "/")
+		multiSegment := strings.HasSuffix(apiName[start:end], restMultiSegmentSuffix)
+		switch {
+		case multiSegment && inner:
+			pattern.WriteString(restMultiSegmentPattern)
+		case multiSegment:
+			pattern.WriteString(restMultiTailPattern)
+		case inner:
+			pattern.WriteString(restSegmentPattern)
+		default:
+			pattern.WriteString(restTailPattern)
+		}
+	}
+	pattern.WriteString(regexp.QuoteMeta(apiName[literalStart:]))
+	return pattern.String()
 }
 
 // trimOptionalTrailingSlash drops one trailing slash, leaving a bare "/" untouched —
@@ -1211,8 +1276,9 @@ type restApiMatcher struct {
 	name         string
 	pattern      *regexp.Regexp // ^name$
 	trimmed      *regexp.Regexp // ^name without its trailing slash$, or pattern when it has none
-	placeholders int            // {…} segments in the spec name — fewer is more specific
-	literalLen   int            // characters outside those segments — longer is more specific
+	multiSegment int            // {…=**} placeholders in the spec name — fewer is more specific
+	placeholders int            // {…} placeholders in the spec name, {…=**} included — fewer is more specific
+	literalLen   int            // characters outside those placeholders — longer is more specific
 }
 
 // buildRestApiMatcher compiles the patterns for one REST spec api name.
@@ -1230,14 +1296,20 @@ func buildRestApiMatcher(apiName, apiPattern string) (*restApiMatcher, error) {
 	}
 	// Ranked off the compiled pattern rather than the spec name: a serverApis map built by
 	// hand carries only the pattern, and ranking both the same way keeps the two paths from
-	// disagreeing.
-	literal := strings.ReplaceAll(apiPattern, restSegmentPattern, "")
-	literal = strings.ReplaceAll(literal, restTailPattern, "")
+	// disagreeing. The trailing multi-segment pattern goes first, since it holds the inner one;
+	// neither holds a single-segment pattern.
+	multiSegment := strings.Count(apiPattern, restMultiSegmentPattern)
+	placeholders := multiSegment + strings.Count(apiPattern, restSegmentPattern) + strings.Count(apiPattern, restTailPattern)
+	literal := apiPattern
+	for _, placeholder := range []string{restMultiTailPattern, restMultiSegmentPattern, restSegmentPattern, restTailPattern} {
+		literal = strings.ReplaceAll(literal, placeholder, "")
+	}
 	return &restApiMatcher{
 		name:         apiName,
 		pattern:      pattern,
 		trimmed:      trimmed,
-		placeholders: strings.Count(apiPattern, restSegmentPattern) + strings.Count(apiPattern, restTailPattern),
+		multiSegment: multiSegment,
+		placeholders: placeholders,
 		literalLen:   len(literal),
 	}, nil
 }
@@ -1248,7 +1320,10 @@ func buildRestApiMatcher(apiName, apiPattern string) (*restApiMatcher, error) {
 // can never re-route a request that resolves today. Beyond that the most specific name
 // wins: a literal segment describes a path better than a {placeholder} that happens to
 // swallow it, which is what keeps ARWEAVE /info on the 10-CU /info instead of the 20-CU
-// /{id}.
+// /{id}. For the same reason a {placeholder=**} comes after any name that fits the path
+// without one: it covers every path under its prefix, so TSC's
+// /cosmos/bank/v1beta1/denoms_metadata/{denom} keeps a one-segment denom from its sibling
+// /cosmos/bank/v1beta1/denoms_metadata/{denom=**}.
 //
 // Two distinct names can still rank equal: /a/{x}/c and /a/b/{y} both cover /a/b/c with one
 // placeholder and five literal characters, and they compile to different patterns, so they
@@ -1264,6 +1339,9 @@ func buildRestApiMatcher(apiName, apiPattern string) (*restApiMatcher, error) {
 func (m *restApiMatcher) moreSpecificThan(exact bool, other *restApiMatcher, otherExact bool) bool {
 	if exact != otherExact {
 		return exact
+	}
+	if m.multiSegment != other.multiSegment {
+		return m.multiSegment < other.multiSegment
 	}
 	if m.placeholders != other.placeholders {
 		return m.placeholders < other.placeholders

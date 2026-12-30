@@ -8,8 +8,7 @@ import (
 	"syscall"
 	"time"
 
-	fasthttpws "github.com/fasthttp/websocket"
-	"github.com/gofiber/websocket/v2"
+	"github.com/fasthttp/websocket"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/utils"
 	zerolog "github.com/rs/zerolog"
@@ -118,7 +117,7 @@ func connectionCloseOf(readLoopEnded bool, readErr error, routerClosed *routerCl
 	if shuttingDown {
 		return connectionCloseShutdown, websocket.CloseGoingAway
 	}
-	var closeErr *fasthttpws.CloseError
+	var closeErr *websocket.CloseError
 	if errors.As(readErr, &closeErr) {
 		return connectionCloseClient, closeErr.Code
 	}
