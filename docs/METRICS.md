@@ -325,9 +325,14 @@ other requests on its own behalf, and they are not in it:
 > borrows a fresh observation from another pod instead of polling, so an endpoint is polled about
 > once per interval fleet-wide rather than once per pod. A pod never borrows its own observation,
 > and the gate's skip budget still forces a local poll every few ticks, so the tracker's request
-> count never drops to zero on a live endpoint. On a multi-replica deployment, `peer` skips
-> climbing while `rpc_endpoint_internal_operations_total{operation="latest_block"}` flattens is the
-> feature working.
+> count never drops to zero on a live endpoint. For a url that is out of rotation
+> (`rpc_endpoint_url_out_of_rotation`) neither `relay` nor `peer` replaces a poll, because the
+> polls of this pod are what bring it back. Idle mode, a parked backup's heartbeat, a rate-limit
+> hold-off and the wait after a failed poll still apply to it. The exception is a url out for
+> `verification-inconclusive` alone: no poll brings that one back, so its polls are replaced as in
+> rotation. The router reads which urls are out once per probe cycle. On a multi-replica deployment,
+> `peer` skips climbing while `rpc_endpoint_internal_operations_total{operation="latest_block"}`
+> flattens is the feature working.
 >
 > `source="idle"` is idle mode (`--chain-tracker-idle-after`): the chain served no client request
 > for the idle window, so nobody would read the poll's answer and every tick is skipped — this one
