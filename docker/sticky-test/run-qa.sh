@@ -61,22 +61,41 @@ else
 fi
 
 echo
-echo "=== AN UPSTREAM GOES DOWN ==="
-run claims-before-outage
+# outage SCENARIO UPSTREAM...: stop the upstreams' nodes, run the scenario, and bring them back.
+outage() {
+  local scenario="$1"; shift
+  local nodes=("${@/#upstream-/node-}")
+  "${COMPOSE[@]}" stop "${nodes[@]}" >/dev/null 2>&1
+  STICKY_QA_GONE="$(IFS=,; echo "$*")" run "$scenario"
+  "${COMPOSE[@]}" start "${nodes[@]}" >/dev/null 2>&1
+  # Each replica learns that a node is back from its own next health poll, which backs off while the
+  # node is down. Restarted replicas start from the same view, as the next check needs.
+  "${COMPOSE[@]}" restart router-a router-b router-c >/dev/null 2>&1
+  sleep 15
+}
+
 # The upstream most of the recorded sessions are claimed to, so the check always has some to move;
 # upstream-primary-2 when any is on it, because it lists its node several times (plain, debug, trace).
-GONE="$(python3 -c 'import collections, json, os
+most_claimed() {
+  python3 -c 'import collections, json, os
 claims = json.load(open(os.environ["STICKY_QA_STATE"]))
 several = "upstream-primary-2"
-print(several if several in claims.values() else collections.Counter(claims.values()).most_common(1)[0][0])')"
-NODE="node-${GONE#upstream-}"
-"${COMPOSE[@]}" stop "$NODE" >/dev/null 2>&1
-STICKY_QA_GONE="$GONE" run sessions-move
-"${COMPOSE[@]}" start "$NODE" >/dev/null 2>&1
-# Each replica learns that the node is back from its own next health poll, which backs off while the
-# node is down. Restarted replicas start from the same view, as the next check needs.
-"${COMPOSE[@]}" restart router-a router-b router-c >/dev/null 2>&1
-sleep 15
+print(several if several in claims.values() else collections.Counter(claims.values()).most_common(1)[0][0])'
+}
+
+echo "=== AN UPSTREAM GOES DOWN ==="
+run claims-before-outage
+outage sessions-move "$(most_claimed)"
+
+echo
+echo "=== AN UPSTREAM GOES DOWN WHILE ITS SESSIONS ARE QUIET, AND THEY READ LATEST ==="
+run claims-before-outage
+outage sessions-move-latest "$(most_claimed)"
+
+echo
+echo "=== EVERY PRIMARY GOES DOWN ==="
+run claims-before-outage
+outage backup-serves upstream-primary-0 upstream-primary-1 upstream-primary-2
 
 echo
 echo "=== EVERY PROVIDER IS REPLACED (blue/green node swap) ==="

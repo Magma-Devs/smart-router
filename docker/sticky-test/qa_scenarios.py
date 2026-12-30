@@ -120,7 +120,10 @@ def tip():
 
 
 def fetch_block(number, sticky=None, select=None, request_id=1):
-    return rpc("eth_getBlockByNumber", [hex(number), False], sticky=sticky, select=select, request_id=request_id)
+    """number may be a tag. The router refuses a read of latest, and not one of an old block, whose
+    upstream is too far behind the tip."""
+    block = number if isinstance(number, str) else hex(number)
+    return rpc("eth_getBlockByNumber", [block, False], sticky=sticky, select=select, request_id=request_id)
 
 
 def tally(replies):
@@ -438,39 +441,55 @@ def s_claims_before_outage():
     ])
 
 
-def s_sessions_move(limit=180):
-    """Sessions on an upstream that is down, or gone from the config, move to another (MAG-6881).
-
-    STICKY_QA_GONE names the upstreams run-qa.sh took away. A session claimed to one of them must be
-    served, by one other upstream, whichever replica is asked. A session claimed elsewhere must not
-    move.
-
-    A replica finds an upstream down from three failed requests in a row and a failed health check,
-    so the check first waits, up to limit seconds, for nine served rounds in a row (three per replica).
-    """
+def stranded_sessions():
+    """The upstreams run-qa.sh took away (STICKY_QA_GONE), the recorded claims, and the sessions of them
+    that were on one of those upstreams."""
     gone = set(filter(None, os.environ.get("STICKY_QA_GONE", "").split(",")))
     try:
         with open(STATE) as state:
             claims = json.load(state)
     except (OSError, ValueError):
         claims = {}
-    stranded = [sticky for sticky, upstream in claims.items() if upstream in gone]
-    if not stranded:
-        return report("Sessions leave an upstream that went away", False, [
-            f"no recorded session is claimed to {sorted(gone)}: run claims-before-outage first and set STICKY_QA_GONE"])
-    h = tip()
+    return gone, claims, [sticky for sticky, upstream in claims.items() if upstream in gone]
+
+
+def wait_until_served(sessions, block, limit):
+    """Ask for block on every session until nine rounds in a row are served (three per replica), for up
+    to limit seconds. Returns how long that took and how many rounds had a refusal."""
     started, refused, in_a_row = time.time(), 0, 0
     while in_a_row < 3 * REPLICAS and time.time() - started < limit:
-        if all(fetch_block(h - 300, sticky=sticky).ok for sticky in stranded):
+        if all(fetch_block(block, sticky=sticky).ok for sticky in sessions):
             in_a_row += 1
         else:
             refused, in_a_row = refused + 1, 0
             time.sleep(0.5)
-    waited = time.time() - started
+    return time.time() - started, refused
+
+
+def s_sessions_move(latest=False):
+    """Sessions on an upstream that is down, or gone from the config, move to another (MAG-6881).
+
+    A session claimed to an upstream in STICKY_QA_GONE must be served, by one other upstream, whichever
+    replica is asked. A session claimed elsewhere must not move.
+
+    A replica finds an upstream down from three failed requests in a row and a failed health check, so
+    the check first waits for the sessions to be served again. With latest, the sessions send nothing
+    until the upstream is too far behind the tip to be asked for latest, and then ask for nothing else:
+    no request of theirs reaches it, and the replica counts the ones it refuses. It does that once the
+    upstream has been silent for 10 of the chain's block times, 130 s on Ethereum.
+    """
+    gone, claims, stranded = stranded_sessions()
+    if not stranded:
+        return report("Sessions leave an upstream that went away", False, [
+            f"no recorded session is claimed to {sorted(gone)}: run claims-before-outage first and set STICKY_QA_GONE"])
+    h = tip()
+    if latest:
+        time.sleep(20)
+    waited, refused = wait_until_served(stranded, "latest" if latest else h - 300, 240 if latest else 180)
 
     wrong, lines, everything = 0, [], []
     for sticky, before in claims.items():
-        replies = [fetch_block(h - 301 - i, sticky=sticky, request_id=i) for i in range(9)]
+        replies = [fetch_block("latest" if latest else h - 301 - i, sticky=sticky, request_id=i) for i in range(9)]
         servers, _, _ = tally(replies)
         if before in gone:
             wrong += len(servers) != 1 or bool(set(servers) & gone)
@@ -484,6 +503,29 @@ def s_sessions_move(limit=180):
         f"served again on every replica after {waited:.1f}s, {refused} refused rounds",
         *lines,
         f"sessions in the wrong place: {wrong} (must be 0)",
+        *anomalies(cached, failed),
+    ])
+
+
+def s_sessions_move_reading_latest():
+    return s_sessions_move(latest=True)
+
+
+def s_backup_serves():
+    """With every primary down there is no upstream to move a session to, and backup serves it (MAG-6881).
+
+    A session is not claimed to a backup, so its requests may go to either one."""
+    gone, claims, stranded = stranded_sessions()
+    h = tip()
+    waited, refused = wait_until_served(claims, h - 300, 180)
+    replies = [fetch_block(h - 301 - i, sticky=sticky, request_id=i) for sticky in claims for i in range(9)]
+    servers, cached, failed = tally(replies)
+    ok = bool(claims) and len(stranded) == len(claims) and bool(servers) and not cached and not failed
+    ok = ok and all(server.startswith("upstream-backup-") for server in servers)
+    return report("Backup serves the sessions while every primary is down", ok, [
+        f"down: {', '.join(sorted(gone))}; {len(stranded)} of {len(claims)} sessions were on one of them",
+        f"served again on every replica after {waited:.1f}s, {refused} refused rounds",
+        f"{len(replies)} requests, answered by {dict(servers)}",
         *anomalies(cached, failed),
     ])
 
@@ -537,6 +579,8 @@ SCENARIOS = {
     "restarted-pod": s_restarted_pod_adopts,
     "claims-before-outage": s_claims_before_outage,
     "sessions-move": s_sessions_move,
+    "sessions-move-latest": s_sessions_move_reading_latest,
+    "backup-serves": s_backup_serves,
     "cache-down": s_cache_down_fails_closed,
     "cache-recovered": s_cache_recovers,
 }

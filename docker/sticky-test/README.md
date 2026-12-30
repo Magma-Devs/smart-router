@@ -161,7 +161,7 @@ Theory predicts roughly a third of unpinned rounds should fail with heads at H, 
 # Production-readiness scenarios (`run-qa.sh`)
 
 ```bash
-docker/sticky-test/run-qa.sh                          # 12 checks, ~9 min
+docker/sticky-test/run-qa.sh                          # 16 checks, ~14 min
 STICKY_SHARED_STATE=false docker/sticky-test/run-qa.sh # negative control: all but select-provider MUST fail
 ```
 
@@ -178,6 +178,8 @@ registry stopped and started again.
 | Claims hold before a restart | each id stays on one upstream across all 3 replicas; records the claims | yes |
 | A replica restarts | the restarted pod, its table empty, adopts the claims made before the restart | yes |
 | An upstream goes down | its sessions move to one other upstream each, the same on every replica, and no other session moves | yes |
+| An upstream goes down while its sessions are quiet | the same for sessions that only read `latest`, which the router stops sending to a node that far behind | yes |
+| Every primary goes down | backup serves the sessions | yes |
 | Every provider is replaced | sessions claimed to the old providers are served by the new ones | yes |
 | Registry unreachable | sticky fails closed; traffic without the header is unaffected | yes |
 | Registry restored | sticky works again | yes |
