@@ -1850,7 +1850,7 @@ func buildDebugMux(deps debugMuxDeps) *http.ServeMux {
 	// array of self-describing records (ChainID + ApiInterface). SharedSticky says whether the fleet-wide
 	// claim registry is wired (--shared-state with a cache backend that holds claims), and
 	// SharedStickyReason says why when it is not: never requested, or requested and refused by the backend.
-	// Outcomes holds the seven counts smartrouter_csm_sticky_claims_total carries, cumulative since the
+	// Outcomes holds the nine counts smartrouter_csm_sticky_claims_total carries, cumulative since the
 	// process started, every outcome present. The counts are this process's alone: PodID names the process
 	// that answered (endpointstate.LocalPodID: the host name and a per-process suffix), and the debug
 	// Service balances across a router's pods, so a reader pins one pod (a port-forward) or compares two
@@ -1859,8 +1859,8 @@ func buildDebugMux(deps debugMuxDeps) *http.ServeMux {
 	// peer's; a pod that dropped its local copy of its own claim (invalidated) reads it back as adopted
 	// too, and the registry does not say whose claim it holds, so the two cannot be split here.
 	// /debug/reset-all is not such a case: it clears this pod's local pins and flushes the shared claims
-	// with them (one cache backs both), so the next request re-claims (claimed), while peers keep their
-	// confirmed local pins and keep serving the old upstream from local_hit until those pins age out.
+	// with them (one cache backs both), so the next request re-claims (claimed), while peers keep serving
+	// the old upstream from local_hit until their next read of the registry, within 5 s.
 	// That reset drops the pins through Clear(), so invalidated does not move on it. Without the registry
 	// every count stays 0, so SharedSticky is what tells "off" from "never fired". Read-only; nil-router
 	// safe.
