@@ -33,6 +33,8 @@ type Envelope struct {
 	// legacy writers) so readers can re-apply status-based eligibility rules.
 	StatusCode   int
 	IsCompressed bool
+	// WrittenAt is RelayCacheSet.WrittenAt, zero when the writer gave none.
+	WrittenAt int64
 }
 
 func (cv *Envelope) ToCacheReply() *relaytypes.CacheRelayReply {
@@ -51,6 +53,7 @@ func (cv *Envelope) ToCacheReply() *relaytypes.CacheRelayReply {
 		SeenBlock:        cv.SeenBlock,
 		IsNodeError:      cv.IsNodeError,
 		StatusCode:       cv.StatusCode,
+		WrittenAt:        cv.WrittenAt,
 	}
 }
 

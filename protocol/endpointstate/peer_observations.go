@@ -45,6 +45,10 @@ import (
 //   - No reading replaces a poll of a url that is out of rotation until polls return it
 //     (ReviewRotation): a skipped cycle would be a whole interval without one.
 //
+// Where the gate's window is wider than a block time (GateFullInterval) one more holds: a peer
+// reading must be above the block this pod holds (aboveStoredTip), so a stuck node is polled by every
+// pod.
+//
 // With self-exclusion, N pods on one endpoint converge to one real poll per interval plus each
 // pod's forced poll every (skip budget + 1) cycles.
 
@@ -254,6 +258,18 @@ func (m *EndpointMonitor) localPollHealthy(endpointURL string) bool {
 	return ok && o.ConsecutivePollFailures == 0
 }
 
+// aboveStoredTip reports whether block is higher than the tip this pod holds for the endpoint.
+func (m *EndpointMonitor) aboveStoredTip(endpointURL string, block int64) bool {
+	tip, ok := endpointtip.Default().Get(m.tipKey(endpointURL))
+	return !ok || block > tip.Block
+}
+
+// gateWiderThanABlock reports whether a reading older than a block time can replace a poll
+// (GateFullInterval, where the poll interval is longer than the block time).
+func (m *EndpointMonitor) gateWiderThanABlock() bool {
+	return m.relayGateFreshness > m.averageBlockTime
+}
+
 // ReviewRotation records the urls that are out of rotation until this pod's own polls return them,
 // from every endpoint of the pairing. The router calls it on each probe cycle, after the steps that
 // return a url to rotation or take it out.
@@ -297,9 +313,17 @@ func (m *EndpointMonitor) IsOutOfRotation(endpointURL string) bool {
 // freshPeerTip is the peer half of the traffic gate. It reports true — and adopts the peer's
 // block into this endpoint's tip under SourcePeer — only when this pod's own last poll of the
 // endpoint succeeded, the url is in rotation (ReviewRotation), a live observation exists, it was
-// published by ANOTHER pod, and it is younger than the gate freshness window (the same "~one block
-// of staleness" horizon the relay gate uses). Any error or miss means "poll locally". gen is the
-// tracker's observation generation (see recordPollObservation).
+// published by ANOTHER pod, and it is inside the gate's window (relayGateFreshness, shared with the
+// relay gate). Any error or miss means "poll locally". gen is the tracker's observation generation
+// (see recordPollObservation).
+//
+// Where the window is wider than a block time (GateFullInterval), the reading must also be above the
+// block this pod holds. Polls are then further apart than the blocks the spec declares, so an endpoint
+// that keeps up has a higher block at most cycles; on a chain whose blocks come less often than its
+// polls the rule leaves little to borrow. A peer reading is no stall evidence (recordPeerObservation):
+// borrowing the same block again and again would hide a stuck node from this pod's head-stall rule. The
+// rule holds at any age, because pods whose cycles run close together exchange readings younger than a
+// block time.
 func (m *EndpointMonitor) freshPeerTip(endpointURL string, gen uint64, now time.Time) (int64, bool) {
 	if m.peerObservations == nil {
 		return 0, false
@@ -327,6 +351,9 @@ func (m *EndpointMonitor) freshPeerTip(endpointURL string, gen uint64, now time.
 		return 0, false
 	}
 	if !found || block <= 0 || podID == m.podID || age > m.relayGateFreshness {
+		return 0, false
+	}
+	if m.gateWiderThanABlock() && !m.aboveStoredTip(endpointURL, block) {
 		return 0, false
 	}
 	m.recordPeerObservation(endpointURL, gen, block, now.Add(-age))

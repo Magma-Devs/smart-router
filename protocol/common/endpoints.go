@@ -908,6 +908,10 @@ type RelayResult struct {
 	// AttemptLatency is how long the upstream attempt behind this result took; zero when no
 	// upstream was asked (a cache hit, a result the router built itself).
 	AttemptLatency time.Duration
+	// WindowOutlastsBudget — the attempt behind this result had an attempt window that ran past the
+	// end of the request's budget, so a cut at the budget's end came before it was silent through its
+	// whole window and does not count against it (MAG-6428). False when no window or budget is known.
+	WindowOutlastsBudget bool
 	// TipBlock is the chain head this reply reported, when it answers a request for the chain's
 	// latest block (the block number, the latest block, a Solana context slot); zero when the reply
 	// reports none: a historical block, a cache hit, a result the router built itself. relay_end and

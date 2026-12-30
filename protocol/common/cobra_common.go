@@ -198,8 +198,8 @@ const (
 	// request: the series that say why a lookup was skipped, what a lookup found by kind of key,
 	// which requests another spelling of the same call would share a key with, what was written
 	// and why a reply was not, the bytes and lifetimes of the entries a RESP backend stores, and
-	// relay_end's cache object. Off by default: it costs up to 96 series per (chain, interface,
-	// method) a pod serves and up to 191 bytes on each relay_end line.
+	// relay_end's cache object. Off by default: it costs up to 112 series per (chain, interface,
+	// method) a pod serves, 14 per (chain, interface) and up to 191 bytes on each relay_end line.
 	AdditionalCacheMetricsFlagName = "additional-cache-metrics"
 	// CacheLatestBlockShareFlagName is the share of the chain's average block time an answer
 	// about the newest block is kept for, between 0 and 1. Off by default (0): such an answer

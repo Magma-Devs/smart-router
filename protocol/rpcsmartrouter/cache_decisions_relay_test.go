@@ -36,10 +36,11 @@ const (
 	decisionBlock   = `{"jsonrpc":"2.0","id":1,"result":{"number":"0x64","hash":"0x88e96d4537bea4d9c05d12549907b32561d3bf31f45aae734cdc119f13406cb6"}}`
 )
 
-// cacheDecisionFamilies are the six counters of what the cache step decided.
+// cacheDecisionFamilies are the seven counters of what the cache step decided.
 var cacheDecisionFamilies = []string{
 	"smartrouter_cache_lookup_bypassed_total", "smartrouter_cache_lookup_results_total", "smartrouter_cache_misses_in_flight_total",
 	"smartrouter_cache_writes_total", "smartrouter_cache_write_skipped_total", "smartrouter_cache_lookup_spellings_total",
+	"smartrouter_cache_hold_replay_total",
 }
 
 // ethNode answers each JSON-RPC method with the reply given for it, a balance otherwise, after
@@ -191,6 +192,9 @@ func TestCacheDecisions_ByKeyKindOnTheRespBackend(t *testing.T) {
 		require.Len(t, key, 16, step.name)
 		keys[step.name] = key
 		delete(object, "key")
+		_, hasAge := object["age_ms"]
+		require.Equal(t, step.want["lookup"] == "hit", hasAge, "%s: a hit says how old its entry is", step.name)
+		delete(object, "age_ms")
 		require.Equal(t, step.want, object, step.name)
 	}
 	require.Equal(t, keys["the newest block"], keys["the newest block again"], "one request, one fingerprint, so a repeat is found by it")
@@ -236,17 +240,21 @@ func TestCacheDecisions_ByKeyKindOnTheRespBackend(t *testing.T) {
 	require.Empty(t, read(t, "smartrouter_cache_lookup_bypassed_total", nil))
 	require.Empty(t, read(t, "smartrouter_cache_misses_in_flight_total", nil))
 
+	// The hold replay counts once the write has returned.
+	require.Eventually(t, func() bool {
+		return counterSum(t, read, "smartrouter_cache_hold_replay_total", map[string]string{"result": "asked"}) == 3
+	}, 3*time.Second, 5*time.Millisecond)
 	// docs/METRICS.md states this count as what six requests over every kind of key leave.
 	series := 0
 	for _, family := range cacheDecisionFamilies {
 		series += len(read(t, family, nil))
 	}
-	require.Equal(t, 11, series)
+	require.Equal(t, 14, series)
 }
 
 // A router started without --additional-cache-metrics caches as one started with it does and
 // records none of it: no cache object on relay_end, nothing on the result, no request held as in
-// flight, none of the five families. Of the write skips it counts the reply over the cap alone.
+// flight, none of the families the flag adds. Of the write skips it counts the reply over the cap alone.
 func TestCacheDecisions_WithoutTheFlag(t *testing.T) {
 	rand.InitRandomSeed()
 	cache, valkey := valkeyCacheForTest(t)

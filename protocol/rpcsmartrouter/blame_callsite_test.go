@@ -26,10 +26,22 @@ import (
 // risk is which of them the dispatcher picks. Getting it wrong in one direction forgives an endpoint
 // that hung; in the other it reintroduces MAG-2648, blaming every healthy endpoint that merely lost
 // a race. Both versions passed every test that existed at the time.
+//
+// The dispatch can carry the request's clock, as the relay loop sets it (withRequestClock): when the
+// budget ends and when the attempt's window starts. A budget cut counts against the attempt only when
+// its whole window lay within the budget, so one sent after the end keeps the exemption (MAG-6428).
+// The session release, endpoint health and the protocol-error count all read the attempt the same
+// way.
 func TestBlameAtCallSite(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		stopReason string
+		// budgetEnds, when set, is the end of the budget the dispatch carries, read just before the
+		// attempt is sent, whose window starts then. Nil carries no clock.
+		budgetEnds func() time.Time
+		// askedEarly starts the attempt's window an hour before the budget's end instead: the state
+		// machine asked for it a whole window before then, and its dispatch took that long.
+		askedEarly bool
 		wantBlamed bool
 		why        string
 	}{
@@ -38,6 +50,28 @@ func TestBlameAtCallSite(t *testing.T) {
 			stopReason: relaycore.StopReasonProcessingTimeout,
 			wantBlamed: true,
 			why:        "it was given every second the request had and produced nothing — a hang",
+		},
+		{
+			name:       "budget expired, the attempt sent while the budget remained",
+			stopReason: relaycore.StopReasonProcessingTimeout,
+			budgetEnds: func() time.Time { return time.Now().Add(time.Hour) },
+			wantBlamed: true,
+			why:        "sent within the budget and still silent when it ran out: a hang, as when the dispatch carries no end",
+		},
+		{
+			name:       "budget expired, the attempt sent after it had ended",
+			stopReason: relaycore.StopReasonProcessingTimeout,
+			budgetEnds: func() time.Time { return time.Now().Add(-time.Millisecond) },
+			wantBlamed: false,
+			why:        "MAG-6428: an attempt sent once the budget had ended was never out within it, so its window runs past the budget and the cut proves nothing about the endpoint",
+		},
+		{
+			name:       "budget expired, the attempt sent after it had ended, asked for a whole window before",
+			stopReason: relaycore.StopReasonProcessingTimeout,
+			budgetEnds: func() time.Time { return time.Now().Add(-time.Millisecond) },
+			askedEarly: true,
+			wantBlamed: false,
+			why:        "MAG-6428: its window lay inside the budget, but it went out after the budget had ended, so it was never out within it",
 		},
 		{
 			name:       "another endpoint answered first",
@@ -118,9 +152,18 @@ func TestBlameAtCallSite(t *testing.T) {
 				sessionManager: routersession.NewSessionManager(rpcEndpoint,
 					provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "COSMOSHUB"),
 					nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage()),
+				relayErrors: relaycore.NewRelayErrorTally(),
 			}
 
-			relayCtx, cancelRelay := context.WithCancel(ctx)
+			dispatchCtx := ctx
+			if tc.budgetEnds != nil {
+				ends, starts := tc.budgetEnds(), time.Now()
+				if tc.askedEarly {
+					starts = ends.Add(-time.Hour)
+				}
+				dispatchCtx = withRequestClock(ctx, relaycore.RelayStateSendInstructions{BudgetEnds: ends, WindowStarts: starts})
+			}
+			relayCtx, cancelRelay := context.WithCancel(dispatchCtx)
 			require.NoError(t, rpcss.sendRelayToDirectEndpoints(relayCtx, sessions, protocolMsg, relayProcessor, nil, nil, common.CacheLookupReport{}))
 
 			// Cancel the way the request does when it unwinds, then let the goroutine release.
@@ -134,6 +177,9 @@ func TestBlameAtCallSite(t *testing.T) {
 			// ConsecutiveErrors is what the blamed path appends and the forgiven path does not.
 			blamed := len(session.ConsecutiveErrors) > 0
 			require.Equal(t, tc.wantBlamed, blamed, tc.why)
+			// Endpoint health and the protocol-error count read the attempt as the session release does.
+			require.Equal(t, tc.wantBlamed, endpoint.ConnectionRefusalCount() > 0, "endpoint health: %s", tc.why)
+			require.Equal(t, tc.wantBlamed, len(rpcss.relayErrors.Counts()) > 0, "protocol-error count: %s", tc.why)
 		})
 	}
 }
