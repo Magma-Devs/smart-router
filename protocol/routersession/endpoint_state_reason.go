@@ -58,6 +58,26 @@ func (e *Endpoint) IsUsable() bool {
 	return e.usableLocked()
 }
 
+// ReturnsOnPolls reports, under e.mu, whether the endpoint is out of rotation for something the
+// router's own latest-block polls lift. Switched off, it comes back on successful polls
+// (RecordProbeVerdict); held head-stalled, on a block above the stuck one. A hold for
+// verification-inconclusive is not one of these: verification alone owns it, and it can last as long
+// as the node goes without reflection. As in ClearStateReasons it is the exception, so a reason added
+// later counts until it is listed here.
+func (e *Endpoint) ReturnsOnPolls() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if !e.Enabled {
+		return true
+	}
+	for reason := range e.stateReasons {
+		if reason != EndpointDisableVerificationInconclusive {
+			return true
+		}
+	}
+	return false
+}
+
 // AddStateReason records a state reason at the given time and block. It returns false, and changes
 // nothing, when the reason is already held — the original time and block stand, so "how long has it
 // been out" and "what block was it stuck on" keep describing the first observation.

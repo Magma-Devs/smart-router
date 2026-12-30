@@ -184,8 +184,9 @@ type EndpointMonitor struct {
 	// fresher than either bound.
 	relayGateFreshness time.Duration
 
-	// outOfRotation holds the urls selection cannot route to (peer_observations.go): the traffic gate
-	// skips no poll of them. ReviewRotation replaces the whole set; the poll goroutines read it.
+	// outOfRotation holds the urls that are out of rotation until polls return them
+	// (peer_observations.go): the traffic gate skips no poll of them. ReviewRotation replaces the
+	// whole set; the poll goroutines read it.
 	outOfRotation atomic.Pointer[map[string]struct{}]
 	// peerObservations is the fleet half of the traffic gate (MAG-2981): nil disables it. podID
 	// is what this pod publishes under and refuses to borrow from. See peer_observations.go.

@@ -38,6 +38,15 @@ func TestRotationGate_URLOutOfRotationBorrowsNothing(t *testing.T) {
 	require.True(t, stalled[0].Endpoint.AddStateReason(routersession.EndpointDisableHeadStalled, now, 1000))
 	// Two providers list the url; one of them holds it out.
 	shared := append(rotationEndpoints(true, url), disabled...)
+	// No poll lifts a verification that decided nothing. The chart lists an archive url twice, plain
+	// and with the add-on, and verification can hold one entry of the two.
+	unverified := rotationEndpoints(true, url)
+	require.True(t, unverified[0].Endpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, now, 0))
+	unverifiedAndStalled := rotationEndpoints(true, url)
+	require.True(t, unverifiedAndStalled[0].Endpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, now, 0))
+	require.True(t, unverifiedAndStalled[0].Endpoint.AddStateReason(routersession.EndpointDisableHeadStalled, now, 1000))
+	unverifiedAndOff := rotationEndpoints(false, url)
+	require.True(t, unverifiedAndOff[0].Endpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, now, 0))
 
 	for _, tc := range []struct {
 		name      string
@@ -48,6 +57,10 @@ func TestRotationGate_URLOutOfRotationBorrowsNothing(t *testing.T) {
 		{"held head-stalled", stalled, true},
 		{"out for the second of the two providers that list it", shared, true},
 		{"out for the first of the two providers that list it", []*routersession.EndpointWithDirectConnection{shared[1], shared[0]}, true},
+		{"held by a verification that decided nothing", unverified, false},
+		{"in rotation plain, its other entry held by verification", append(rotationEndpoints(true, url), unverified...), false},
+		{"held by verification and head-stalled", unverifiedAndStalled, true},
+		{"held by verification and switched off", unverifiedAndOff, true},
 		{"in rotation", rotationEndpoints(true, url), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

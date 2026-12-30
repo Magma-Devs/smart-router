@@ -42,8 +42,8 @@ import (
 //     connectivity fault or a lying upstream stays detectable.
 //   - Re-enabling a disabled endpoint still requires a LOCAL successful poll
 //     (probing.Verdict reads LastSuccessfulPoll, which a peer observation never touches).
-//   - No reading replaces a poll of a url that is out of rotation (ReviewRotation): what returns
-//     it is this pod's own polls, and a skipped cycle would be a whole interval without one.
+//   - No reading replaces a poll of a url that is out of rotation until polls return it
+//     (ReviewRotation): a skipped cycle would be a whole interval without one.
 //
 // With self-exclusion, N pods on one endpoint converge to one real poll per interval plus each
 // pod's forced poll every (skip budget + 1) cycles.
@@ -254,23 +254,25 @@ func (m *EndpointMonitor) localPollHealthy(endpointURL string) bool {
 	return ok && o.ConsecutivePollFailures == 0
 }
 
-// ReviewRotation records the urls selection cannot route to, from every endpoint of the pairing. The
-// router calls it on each probe cycle, after the steps that return a url to rotation or take it out.
+// ReviewRotation records the urls that are out of rotation until this pod's own polls return them,
+// from every endpoint of the pairing. The router calls it on each probe cycle, after the steps that
+// return a url to rotation or take it out.
 //
-// What returns a url is this pod's own polls: the head-stall rule releases it on a block this pod
-// polled, and the probe counts this pod's successful polls since the url was switched off. A skipped
-// cycle is a whole interval without one, so no reading replaces a poll of such a url: not another
-// pod's (freshPeerTip), and not a relay's (freshRelayTip). The same holds for a url held for a
-// reason no poll lifts, a verification that decided nothing. One url can be listed by two
-// providers: it is out when any endpoint that carries it is. What withholds a poll before the
-// traffic gate is asked still does: idle mode, a parked backup's heartbeat, a rate-limit hold-off.
+// The head-stall rule releases a url on a block above the stuck one, and the probe counts this pod's
+// successful polls since the url was switched off. A skipped cycle is a whole interval without one, so
+// no reading replaces a poll of such a url: not another pod's (freshPeerTip), and not a relay's
+// (freshRelayTip). A url held only because a verification decided nothing is left out
+// (Endpoint.ReturnsOnPolls): no poll lifts that hold, so polling it more would cost calls for nothing.
+// One url can back several endpoints, of two providers or of one that lists it plain and with an
+// add-on: it is recorded when any of them waits for polls. What withholds a poll before the traffic
+// gate is asked still does: idle mode, a parked backup's heartbeat, a rate-limit hold-off.
 func (m *EndpointMonitor) ReviewRotation(endpoints []*routersession.EndpointWithDirectConnection) {
 	if m == nil {
 		return
 	}
 	out := map[string]struct{}{}
 	for _, ep := range endpoints {
-		if ep == nil || ep.Endpoint == nil || ep.Endpoint.IsUsable() {
+		if ep == nil || ep.Endpoint == nil || !ep.Endpoint.ReturnsOnPolls() {
 			continue
 		}
 		out[ep.Endpoint.NetworkAddress] = struct{}{}
@@ -278,7 +280,8 @@ func (m *EndpointMonitor) ReviewRotation(endpoints []*routersession.EndpointWith
 	m.outOfRotation.Store(&out)
 }
 
-// IsOutOfRotation reports whether the last ReviewRotation found the url out of rotation.
+// IsOutOfRotation reports whether the last ReviewRotation found the url out of rotation until polls
+// return it.
 func (m *EndpointMonitor) IsOutOfRotation(endpointURL string) bool {
 	if m == nil {
 		return false
