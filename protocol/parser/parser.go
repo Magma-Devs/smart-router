@@ -1,12 +1,14 @@
 package parser
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/goccy/go-json"
 	"github.com/itchyny/gojq"
@@ -14,6 +16,7 @@ import (
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -149,7 +152,7 @@ func parseRawEarliestBlock(rpcInput RPCInput, parsedInput *ParsedInput) {
 
 func parseInputWithLegacyBlockParser(rpcInput RPCInput, blockParser spectypes.BlockParser, dataSource int) (string, bool, error) {
 	if rpcInput.GetError() != nil {
-		return "", false, utils.FormatError("blockParsing - rpcInput is error", nil, utils.LogAttr("rpcInput.GetError()", rpcInput.GetError()))
+		return "", false, utils.FormatError("blockParsing - rpcInput is error", nil, utils.LogAttr("rpcInput.GetError()", CapStringLen(rpcInput.GetError().Error())))
 	}
 
 	result, usedDefaultValue, err := legacyParse(rpcInput, blockParser, dataSource)
@@ -226,6 +229,14 @@ func unquoteString(str string) string {
 }
 
 // This returns the parsed response after decoding
+// capJSONError is CapStringLen of a reply's JSON-RPC error, or "" for a reply without one.
+func capJSONError(err *rpcclient.JsonError) string {
+	if err == nil {
+		return ""
+	}
+	return CapStringLen(err.Error())
+}
+
 func ParseBlockHashFromReplyAndDecode(rpcInput RPCInput, resultParser spectypes.BlockParser, genericParsers []spectypes.GenericParser) (string, error) {
 	parsedInput, parsedSuccessfully := parseInputWithGenericParsers(rpcInput, genericParsers)
 	if parsedInput == nil {
@@ -239,7 +250,8 @@ func ParseBlockHashFromReplyAndDecode(rpcInput RPCInput, resultParser spectypes.
 
 			return "", utils.FormatLog("failed to parse with legacy block parser", err,
 				[]utils.Attribute{
-					utils.LogAttr("rpcInput", rpcInput),
+					utils.LogAttr("rpcInput.GetResult()", CapStringLen(string(rpcInput.GetResult()))),
+					utils.LogAttr("rpcInput.GetError()", capJSONError(rpcInput.GetError())),
 					utils.LogAttr("resultParser", resultParser),
 				},
 				uint(parseErrorLogLevel),
@@ -255,7 +267,7 @@ func ParseBlockHashFromReplyAndDecode(rpcInput RPCInput, resultParser spectypes.
 
 	numberOfParsedHashes := len(parsedBlockHashes)
 	if numberOfParsedHashes != 1 {
-		return "", utils.FormatError("[ParseBlockHashFromReplyAndDecode] expected parsed hashes length 1", nil, utils.LogAttr("rpcInput.GetResult()", rpcInput.GetResult()), utils.LogAttr("hashes_length", numberOfParsedHashes))
+		return "", utils.FormatError("[ParseBlockHashFromReplyAndDecode] expected parsed hashes length 1", nil, utils.LogAttr("rpcInput.GetResult()", CapStringLen(string(rpcInput.GetResult()))), utils.LogAttr("hashes_length", numberOfParsedHashes))
 	}
 	return parseResponseByEncoding([]byte(parsedBlockHashes[0]), resultParser.Encoding)
 }
@@ -370,7 +382,7 @@ func parseRawResult(rawResult json.RawMessage) interface{} {
 
 	var result interface{}
 	if err := json.Unmarshal(rawResult, &result); err != nil {
-		utils.FormatError("failed to unmarshal result", err, utils.LogAttr("result", rawResult))
+		utils.FormatError("failed to unmarshal result", err, utils.LogAttr("result", CapStringLen(string(rawResult))))
 		return nil
 	}
 
@@ -585,7 +597,7 @@ func parseResponseByEncoding(rawResult []byte, encoding string) (string, error) 
 		}
 		hexBytes, err := hex.DecodeString(hexString)
 		if err != nil {
-			return "", utils.FormatError("tried decoding a hex response in parseResponseByEncoding but failed", err, utils.Attribute{Key: "data", Value: hexString})
+			return "", utils.FormatError("tried decoding a hex response in parseResponseByEncoding but failed", err, utils.Attribute{Key: "data", Value: CapStringLen(hexString)})
 		}
 		return base64.StdEncoding.EncodeToString(hexBytes), nil
 	default:
@@ -693,6 +705,17 @@ func parseByArg(rpcInput RPCInput, input []string, dataSource int) ([]interface{
 //
 // should output an interface array with "wanted result" in first index 0
 func parseCanonical(rpcInput RPCInput, input []string, dataSource int) ([]interface{}, error) {
+	if dataSource == PARSE_RESULT {
+		if value, ok := scalarFromResult(rpcInput.GetResult(), input); ok {
+			return []interface{}{value}, nil
+		}
+	}
+	return parseCanonicalDecoded(rpcInput, input, dataSource)
+}
+
+// parseCanonicalDecoded is parseCanonical over the decoded data. It answers whatever
+// scalarFromResult leaves to it, every error included.
+func parseCanonicalDecoded(rpcInput RPCInput, input []string, dataSource int) ([]interface{}, error) {
 	unmarshalledData, err := getDataToParse(rpcInput, dataSource)
 	if err != nil {
 		return nil, fmt.Errorf("invalid input format, data is not json: %s, error: %s", unmarshalledData, err)
@@ -801,6 +824,66 @@ func parseCanonical(rpcInput RPCInput, input []string, dataSource int) ([]interf
 		return nil, fmt.Errorf("not Supported ParseCanonical with other types %s", unmarshalledDataTyped)
 	}
 	return nil, fmt.Errorf("should not get here, parsing failed %s", unmarshalledData)
+}
+
+// scalarFromResult reads the string or number at path in a result, as parseCanonicalDecoded
+// returns it, without decoding the result: the head of a Cosmos chain is one field of a whole
+// block. The path starts with the index 0, for the one-element list getDataToParse puts an object
+// in, and goes on with member names and list indexes.
+//
+// It reports false for anything else, and the caller decodes: a result that is not a valid JSON
+// object, a path that leads nowhere or to another kind of value, and a name or a string with a
+// character this read would have to interpret or replace. It differs from the decode in two ways,
+// for results no node writes. Of members that appear twice, the first that leads to a value counts
+// here, and the last one there. And the decode refuses a whole result for one number out of
+// float64's range, which this minds only at path.
+func scalarFromResult(result json.RawMessage, path []string) (string, bool) {
+	if len(path) < 2 {
+		return "", false
+	}
+	if index, err := strconv.ParseUint(path[0], 10, 32); err != nil || index != 0 {
+		return "", false
+	}
+	for _, name := range path[1:] {
+		if !isPlainMemberName(name) {
+			return "", false
+		}
+	}
+	if object := bytes.TrimLeft(result, " \t\r\n"); len(object) == 0 || object[0] != '{' {
+		return "", false
+	}
+
+	value := gjson.GetBytes(result, strings.Join(path[1:], "."))
+	var scalar string
+	switch {
+	case value.Type == gjson.String && !strings.Contains(value.Raw, `\`) && utf8.ValidString(value.Str):
+		scalar = value.Str
+	case value.Type == gjson.Number:
+		number, err := strconv.ParseFloat(value.Raw, 64)
+		if err != nil {
+			return "", false
+		}
+		scalar = blockInterfaceToString(number)
+	default:
+		return "", false
+	}
+	// The path read does not validate. A cut or corrupt reply must stay a failed read: a poll of
+	// this url is judged by it.
+	if !json.Valid(result) {
+		return "", false
+	}
+	return scalar, true
+}
+
+// isPlainMemberName reports whether name is made of letters, digits, '_' and '-' alone, none of
+// which means anything in a gjson path.
+func isPlainMemberName(name string) bool {
+	for _, c := range []byte(name) {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return name != ""
 }
 
 // parseDictionary return a value of prop specified in args if exists in dictionary

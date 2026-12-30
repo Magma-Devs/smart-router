@@ -180,6 +180,7 @@ const (
 	CacheWriteSkipNeverCache         = "never_cache"
 	CacheWriteSkipForceRefresh       = "force_refresh"
 	CacheWriteSkipNodePin            = "node_pin"
+	CacheWriteSkipNodeExclusion      = "node_exclusion"
 	CacheWriteSkipNodeError          = "node_error"
 	CacheWriteSkipFailedBatchElement = "failed_batch_element"
 	CacheWriteSkipNotFoundAnswer     = "not_found_answer"
@@ -201,7 +202,7 @@ const (
 // CacheWriteSkipReasons lists the enum above.
 var CacheWriteSkipReasons = []string{
 	CacheWriteSkipUnverifiedURL, CacheWriteSkipDegradedExtension, CacheWriteSkipCompareField, CacheWriteSkipStateful, CacheWriteSkipNodeBound,
-	CacheWriteSkipNeverCache, CacheWriteSkipForceRefresh, CacheWriteSkipNodePin, CacheWriteSkipNodeError,
+	CacheWriteSkipNeverCache, CacheWriteSkipForceRefresh, CacheWriteSkipNodePin, CacheWriteSkipNodeExclusion, CacheWriteSkipNodeError,
 	CacheWriteSkipFailedBatchElement, CacheWriteSkipNotFoundAnswer, CacheWriteSkipNeverCachedAnswer,
 	CacheWriteSkipNoReply, CacheWriteSkipNoBlock, CacheWriteSkipStatus, CacheWriteSkipSize,
 	CacheWriteSkipEmptyResult, CacheWriteSkipNoAnswerForBlock, CacheWriteSkipGraphQLNotClean,
@@ -244,7 +245,9 @@ const (
 	// CacheMergeFailedCheck: the reply does not pass the checks a lookup makes for this request,
 	// as when it is older than the block the request's caller has seen.
 	CacheMergeFailedCheck = "failed_check"
-	// CacheMergeWaitedOut: the request waited on had not ended when the wait's limit came.
+	// CacheMergeWaitedOut: the request waited on had not ended when the wait's limit came. On the
+	// store layer the limit is also the life of the other process's claim, which began before the
+	// wait did.
 	CacheMergeWaitedOut = "waited_out"
 	// CacheMergeCancelled: this request's own context ended first.
 	CacheMergeCancelled = "cancelled"

@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -61,6 +62,7 @@ type SmartRouterMetricsManager struct {
 	endpointParked                 *prometheus.GaugeVec       // rpc_endpoint_parked
 	endpointParkedChecks           *prometheus.CounterVec     // rpc_endpoint_parked_checks_total
 	parkedBackups                  map[string]map[string]bool // spec|apiInterface -> the providers PublishParkedBackups last published
+	publishedRoutes                map[string][]string        // spec|apiInterface -> the routes PublishRouteURLs last published
 	endpointTrackerGateErrors      *prometheus.CounterVec     // rpc_endpoint_tracker_gate_errors_total
 	endpointInternalOperations     *prometheus.CounterVec     // rpc_endpoint_internal_operations_total
 	routerGRPCRequestBlockUnread   *prometheus.CounterVec     // smartrouter_grpc_request_block_unread_total
@@ -163,6 +165,7 @@ type SmartRouterMetricsManager struct {
 	csmBlockedProvidersByReason    *prometheus.GaugeVec   // smartrouter_csm_blocked_providers_by_reason
 	csmBlockedBackupProvidersCount *prometheus.GaugeVec   // smartrouter_csm_blocked_backup_providers
 	endpointServingTier            *prometheus.GaugeVec   // smartrouter_endpoint_serving_tier
+	routeURLs                      *prometheus.GaugeVec   // smartrouter_route_urls {spec, apiInterface, route, state}
 	specLockEnforced               *prometheus.GaugeVec   // smartrouter_spec_lock_enforced
 	specPolicyFallback             *prometheus.GaugeVec   // smartrouter_spec_policy_fallback
 	specErrorsSectionDropped       *prometheus.CounterVec // smartrouter_spec_errors_section_dropped_total
@@ -851,8 +854,10 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 			"claimed: this pod's write created the claim, so the sum over a fleet's pods is the number of claims made. " +
 			"lost_race: this pod found no live claim and wrote one, but a peer's write landed first, so this pod adopted the peer's claim, whichever upstream it names. " +
 			"(A cache server too old to report whether a write created the claim leaves only the upstream names to compare; a peer's claim naming the upstream this pod picked then counts as claimed.) " +
+			"confirmed: a claim this pod holds was 5s old, so it was read again and found unchanged. " +
+			"moved: the claim's upstream was gone from the config, down or out of rotation, so this pod's write took its place with another upstream; a rise is sessions leaving an upstream that went away. " +
 			"no_candidate: this pod had no upstream to offer, which is a pairing problem rather than a registry one. " +
-			"invalidated: a local claim was dropped because its upstream could not serve here; a climbing series means claims outlive the upstreams they name. " +
+			"invalidated: a request failed because its claim's upstream could not serve here and the claim could not be moved (a cache server too old to move one), or stopped serving while the request was being placed; the local copy was dropped. " +
 			"error: the claim could not be established, and the request was failed rather than served off an unverified pin.",
 	}, []string{"spec", "apiInterface", "outcome"}))
 	m.csmReportedProvidersCount = registerOrReuse(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -863,6 +868,10 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Name: "smartrouter_endpoint_serving_tier",
 		Help: "Which provider tier an endpoint is serving from: 2=primaries, 1=DEGRADED (backups only), 0=DARK (no healthy providers). Since MAG-2525 a dark chain no longer crash-loops, so this gauge — not pod restarts — is the signal that a chain cannot serve. While a chain is dark, at boot or after the periodic re-verifier demoted its last provider, its providers are retried from ~2s (doubling to a 3m ceiling). Size alert windows for the 3m ceiling.",
 	}, csmStateLabels))
+	m.routeURLs = registerOrReuse(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "smartrouter_route_urls",
+		Help: "How many distinct node urls, primaries and backups, a route has in each state (MAG-6837). route is <add-on or extension, or ->/<internal path, or ->: -/- is the base route, archive/- the archive one, -/v3 the base collection on /v3. state=in_rotation: requests are sent to the url. state=fallback: a request is sent to it only while no url of the route is in rotation (paused after a rate limit, taken out for a reason rpc_endpoint_url_out_of_rotation names, or held after a check that decided nothing). A url verification refused, or whose provider is out of the pairing, takes no request and is in neither. A url several entries list counts once, in rotation when any of them is. Both states are written every probe cycle for every configured route, 0 included, so in_rotation == 0 finds a route that lost its last url. A ws/wss url is not counted.",
+	}, []string{"spec", "apiInterface", "route", "state"}))
 	m.specLockEnforced = registerOrReuse(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "smartrouter_spec_lock_enforced",
 		Help: "How many of the chain's apis the router loaded under a rule the spec did not satisfy, as state since boot. rule=stateful: the write methods (eth_sendRawTransaction and its kin on every interface, utils/keeper/write_methods_table.go) the spec cleared or omitted stateful on, which the router relays stateful anyway (MAG-5593). Written at boot for every chain and interface, 0 included, so an alert reads the value rather than increase(): the enforcement happens before the first scrape. Non-zero means the spec is wrong: fix the spec and restart.",
@@ -1978,6 +1987,41 @@ func (m *SmartRouterMetricsManager) PublishParkedBackups(spec, apiInterface stri
 		m.parkedBackups = make(map[string]map[string]bool)
 	}
 	m.parkedBackups[scope] = parked
+}
+
+// RouteURLs is how many distinct node urls of one route are in rotation, and how many are asked only
+// while none is.
+type RouteURLs struct{ InRotation, Fallback int }
+
+// The state label values of smartrouter_route_urls.
+const (
+	routeStateInRotation = "in_rotation"
+	routeStateFallback   = "fallback"
+)
+
+// PublishRouteURLs sets smartrouter_route_urls for every route of a chain/interface, by its route
+// label, and deletes the series of a route that is no longer one. The probe loop is the only writer.
+func (m *SmartRouterMetricsManager) PublishRouteURLs(spec, apiInterface string, routes map[string]RouteURLs) {
+	if m == nil || m.routeURLs == nil {
+		return
+	}
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	scope := spec + "|" + apiInterface
+	for route, urls := range routes {
+		m.routeURLs.WithLabelValues(spec, apiInterface, route, routeStateInRotation).Set(float64(urls.InRotation))
+		m.routeURLs.WithLabelValues(spec, apiInterface, route, routeStateFallback).Set(float64(urls.Fallback))
+	}
+	for _, route := range m.publishedRoutes[scope] {
+		if _, still := routes[route]; !still {
+			m.routeURLs.DeleteLabelValues(spec, apiInterface, route, routeStateInRotation)
+			m.routeURLs.DeleteLabelValues(spec, apiInterface, route, routeStateFallback)
+		}
+	}
+	if m.publishedRoutes == nil {
+		m.publishedRoutes = make(map[string][]string)
+	}
+	m.publishedRoutes[scope] = slices.Collect(maps.Keys(routes))
 }
 
 // RecordParkedCheck counts one pick of a backup whose reading predates parking. result is a

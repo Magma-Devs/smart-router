@@ -8,6 +8,161 @@ Versions follow [Semantic Versioning](https://semver.org/). Commit hashes
 in `### Changes` link to the canonical commit on GitHub via reference-style
 links collected at the bottom of each section.
 
+## v1.8.8 — 2026-12-30
+
+### Highlights
+
+This release changes the behavior of shared sticky sessions: if a provider goes down or is removed, the session now immediately moves to an available provider and stays there instead of failing until its claim expires. Operators must upgrade their `cache-be` cache servers to this version to enable this failover, as older cache servers will retain the previous failing behavior. Under the hood, the router's HTTP listeners have been migrated from Fiber v2 to `fiber v3`. Relay operations now avoid unnecessary overhead by extracting block heights and hashing cross-validated replies directly from the raw payload without decoding the response. Finally, error rows in the specification validator can now explicitly cite node software for Plasma, Juno, Arbitrum, Celo, 0G, Sonic, Fetch.ai, Neutron, Monero, and XDC.
+
+### Changes
+
+#### ⚠ Breaking changes
+- fix(routersession,cache,performance)!: move a shared sticky session off a provider that is gone or down (MAG-6881) ([#1133]) [`c2134506`]
+  - a shared sticky session no longer fails until its claim expires when its provider is removed or down. It is served by another provider, and stays there. A cache server (cache-be) older than this change keeps the old behaviour until it is upgraded.
+
+#### Dependency updates
+- chore(deps): move the router's listeners from fiber v2 to fiber v3 (MAG-6555) ([#1095]) [`cacb430f`]
+
+#### New Features
+- feat(specvalidate): error rows may cite the Plasma, Juno, Arbitrum, Celo, 0G, Sonic, Fetch.ai, Neutron, Monero and XDC node software (MAG-6709) ([#1123]) [`8ea2b29d`]
+
+#### Bug fixes
+- refactor(rpcsmartrouter): wire the shared sticky claim registry in a function a test can reach (MAG-6865, MAG-6868) ([#1130]) [`ba9fafca`]
+- fix(routersession,cache,performance)!: move a shared sticky session off a provider that is gone or down (MAG-6881) ([#1133]) [`c2134506`]
+
+#### Other work
+- perf(relaycore): hash a cross-validated reply without decoding it (MAG-3087) ([#1135]) [`ceddf23b`]
+- perf(parser,rpcsmartrouter): read a reply's block height without decoding the reply (MAG-3087) ([#1136]) [`fb6085af`]
+
+[#1095]: https://github.com/magma-Devs/smart-router/pull/1095
+[#1123]: https://github.com/magma-Devs/smart-router/pull/1123
+[#1130]: https://github.com/magma-Devs/smart-router/pull/1130
+[#1133]: https://github.com/magma-Devs/smart-router/pull/1133
+[#1135]: https://github.com/magma-Devs/smart-router/pull/1135
+[#1136]: https://github.com/magma-Devs/smart-router/pull/1136
+[`8ea2b29d`]: https://github.com/magma-Devs/smart-router/commit/8ea2b29d27768c45424c6dc72698103f85ececd5
+[`ba9fafca`]: https://github.com/magma-Devs/smart-router/commit/ba9fafcac506a95f2236be3df986aef267c741a9
+[`c2134506`]: https://github.com/magma-Devs/smart-router/commit/c21345069c1441a15aa409988e2dc8362ca6b36f
+[`cacb430f`]: https://github.com/magma-Devs/smart-router/commit/cacb430fd50e7f455590c33a461d20abff58aa32
+[`ceddf23b`]: https://github.com/magma-Devs/smart-router/commit/ceddf23b8cd220ff10d2d1be03ee14b4e23ba78a
+[`fb6085af`]: https://github.com/magma-Devs/smart-router/commit/fb6085af8494e441fe7977acd9cfc3d5d64808aa
+
+## v1.8.7 — 2026-12-28
+
+### Highlights
+
+This release refines failover and holdoff behaviors, ensuring that nodes refusing specific gRPC subscriptions or replacement requests are penalized only for those individual methods rather than globally. Upstream error handling now correctly triggers a fallback provider when a Solana node excludes a key from its indexes, when Toncenter returns a 500 status for missing blocks, or when a URL freezes after returning an impossibly high block number. Protocol parsing adjustments allow REST API `{name=**}` placeholders to properly span multiple path segments and modify Filecoin pruning checks to query the preceding epoch when encountering a null round. Caching and validation logic now strictly bounds the lifetime of merged answers to match the underlying cache retention, while boot-time checks immediately reject schemeless gRPC node URLs instead of failing during active relays. Finally, the router explicitly sends its own `User-Agent` header to upstream nodes and exports new metrics tracking the number of URLs actively in rotation and on fallback for each route.
+
+### Changes
+
+#### New Features
+- feat(metrics): count each route's urls in rotation and on fallback (MAG-6837) ([#1115]) [`69e174aa`]
+
+#### Bug fixes
+- fix(chainlib): a pruning check that meets a Filecoin null round asks for the epoch before it (MAG-6400) ([#1120]) [`d9f388cd`]
+- fix(chainlib): send the router's own User-Agent to nodes (MAG-6401) ([#1121]) [`205d9f55`]
+- fix(chainlib): a {name=**} placeholder in a REST api name spans path segments (MAG-6218) ([#1118]) [`f04cf870`]
+- fix(routersession): refuse a gRPC node url without a scheme at boot, not on every relay (MAG-6219) ([#1119]) [`8ec65cb4`]
+- fix(chainlib): inflate the reply to a router check within the bounds of a relay's reply (MAG-6858) ([#1112]) [`c231ffa9`]
+- fix(rpcsmartrouter,cache): a merged answer is handed out no longer than the cache keeps it (MAG-6850) ([#1114]) [`a7c8851f`]
+- fix(rpcsmartrouter,holdoff): a node that refuses one gRPC subscription's request is held off for that subscription alone (MAG-6835) ([#1107]) [`efd41ada`]
+- fix(rpcsmartrouter,routersession): a replacement a node refuses or cannot open holds the url off for that subscription or method alone (MAG-6836) ([#1116]) [`c6f318da`]
+- fix(rpcsmartrouter): mark a url that freezes after it once answered a far-too-high block (MAG-6848) ([#1113]) [`333bb8ff`]
+- fix(common): read toncenter's 500 for a block it does not hold or a message it refuses (MAG-6272) ([#1117]) [`325fcc0c`]
+- fix(common): ask another provider when a Solana node excludes the key from its indexes (MAG-6298) ([#1122]) [`de030205`]
+
+#### Build process updates
+- build: move the toolchain to Go 1.27.5 (MAG-5342) ([#709]) [`cdcd335c`]
+
+[#1107]: https://github.com/magma-Devs/smart-router/pull/1107
+[#1112]: https://github.com/magma-Devs/smart-router/pull/1112
+[#1113]: https://github.com/magma-Devs/smart-router/pull/1113
+[#1114]: https://github.com/magma-Devs/smart-router/pull/1114
+[#1115]: https://github.com/magma-Devs/smart-router/pull/1115
+[#1116]: https://github.com/magma-Devs/smart-router/pull/1116
+[#1117]: https://github.com/magma-Devs/smart-router/pull/1117
+[#1118]: https://github.com/magma-Devs/smart-router/pull/1118
+[#1119]: https://github.com/magma-Devs/smart-router/pull/1119
+[#1120]: https://github.com/magma-Devs/smart-router/pull/1120
+[#1121]: https://github.com/magma-Devs/smart-router/pull/1121
+[#1122]: https://github.com/magma-Devs/smart-router/pull/1122
+[#709]: https://github.com/magma-Devs/smart-router/pull/709
+[`205d9f55`]: https://github.com/magma-Devs/smart-router/commit/205d9f55f7489da4b399addea68fc954c5c7d4d2
+[`325fcc0c`]: https://github.com/magma-Devs/smart-router/commit/325fcc0cf20a57e764dfebc004fa7481975dea4b
+[`333bb8ff`]: https://github.com/magma-Devs/smart-router/commit/333bb8ff8549ba434afa53f2cb2e0d316cb37cc7
+[`69e174aa`]: https://github.com/magma-Devs/smart-router/commit/69e174aa91a81ace6c1a25c7a8bef5714e30307b
+[`8ec65cb4`]: https://github.com/magma-Devs/smart-router/commit/8ec65cb417c2eea239e65126f5496516d9221e56
+[`a7c8851f`]: https://github.com/magma-Devs/smart-router/commit/a7c8851fcc68331325e1caa0598d30468ea6b927
+[`c231ffa9`]: https://github.com/magma-Devs/smart-router/commit/c231ffa90d6362bc84f6ab38f8b920bb82f1a83a
+[`c6f318da`]: https://github.com/magma-Devs/smart-router/commit/c6f318da6dadaa677963ea66514bb2f06382f258
+[`cdcd335c`]: https://github.com/magma-Devs/smart-router/commit/cdcd335c230a0d1e7f15bdf486d976276ba1a415
+[`d9f388cd`]: https://github.com/magma-Devs/smart-router/commit/d9f388cda9ff23eb0471693097f665d16a692f40
+[`de030205`]: https://github.com/magma-Devs/smart-router/commit/de030205468fcdbe3cc4e065e7251628492c1a25
+[`efd41ada`]: https://github.com/magma-Devs/smart-router/commit/efd41ada20e1836643113ad430a0ff50b7271f58
+[`f04cf870`]: https://github.com/magma-Devs/smart-router/commit/f04cf8706759c951a1051a78e7742576a202d241
+
+## v1.8.6 — 2026-12-28
+
+### Highlights
+
+This release adds new routing controls, allowing operators to target a specific backup node by name using the `router-select-provider` header and ensuring that requests with `router-extension: none` bypass archive nodes regardless of letter case. Caching logic now stores empty block traces for blocks containing zero transactions and retains responses about the newest block for a fraction of the chain's block time. Conversely, the router explicitly skips writing to the cache for requests that exclude specific nodes or supply undefined `router-extension` names. Protocol handling includes fixes to map Cosmos requests carrying the `x-cosmos-block-height: 0` header to the latest block and to properly forward gRPC replies whose byte payloads happen to parse as JSON. Finally, connection and state management adjustments enforce a strict time limit on initial chain tracker fetches and ensure that RPC calls exceeding their deadline leave the shared connection intact.
+
+### Changes
+
+#### New Features
+- feat(rpcsmartrouter,cache): keep an answer about the newest block for a share of a block (MAG-6777) ([#1098]) [`243f7229`]
+- feat(rpcsmartrouter,cache): keep the empty answer of a block trace for a block with no transactions (MAG-6842) ([#1106]) [`f4d02048`]
+- feat(routersession): router-select-provider reaches a backup provider by name (MAG-6802) ([#1109]) [`ef861ec1`]
+
+#### Bug fixes
+- refactor: rename the Go types and files that still describe a consumer (MAG-6690) ([#1069]) [`25d8a093`]
+- refactor(qos,routersession,rpcsmartrouter): remove the latency score list nothing reads (MAG-6715) ([#1077]) [`692a50fe`]
+- fix(chaintracker): each fetch of a tracker's first read has a time limit (MAG-6724) ([#1082]) [`af1ad319`]
+- fix(rpcclient): a call whose deadline has passed leaves the shared connection alone (MAG-4037) ([#1084]) [`24d6ecf2`]
+- fix(chainlib): a gRPC reply whose bytes also read as JSON reaches the client (MAG-6723) ([#1080]) [`4f105fcb`]
+- fix(chainlib): read a Cosmos request with x-cosmos-block-height: 0 as one about the latest block (MAG-6712) ([#1074]) [`e90d71be`]
+- fix(chainlib): a router-extension name the spec does not define no longer gets its own cache entry (MAG-6687) ([#1072]) [`e1cd2668`]
+- fix(rpcsmartrouter,chainlib,common): router-extension: none keeps archive off a request, and a name counts in any letter case (MAG-6713) ([#1075]) [`ce48ecf3`]
+- fix(rpcsmartrouter,common): never cache the answer to a request that excludes nodes (MAG-6688) ([#1073]) [`ce0e2da2`]
+
+#### Documentation updates
+- docs(routersession): the release pass after an epoch update runs in a goroutine, not in a defer that sleeps first (MAG-6714) ([#1110]) [`3c2fe601`]
+- docs: use the router's own names in comments, docs and the cache help (MAG-6689) ([#1070]) [`3750f321`]
+
+#### Other work
+- perf(score): the percentile digest is rebuilt only when the decay changes a weight (MAG-6726) ([#1085]) [`e00b5030`]
+
+[#1069]: https://github.com/magma-Devs/smart-router/pull/1069
+[#1070]: https://github.com/magma-Devs/smart-router/pull/1070
+[#1072]: https://github.com/magma-Devs/smart-router/pull/1072
+[#1073]: https://github.com/magma-Devs/smart-router/pull/1073
+[#1074]: https://github.com/magma-Devs/smart-router/pull/1074
+[#1075]: https://github.com/magma-Devs/smart-router/pull/1075
+[#1077]: https://github.com/magma-Devs/smart-router/pull/1077
+[#1080]: https://github.com/magma-Devs/smart-router/pull/1080
+[#1082]: https://github.com/magma-Devs/smart-router/pull/1082
+[#1084]: https://github.com/magma-Devs/smart-router/pull/1084
+[#1085]: https://github.com/magma-Devs/smart-router/pull/1085
+[#1098]: https://github.com/magma-Devs/smart-router/pull/1098
+[#1106]: https://github.com/magma-Devs/smart-router/pull/1106
+[#1109]: https://github.com/magma-Devs/smart-router/pull/1109
+[#1110]: https://github.com/magma-Devs/smart-router/pull/1110
+[`243f7229`]: https://github.com/magma-Devs/smart-router/commit/243f7229fc046a859f907bb2675b07e742d8bea6
+[`24d6ecf2`]: https://github.com/magma-Devs/smart-router/commit/24d6ecf2787454b6b4db01b869c8c7401456b796
+[`25d8a093`]: https://github.com/magma-Devs/smart-router/commit/25d8a09359e429c3f82b37dd70fb2b77746f58df
+[`3750f321`]: https://github.com/magma-Devs/smart-router/commit/3750f321c6b3d803d9f3eb5ad670e9c9d74e99ec
+[`3c2fe601`]: https://github.com/magma-Devs/smart-router/commit/3c2fe6010b2971c903501285efc13222ade0a1c6
+[`4f105fcb`]: https://github.com/magma-Devs/smart-router/commit/4f105fcbec6b6ab7c428e43fbdcddbfff55e9c25
+[`692a50fe`]: https://github.com/magma-Devs/smart-router/commit/692a50feefe5ab3a2922b25ef81098c9f85357cc
+[`af1ad319`]: https://github.com/magma-Devs/smart-router/commit/af1ad319d2d18c13c34d3fa22478eaf1454c6007
+[`ce0e2da2`]: https://github.com/magma-Devs/smart-router/commit/ce0e2da256630ef4c06117ab9231b01d31696403
+[`ce48ecf3`]: https://github.com/magma-Devs/smart-router/commit/ce48ecf32562df2e3ed914410b3da8e227c168c9
+[`e00b5030`]: https://github.com/magma-Devs/smart-router/commit/e00b5030c91e432accf78cf590b1d3d9e96fe84f
+[`e1cd2668`]: https://github.com/magma-Devs/smart-router/commit/e1cd266881061dbd78b875311f0beb8f5c973b34
+[`e90d71be`]: https://github.com/magma-Devs/smart-router/commit/e90d71beb1c1f755232588c9bf5ec1bcc1808ede
+[`ef861ec1`]: https://github.com/magma-Devs/smart-router/commit/ef861ec172da4a3dd40c4021778078c15772fc45
+[`f4d02048`]: https://github.com/magma-Devs/smart-router/commit/f4d02048228aefcfe4e37cdb18558c614db0e5f6
+
 ## v1.8.5 — 2026-12-27
 
 ### Highlights

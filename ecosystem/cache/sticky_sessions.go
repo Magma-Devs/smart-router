@@ -24,12 +24,17 @@ func newStickyPinStore() *stickyPinStore {
 
 // setIfAbsent claims key for pin unless a live claim already exists, and returns the effective
 // claim either way, with how long the store will still hold it and whether this call stored it.
-// An expired entry is always replaced.
+// An expired entry is always replaced, and so is a live claim naming pin.Replaces.
 func (s *stickyPinStore) setIfAbsent(key string, pin core.StickyPin, ttl time.Duration) core.StickyPin {
 	// The two reply-only fields are never stored: a later reader must get this entry's own
 	// remaining life, not the writer's.
 	pin.TimeLeft, pin.Created = 0, false
-	effective, left, created := s.put(key, pin, ttl, func(core.StickyPin) bool { return true })
+	// Nor is the condition of this one write.
+	replaces := pin.Replaces
+	pin.Replaces = ""
+	effective, left, created := s.put(key, pin, ttl, func(live core.StickyPin) bool {
+		return replaces == "" || live.Provider != replaces
+	})
 	effective.TimeLeft, effective.Created = left, created
 	return effective
 }
@@ -44,7 +49,8 @@ func (s *stickyPinStore) get(key string) (core.StickyPin, bool) {
 
 // SetStickySession claims an upstream for one sticky session id, first-writer-wins, and replies
 // with the EFFECTIVE claim so a router that lost the race can adopt the winner without asking
-// again. The request carries only a digest of the client's session id and the upstream's NAME —
+// again. A claim naming req.Replaces is the exception: this write takes its place (MAG-6881).
+// The request carries only a digest of the client's session id and the upstream's NAME —
 // never the plaintext id, never a node URL.
 //
 // A missing store is reported as an error rather than an empty success. Cross-pod stickiness is
@@ -61,7 +67,7 @@ func (s *RelayerCacheServer) SetStickySession(ctx context.Context, req *relaytyp
 	// The claim lives in the router's keyspace, like every relay key: a claim
 	// names an upstream by NAME, which means nothing to a router on other nodes.
 	pin, err := s.engine().SetStickyIfAbsent(ctx, core.ScopedChainId(req.KeyPrefix, req.ChainId), req.ApiInterface, req.Service, req.StickyId,
-		core.StickyPin{Provider: req.Provider, Epoch: req.Epoch},
+		core.StickyPin{Provider: req.Provider, Epoch: req.Epoch, Replaces: req.Replaces},
 		time.Duration(req.TtlMs)*time.Millisecond,
 	)
 	if err != nil {

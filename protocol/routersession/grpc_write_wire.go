@@ -70,13 +70,14 @@ func (g *GRPCDirectRPCConnection) invokeTransaction(ctx context.Context, method 
 	protocols.SetUnencryptedHTTP2(true)
 	transport := &http.Transport{
 		Protocols: protocols,
+		HTTP2:     &http.HTTP2Config{MaxReadFrameSize: common.HTTP2MaxReadFrameSize},
 		Proxy:     http.ProxyFromEnvironment,
 		// The dial is the transport's own, reported to the url's observer (rpc_endpoint_connection*).
 		DialContext:        common.ObservedDial((&net.Dialer{}).DialContext),
 		TLSClientConfig:    g.nodeUrl.AuthConfig.TLSConfig(),
 		DisableCompression: true,
 	}
-	// Go 1.26's ClientConn sends exactly once, while the standard transport owns
+	// An http.ClientConn sends exactly once, while the standard transport owns
 	// dialing, proxy CONNECT and TLS/mTLS negotiation. It is never pooled/replayed.
 	// The context only opens the connection, so the observer's trace is on it alone.
 	client, err := transport.NewClientConn(common.WithHTTPConnTrace(ctx, g.observer, secure), target.Scheme, addr)
@@ -110,6 +111,7 @@ func (g *GRPCDirectRPCConnection) invokeTransaction(ctx context.Context, method 
 	for key, value := range g.nodeUrl.GRPCAuthHeaders() {
 		request.Header.Set(key, value)
 	}
+	common.SetDefaultUserAgent(request.Header)
 	request.Header.Set("Content-Type", "application/grpc+proto")
 	request.Header.Set("TE", "trailers")
 	request.Header.Set("Grpc-Accept-Encoding", "gzip")

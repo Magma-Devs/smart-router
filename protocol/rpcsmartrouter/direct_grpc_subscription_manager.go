@@ -130,9 +130,8 @@ type grpcActiveSubscription struct {
 
 	// replacementOpened is when a replacement opened in the background (replaceInBackground) opened
 	// its stream, kept until the stream delivers its first message or ends: a stream the node ends
-	// with a status before its first message, and before it has stayed up for the manager's
-	// restoreStableAfter, is the replacement's attempt failing, as a walk's stream is (walk), and its
-	// url is held off for replacements (replacementFailed). Zero once the stream answered, for a
+	// before its first message, and before it has stayed up for the manager's restoreStableAfter, is
+	// the replacement's attempt failing (noteEndedReplacement). Zero once the stream answered, for a
 	// stream a restore opened, and for every stream that is not a replacement. Read and written only
 	// by the goroutine that owns the stream, as walk is.
 	replacementOpened time.Time
@@ -169,6 +168,11 @@ type grpcStreamWalk struct {
 	clientKey string
 	isWrite   bool
 	opened    time.Time
+}
+
+// feed is what the subscription is to. Both parts are fixed when it is registered.
+func (sub *grpcActiveSubscription) feed() subscriptionFeed {
+	return subscriptionFeed{params: sub.paramsHash, method: sub.apiName}
 }
 
 // url is endpointURL, read under the subscription's lock: for a caller that holds neither that
@@ -764,11 +768,11 @@ func (dgm *DirectGRPCSubscriptionManager) joinAtOnce(ctx context.Context, hashed
 // their pending open (claimReplacement). The walk is selection's own, with no client's affinity,
 // and opens only on a url that takes a replacement and holds no live stream for the params
 // (takesAReplacement, liveStreamIsOn). A failed attempt holds its url off for replacements
-// (replacementFailed), a stream the node ends with a status before its first message, within the
-// restore's stable time, included (listenForUpstreamMessages), and a client that waited on a walk
-// that opened nothing goes on from where it ended (missed), its relay record taking in the walk's
-// (missedWalk.takeOver). An attempt gives no score sample, as no gRPC subscribe attempt does, and
-// the replacement writes no relay_end.
+// (replacementFailed, or noteEndedReplacement for a stream the node ended before its first message,
+// within the restore's stable time), and a client that waited on a walk that opened nothing goes on
+// from where it ended (missed), its relay record taking in the walk's (missedWalk.takeOver). An
+// attempt gives no score sample, as no gRPC subscribe attempt does, and the replacement writes no
+// relay_end.
 //
 // Not in reject mode (TotalLimitEnforcement), as on WebSocket: the replacement would hold a place
 // of the global limit that a new request's stream is then refused, where main opens it. In warn
@@ -783,8 +787,9 @@ func (dgm *DirectGRPCSubscriptionManager) replaceInBackground(hashedParams, meth
 	if dgm.config.ShouldRejectOnTotalLimit() || !dgm.claimReplacement(hashedParams) {
 		return
 	}
+	feed := subscriptionFeed{method: apiName, params: hashedParams}
 	goesOn := func(url string) bool {
-		return dgm.takesAReplacement(context.Background(), url, apiName) && !dgm.liveStreamIsOn(hashedParams, url)
+		return dgm.takesAReplacement(context.Background(), url, feed) && !dgm.liveStreamIsOn(hashedParams, url)
 	}
 	go func() {
 		// The manager's context: Stop ends the open. No client's relay record is on it: its own
@@ -817,7 +822,7 @@ func (dgm *DirectGRPCSubscriptionManager) replaceInBackground(hashedParams, meth
 			open, attemptErr = dgm.openStreamOn(ctx, attemptCtx, "", endpoint, methodPath, requestData, nil)
 			if attemptErr != nil {
 				missed.failed(endpoint.Url, attemptErr)
-				dgm.replacementFailed(ctx, endpoint.Url, attemptErr)
+				dgm.replacementFailed(ctx, endpoint.Url, failedOpenFeeds(feed, attemptErr), attemptErr)
 			}
 			return attemptErr
 		})
@@ -1483,6 +1488,7 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 				utils.FormatInfo("DirectGRPC: stream ended normally",
 					utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 				)
+				dgm.noteEndedReplacement(activeSub, nil)
 				activeSub.endsFor(subscriptionEndUpstreamEnded)
 				return
 			}
@@ -1500,6 +1506,7 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 				// PERMISSION_DENIED or UNAUTHENTICATED is a refusal of the router, which the
 				// listener's refusal path counts and probes (rulebook Part I R-I; MAG-6269).
 				dgm.observeRefusal(activeSub.endpointURL, err)
+				dgm.noteEndedReplacement(activeSub, err)
 				// A stream the node ended with a status before its first message is the walk's
 				// attempt on this endpoint failing: the walk that placed it, which the stream's
 				// first message ends, goes on to the next endpoint, as it would have past a failed
@@ -1509,15 +1516,6 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 				// restore is for, as a restored stream's is (handleUpstreamDisconnect).
 				walk := activeSub.walk
 				activeSub.walk = nil
-				// A replacement's stream the node ended so is the replacement's attempt failing, as
-				// a refused dial or a refused WebSocket subscribe is: no replacement goes to the url
-				// again until its probe backoff ends (replacementFailed, 830-18). The stream opened
-				// without the node's answer, so the open said nothing about the url (MAG-6553).
-				replacementOpened := activeSub.replacementOpened
-				activeSub.replacementOpened = time.Time{}
-				if !replacementOpened.IsZero() && time.Since(replacementOpened) < dgm.restoreStableAfter && streamEndIsAttemptFailure(err) {
-					dgm.replacementFailed(dgm.ctx, activeSub.endpointURL, err)
-				}
 				if walk != nil && time.Since(walk.opened) < dgm.restoreStableAfter && streamEndIsAttemptFailure(err) {
 					reconnectInFlight = true
 					go dgm.moveRefusedStream(ctx, hashedParams, activeSub, walk, err)
@@ -1542,7 +1540,7 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 				activeSub.walk = nil
 				activeSub.replacementOpened = time.Time{}
 				dgm.rateLimitHoldoff.RecordAnswer(activeSub.endpointURL, activeSub.endpointURL)
-				dgm.replacementHoldoffs().RecordAnswer(activeSub.endpointURL, activeSub.endpointURL)
+				dgm.replacementAnswered(activeSub.endpointURL, activeSub.feed())
 			}
 
 			// Marshal to bytes
@@ -1555,6 +1553,74 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 			// Route to all clients
 			dgm.routeMessageToClients(activeSub, msgBytes)
 		}
+	}
+}
+
+// noteEndedReplacement notes that the node ended activeSub's stream with err, nil for OK. For a
+// replacement opened in the background (replaceInBackground) that the node had not answered, that is
+// the replacement's attempt failing, as a refused dial or a refused WebSocket subscribe is: the stream
+// opened without the node's answer, so the open said nothing about the url (MAG-6553). The url is held
+// off for replacements of the feeds the end speaks for (refusedFeeds). It does nothing for any other
+// stream, nor for a replacement the node accepted: its first message came, or, on a quiet feed, it
+// stayed up for restoreStableAfter.
+//
+// Whatever the node ended the stream with, OK and CANCELLED included: the feed is live on another
+// node, and this one served none of it. streamEndIsAttemptFailure leaves those two out because it
+// answers another question, whether a client's request goes on to the next node and this one is
+// charged for it. A CANCELLED here is the node's, or a proxy's before it: the listener returns first
+// when the subscription's own context ended, and the router closes no connection that carries a stream.
+//
+// The replacement is still restored where any stream is (endOrRestore), even with no client on it. The
+// first message of a stream a restore opens clears the hold-off, so a node that failed for a moment
+// takes replacements again at once.
+func (dgm *DirectGRPCSubscriptionManager) noteEndedReplacement(activeSub *grpcActiveSubscription, err error) {
+	opened := activeSub.replacementOpened
+	activeSub.replacementOpened = time.Time{}
+	if opened.IsZero() || time.Since(opened) >= dgm.restoreStableAfter {
+		return
+	}
+	dgm.holdOffReplacements(activeSub.endpointURL, refusedFeeds(activeSub.feed(), err))
+}
+
+// refusedFeeds is which feeds the end of a replacement speaks for, the ones its node is sent no
+// replacement of for a while: the node ended a replacement of feed with err, nil for OK, before its
+// first message. The parts it leaves empty stand for any:
+//
+//   - feed alone, when the node refused what the request asks for, or closed the stream without a word
+//     (OK, CANCELLED): it may serve the others. Held off for them too, for as long as clients of the
+//     refused feed keep arriving, the url would take none of them, and they would stay on the url out
+//     of rotation beside a node that serves them (MAG-6835).
+//   - every feed of its method, when the node does not offer the method (UNIMPLEMENTED).
+//   - every feed otherwise: the node failed, or refused the router (its credentials, its quota). It
+//     would do the same to the next feed, whose clients would be ended for it (MAG-5868).
+func refusedFeeds(feed subscriptionFeed, err error) subscriptionFeed {
+	switch status.Code(err) {
+	case codes.InvalidArgument, codes.NotFound, codes.OutOfRange, codes.AlreadyExists, codes.FailedPrecondition,
+		codes.OK, codes.Canceled:
+		return feed
+	case codes.Unimplemented:
+		return subscriptionFeed{method: feed.method}
+	default:
+		return subscriptionFeed{}
+	}
+}
+
+// failedOpenFeeds is refusedFeeds for a replacement of feed that failed with err before its stream
+// opened (openStreamOn). The node's status is not in it yet:
+//
+//   - feed alone, when the method's definition does not read its request: it may read the others'.
+//   - every feed of its method, when the router got no definition of the method, the node having
+//     answered that it has none, or that it serves no reflection, or got one that does not stream. The
+//     url may still open a method whose definition the router holds.
+//   - every feed otherwise: the node was not reached, or the lookup failed or was refused.
+func failedOpenFeeds(feed subscriptionFeed, err error) subscriptionFeed {
+	switch {
+	case errors.Is(err, chainlib.ErrSubscriptionRequestNotValidJSON), errors.Is(err, chainlib.ErrSubscriptionRequestDoesNotDecode):
+		return feed
+	case errors.Is(err, chainlib.ErrSubscriptionMethodNotServerStreaming), routersession.NodeGivesNoDefinition(err):
+		return subscriptionFeed{method: feed.method}
+	default:
+		return subscriptionFeed{}
 	}
 }
 

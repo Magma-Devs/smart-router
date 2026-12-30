@@ -62,8 +62,8 @@ func TestStickyClaimCounts_APodReadingBackItsOwnClaimCountsAdopted(t *testing.T)
 // reset clears the pod's local pins (ResetTransientFailureState) and flushes the cache that holds the
 // claims (one backend serves both), so the pod's next request makes a new claim rather than reading one
 // back: claimed moves, adopted does not. The pins go through Clear(), not invalidateStickyPin, so
-// invalidated does not move either. A peer that kept its confirmed pin never re-reads the registry, and
-// keeps serving the upstream the flushed claim named: the fleet is split until that pin ages out.
+// invalidated does not move either. A peer that kept its confirmed pin does not read the registry at once, and
+// keeps serving the upstream the flushed claim named: the fleet is split until that pod's next read of the registry.
 func TestStickyClaimCounts_AResetReclaimsRatherThanAdopts(t *testing.T) {
 	store := newFakeSharedSticky()
 	pod := stickyCSM(t, store)
@@ -142,5 +142,7 @@ func TestStickyClaimCounts_EveryOutcomeHasASlot(t *testing.T) {
 		"error":        5,
 		"no_candidate": 6,
 		"invalidated":  7,
+		"confirmed":    8,
+		"moved":        9,
 	}, counts)
 }

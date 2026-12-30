@@ -119,6 +119,9 @@ type RPCSmartRouterServer struct {
 
 	// Largest reply body tryCacheWriteResolved writes (--cache-max-entry-bytes); 0 = no cap.
 	cacheMaxEntryBytes int64
+	// Share of a block an answer filed under the newest block is kept for
+	// (--cache-latest-block-share); 0 = the chain's short lifetime.
+	cacheLatestBlockShare float64
 	// True with --additional-cache-metrics: the server records what the cache step decided for each
 	// request (cache_decisions.go). Set with cacheFlights by setAdditionalCacheMetrics.
 	additionalCacheMetrics bool
@@ -184,6 +187,9 @@ type RPCSmartRouterServer struct {
 	// urlOutSeen is what the probe loop's last cycle saw of the urls out of rotation (MAG-5244,
 	// url_out_of_rotation.go). Touched only by the probe loop.
 	urlOutSeen urlOutSeen
+	// configuredRoutes is the routes this listener's node urls are configured to serve, whose urls
+	// the probe loop counts (MAG-6837, route_urls.go). Set before ServeRPCRequests, read-only after.
+	configuredRoutes map[routeKey]configuredRoute
 	// refusals is the refusal path (MAG-6269, refusal_path.go): a url that refuses the router is
 	// probed at once and leaves rotation when the probe is refused too. Nil — off — on a server
 	// ServeRPCRequests did not start, as in tests that build one by hand.
@@ -229,6 +235,7 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 	rpcss.secondaryCache = secondaryCache
 	rpcss.secondaryCacheTimeout = secondaryCacheTimeout
 	rpcss.cacheMaxEntryBytes = cacheMaxEntryBytes
+	rpcss.cacheLatestBlockShare = cmdFlags.CacheLatestBlockShare
 	rpcss.setAdditionalCacheMetrics(additionalCacheMetrics)
 	rpcss.setInflightMerge(cmdFlags.InflightMerge, cmdFlags.InflightMergeWait)
 	if listenEndpoint.ApiInterface == spectypes.APIInterfaceJsonRPC {
@@ -390,6 +397,8 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 		// Every block a url answered this pod with, polls and relays, into the per-chain tip's
 		// freshness and its bound on a sole voter's jump (MAG-5080).
 		OnAnswer: rpcss.onEndpointAnswer,
+		// The highest block an answer can hold and still count for the head-stall rule (MAG-6848).
+		AnswerCeiling: rpcss.chainState.GetAnswerCeiling,
 		// Each url's head on rpc_endpoint_url_latest_block, on every answered poll (MAG-4204).
 		OnPollBlock: rpcss.onEndpointPollBlock,
 		// Every poll's outcome, for the refusal path: a refused poll is a refusal, a clean one
@@ -3620,7 +3629,8 @@ type cachedEntryRead struct {
 // batch check's verdict. Each entry passed over is a reply this router never writes
 // (tryCacheWriteResolved), so a hit on one must come from a router before the rule or from another
 // writer, and serving it would replay what the rule keeps out of the cache:
-//   - a JSON-RPC or Tendermint RPC result of null or [] (uncachedReplyReason, MAG-5249);
+//   - a JSON-RPC or Tendermint RPC result of null or [], less the [] that traces a block with no transactions
+//     (uncachedReplyReason, MAG-5249; emptyBlockAnswerKept);
 //   - a batch reply whose element count differs from the request's (uncachedReplyReason, MAG-5061;
 //     Part I R-O). Its ids are the sender's to read (common.JSONRPCBatchReplyMismatch, ticket 5248);
 //   - a batch with an element its chain's rule reads as failed, which the router never caches
@@ -4381,6 +4391,11 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 		// with Router-Retries 0, silently (MAG-4123). The request fails instead, naming the lag.
 		// Cross-validation overrides pins, so it keeps the retry.
 		if relayProcessor.GetSelection() != relaycore.CrossValidation && relaycore.PinnedByDirectives(protocolMessage.GetDirectiveHeaders()) {
+			for _, session := range failedSessions {
+				if direct, ok := session.Session.Connection.(*routersession.DirectRPCSessionConnection); ok && direct.Endpoint != nil {
+					direct.Endpoint.NoteStaleRefusal()
+				}
+			}
 			return pinnedConsistencyRejection(ctx, failedSessions, lags)
 		}
 		// This is a request-time candidate-set failure (the whole batch was filtered out before any relay
@@ -5062,8 +5077,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 					singleSession,
 					latestBlock, // latestServicedBlock
 					chainlib.GetComputeUnits(protocolMessage), // specComputeUnits
-					relayLatency, // currentLatency
-					singleSession.CalculateExpectedLatency(relayTimeout), // expectedLatency
+					relayLatency,        // currentLatency
 					syncGap,             // Real syncGap (detect lagging endpoints)
 					numSessions,         // numOfEndpoints (int)
 					uint64(numSessions), // providersCount (uint64)
@@ -5769,6 +5783,8 @@ func (rpcss *RPCSmartRouterServer) runProbeCycle(appender probeQoSAppender, cfg 
 	rpcss.updateParking(endpoints, startedAt)
 	// MAG-5244: last, so the per-url gauge shows what the re-enable pass and the head-stall step left.
 	rpcss.publishURLsOutOfRotation(endpoints)
+	// MAG-6837: beside it, from the same state.
+	rpcss.publishRouteURLs(endpoints)
 	// MAG-5868: on the rotation this cycle settled, end the subscriptions still on a url that left
 	// it and stayed out for the head-stall grace, for their clients to subscribe again elsewhere.
 	rpcss.endSubscriptionsOutOfRotation(startedAt)
@@ -5950,6 +5966,7 @@ func runProbeCycleCore(
 		scored++
 		obs, _ := getObservation(ep.Endpoint.NetworkAddress)
 		verdict := probing.RenderEndpointVerdict(obs, baseline, hasBaseline, now, cfg)
+		ep.Endpoint.RecordPollOutcome(obs.PollUnanswered(), verdict.Alive)
 		// Proactive re-enable from POST-DISABLE successful-poll evidence only (F1). RecordProbeVerdict
 		// releases the endpoint mutex before returning, so onRecover (which takes csm.lock) cannot
 		// nest under endpoint.mu — no lock-order inversion (F2).
@@ -6827,11 +6844,11 @@ func unverifiedURL(endpoint *routersession.Endpoint) bool {
 // - Quorum is enabled (quorum requires fresh endpoint validation)
 // - Request is stateful or node-bound, or its GraphQL field, gRPC method or REST path is on a never-cache list (cacheExclusionReason)
 // - Request carries router-force-cache-refresh, which neither reads nor writes the cache
-// - Request is pinned to a node by router-select-provider or router-stickiness (nodePinDirective)
+// - Request chose its node with router-select-provider, router-stickiness or router-providers-block (nodeSteeringDirective)
 // - Response is a node error, or a batch with a failed element (HasFailedBatchElement)
 // - Response body is larger than cacheMaxEntryBytes (--cache-max-entry-bytes)
 // - Requested block is NOT_APPLICABLE
-// - Reply is a JSON-RPC or Tendermint result of null or [], or a batch with such an element (uncachedReplyReason)
+// - Reply is a JSON-RPC or Tendermint result of null or [], or a batch with such an element (uncachedReplyReason), less the [] that traces a block with no transactions (emptyBlockAnswerKept)
 // - Reply is a batch whose element count differs from the request's (uncachedReplyReason, Part I R-O)
 // - REST reply answers nothing ({}, an error document) for a concrete block at or below the router's tip (noAnswerForBlockAtOrBelowTip)
 // - Reply is a GraphQL reply with an error, or with a root field that is null or [] (graphQLReplyCacheExclusion)
@@ -6926,7 +6943,8 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 // cacheWrite is what decideCacheWrite decided to store for one reply.
 type cacheWrite struct {
 	// set is the entry as the backend takes it. Its Response is a snapshot private to the write
-	// (cacheWriteReplySnapshot), and its KeepFor is set by the write itself.
+	// (cacheWriteReplySnapshot). Its KeepFor is the hold of an answer filed under the newest block
+	// (latestAnswerHold); a block trace's own hold (byHashKeepFor) is set by the write itself.
 	set *pairingtypes.RelayCacheSet
 	// byHash is identityKeyed's answer for the request.
 	byHash bool
@@ -6967,16 +6985,16 @@ func (rpcss *RPCSmartRouterServer) decideCacheWrite(
 		return cacheWrite{}, common.CacheWriteSkipForceRefresh
 	}
 
-	// A pinned request is answered by the node it is pinned to, never from the cache, and its
-	// answer stays with it: it is one node's view, which the caller asked for, not the chain's
-	// (MAG-5249; nodePinDirective). An exclusion list is not a pin and its answer is written.
-	if pin := nodePinDirective(protocolMessage); pin != "" {
-		utils.FormatDebug("cache write skipped: the request is pinned to a node",
+	// A request that chose its node is answered by a node the caller allows, never from the cache,
+	// and its answer stays with it: it is that node's view, which the caller asked for, not the
+	// chain's (MAG-5249, MAG-6688; nodeSteeringDirective).
+	if directive := nodeSteeringDirective(protocolMessage); directive != "" {
+		utils.FormatDebug("cache write skipped: the caller chose the node",
 			utils.LogAttr("api", protocolMessage.GetApi().Name),
-			utils.LogAttr("directive", pin),
+			utils.LogAttr("directive", directive),
 			utils.LogAttr("GUID", ctx),
 		)
-		return cacheWrite{}, common.CacheWriteSkipNodePin
+		return cacheWrite{}, nodeSteeringWriteSkip(directive)
 	}
 
 	// Skip if this is a node error
@@ -7077,7 +7095,8 @@ func (rpcss *RPCSmartRouterServer) decideCacheWrite(
 	// A JSON-RPC or Tendermint result of null or [], in a single reply or in any element of a batch,
 	// can be a lagging node's miss as easily as the chain's answer, and the cache cannot tell the two
 	// apart. Written, it would be replayed to every caller as "not there" for the entry's lifetime
-	// (MAG-5249, MAG-4124, MAG-5201). A batch reply with more or fewer elements than the request is no
+	// (MAG-5249, MAG-4124, MAG-5201). The [] that traces a block with no transactions is the exception
+	// (emptyBlockAnswerKept). A batch reply with more or fewer elements than the request is no
 	// whole answer either (MAG-5061, Part I R-O). The caller that drew either still gets it; only the
 	// replay is refused.
 	if why := uncachedReplyReason(protocolMessage, apiInterface, relayResult.Reply.Data); why != "" {
@@ -7191,6 +7210,8 @@ func (rpcss *RPCSmartRouterServer) decideCacheWrite(
 	// backfill is filed under the block its entry was found at, and the newest block needs a
 	// known tip and an answer that is not older than it.
 	requestedBlockForCache := key.block
+	// How long an answer filed under the newest block is kept: zero keeps the chain's short lifetime.
+	var latestHold time.Duration
 	switch {
 	case byHash:
 		// An answer identified by the object it names lives under one constant key on
@@ -7233,6 +7254,10 @@ func (rpcss *RPCSmartRouterServer) decideCacheWrite(
 			)
 			return cacheWrite{}, common.CacheWriteSkipOlderThanTip
 		}
+		// Only here: this answer came from a node a moment ago and is filed under the tip the
+		// request was parsed at. A copy written back from the secondary tier has an age this
+		// router does not know, and a numbered block names a block that can still change.
+		latestHold = latestAnswerHold(rpcss.cacheLatestBlockShare, averageBlockTime)
 	}
 
 	// EARLIEST (-3), PENDING (-4), SAFE (-5) and FINALIZED (-6) are never resolved to a
@@ -7311,6 +7336,7 @@ func (rpcss *RPCSmartRouterServer) decideCacheWrite(
 			// and the response path keeps mutating relayResult, so reading a field off it there
 			// would be a cross-goroutine read of live state.
 			StatusCode: statusCode,
+			KeepFor:    int64(latestHold),
 		},
 		byHash:               byHash,
 		requestedBlock:       requestedBlock,
@@ -7424,7 +7450,8 @@ func resolvePinDirectives(ctx context.Context, directiveHeaders map[string]strin
 // once (relaycore.PinnedUpstreamUnservable), so no resend runs selection without the pin. The
 // client gets an error rather than another node's answer. The session keeps its choice: a
 // lagging upstream is not a dead one, and the health machinery, not this gate, decides when a
-// stalled upstream leaves the pool and with it the pin.
+// stalled upstream leaves the pool and with it the pin. The gate only tells it of the refusal
+// (Endpoint.NoteStaleRefusal), which counts for an upstream that has stopped answering.
 func pinnedConsistencyRejection(ctx context.Context, failed routersession.SessionsMap, lags map[string]consistencyLag) error {
 	attrs := []utils.Attribute{utils.LogAttr("GUID", ctx)}
 	for provider := range failed {
@@ -7561,7 +7588,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 		} else if directive := nodeSteeringDirective(protocolMessage); directive != "" {
 			rpcss.cacheLookupBypassed(ctx, &cacheReport, protocolMessage, common.CacheBypassNodeSteering)
 			// The caller chose the node that answers, and a cached answer may be any node's
-			// (MAG-3520, MAG-3864). The chosen node's answer is still written to the cache.
+			// (MAG-3520, MAG-3864). The answer is not written either (tryCacheWriteResolved).
 			utils.FormatDebug("Cache bypassed due to a node-steering directive",
 				utils.LogAttr("GUID", ctx),
 				utils.LogAttr("cacheActive", true),
@@ -8393,17 +8420,14 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 // attemptClocks returns a direct relay's window and its attempt budget, how long one attempt may
 // live.
 //
-// The window is chainlib.GetRelayTimeout's, as it always was on the send path. The session's
-// expected latency (CalculateExpectedLatency, half the window) and the gRPC reflection pre-check in
-// relayInnerDirect read it.
+// The window is chainlib.GetRelayTimeout's. The gRPC reflection pre-check in relayInnerDirect reads it.
 //
 // The attempt budget is the processing budget from GetProcessingTimeout, the one the state machine
 // runs on, except for a copy of a write. That copy gets common.WriteCopyBudget, computed from the
 // state machine's window and that budget, so a silent node no longer holds the caller for the whole
 // processing budget (MAG-4067). The state machine's window is GetProcessingTimeout's, not the one
 // above: it pins Sui's gRPC ExecuteTransaction at 80s, so those copies keep 80s instead of the
-// floor. The pin reaches nothing else here: a Sui execute's latency is scored, and its pre-check
-// bounded, by the same window as before.
+// floor. The pin reaches nothing else here: a Sui execute's pre-check is bounded by the window.
 //
 // A copy that never answers ends at its attempt budget plus the url's own timeout
 // (LowerContextTimeoutWithDuration), counted from after any gRPC reflection pre-check.
@@ -8452,18 +8476,18 @@ func (rpcss *RPCSmartRouterServer) getExtensionsFromDirectiveHeaders(directiveHe
 	extensionsStr, ok := directiveHeaders[common.EXTENSION_OVERRIDE_HEADER_NAME]
 	if ok {
 		utils.FormatTrace("[Archive Debug] Found extension override header", utils.LogAttr("extensionsStr", extensionsStr))
-		extensions := strings.Split(extensionsStr, ",")
-		var unknownErr error
-		_, extensions, unknownErr = rpcss.chainParser.SeparateAddonsExtensions(context.Background(), extensions)
+		if common.AsksForNoExtensions(extensionsStr) {
+			// The request goes out without the extensions the router would add. Read before the
+			// spec's names, which "none" is not one of (MAG-6713).
+			return extensionslib.ExtensionInfo{LatestBlock: rpcss.getLatestBlockAllowStale(), ExtensionOverride: []string{}}
+		}
+		_, extensions, unknownErr := rpcss.chainParser.SeparateAddonsExtensions(context.Background(), common.RequestedExtensionNames(extensionsStr))
 		if unknownErr != nil {
 			// The relay goes on without the name: say which one was dropped (MAG-5731).
 			utils.FormatDebugErr("ignoring an extension override name this spec does not define", unknownErr)
 		}
 		utils.FormatTrace("[Archive Debug] Processed extensions", utils.LogAttr("extensions", extensions))
-		if len(extensions) == 1 && extensions[0] == "none" {
-			// none eliminates existing extensions
-			return extensionslib.ExtensionInfo{LatestBlock: rpcss.getLatestBlockAllowStale(), ExtensionOverride: []string{}}
-		} else if len(extensions) > 0 {
+		if len(extensions) > 0 {
 			// All extensions from headers use AdditionalExtensions (consistent behavior)
 			utils.FormatTrace("[Archive Debug] Using AdditionalExtensions for all header extensions", utils.LogAttr("extensions", extensions))
 			return extensionslib.ExtensionInfo{LatestBlock: rpcss.getLatestBlockAllowStale(), AdditionalExtensions: extensions}

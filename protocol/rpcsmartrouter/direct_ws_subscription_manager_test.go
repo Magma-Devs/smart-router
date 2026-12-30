@@ -73,6 +73,10 @@ type mockSubscriptionServer struct {
 	refusing     atomic.Bool
 	refusedDials atomic.Int32
 
+	// refuseUpgrades, when set, is the HTTP status the node answers every new connection with, as one
+	// that rejects the router's key or limits its rate does.
+	refuseUpgrades atomic.Int32
+
 	// unsubscribeUnanswered makes the node apply an unsubscribe and never answer it, as some
 	// gateways do: the router's call runs out its deadline.
 	unsubscribeUnanswered atomic.Bool
@@ -89,6 +93,11 @@ type mockSubscriptionServer struct {
 	// with instead: which refusal it is decides whether the router may try another endpoint
 	// (MAG-4730).
 	subscribeRefusal atomic.Pointer[rpcclient.JsonError]
+
+	// refuseFeed, when set, is asked for each subscribe's refusal by its method and params: the error
+	// object the node answers it with, or nil to serve it. A node refuses one feed and serves another
+	// so (MAG-6836).
+	refuseFeed atomic.Pointer[func(method string, params any) *rpcclient.JsonError]
 
 	// dropSubscribes makes the node read a subscribe and drop the socket without answering it,
 	// as a node that crashes or a proxy that cuts the connection does: the request reached it.
@@ -108,6 +117,11 @@ type mockSubscriptionServer struct {
 	// silent makes the node keep every subscription it acknowledged and push nothing on any, as
 	// a gateway that acknowledges a subscribe and delivers no notification does.
 	silent atomic.Bool
+}
+
+// refuseUpgradesWith makes the node answer every new connection with an HTTP status.
+func (ms *mockSubscriptionServer) refuseUpgradesWith(status int) {
+	ms.refuseUpgrades.Store(int32(status))
 }
 
 // setRefusing turns the node's outage on or off.
@@ -140,6 +154,10 @@ func (ms *mockSubscriptionServer) handleWS(w http.ResponseWriter, r *http.Reques
 	if ms.refusing.Load() {
 		ms.refusedDials.Add(1)
 		http.Error(w, "node down", http.StatusServiceUnavailable)
+		return
+	}
+	if status := ms.refuseUpgrades.Load(); status != 0 {
+		http.Error(w, "refused", int(status))
 		return
 	}
 	conn, err := ms.upgrader.Upgrade(w, r, nil)
@@ -208,7 +226,11 @@ func (ms *mockSubscriptionServer) handleWS(w http.ResponseWriter, r *http.Reques
 			return // the subscribe arrived; the deferred close drops the socket unanswered
 		}
 
-		if refusal := ms.subscribeRefusal.Load(); refusal != nil {
+		refusal := ms.subscribeRefusal.Load()
+		if refuse := ms.refuseFeed.Load(); refuse != nil && refusal == nil {
+			refusal = (*refuse)(req.Method, req.Params)
+		}
+		if refusal != nil {
 			errorObject := map[string]interface{}{"code": refusal.Code, "message": refusal.Message}
 			if refusal.Data != nil {
 				errorObject["data"] = refusal.Data

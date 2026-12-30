@@ -220,7 +220,7 @@ func (jm JsonrpcMessage) NewParsableRPCInput(input json.RawMessage) (parser.RPCI
 	msg := &JsonrpcMessage{}
 	err := json.Unmarshal(input, msg)
 	if err != nil {
-		return nil, utils.FormatErrorSilent("failed unmarshaling JsonrpcMessage", err, utils.Attribute{Key: "input", Value: input})
+		return nil, utils.FormatErrorSilent("failed unmarshaling JsonrpcMessage", err, utils.Attribute{Key: "input", Value: parser.CapStringLen(string(input))})
 	}
 
 	return ParsableRPCInput{Result: msg.Result, Error: msg.Error}, nil

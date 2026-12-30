@@ -248,7 +248,7 @@ func TestPinnedProvider_UnknownNameWithEmptyPoolDoesNotRelease(t *testing.T) {
 	blockEveryPrimary(csm)
 
 	// Ordinary traffic cannot move this state: it is served by backup and returns before the
-	// release. The pinned path has no backup tier by design, so it reaches the guard alone.
+	// release. A pin never falls through to the backup tier, so it reaches the guard alone.
 	for i := 0; i < 3; i++ {
 		_, err := csm.GetSessions(ctx, 1, cuForFirstRequest, NewUsedProviders(nil), servicedBlockNumber, "", nil, common.NO_STATE, 0, "", "")
 		require.NoError(t, err)

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
@@ -36,9 +36,9 @@ func TestRelayHTTP_RequestLineBuildsNothingBelowDebug(t *testing.T) {
 		received     []httpRelayRequest
 		logSafeCalls int
 	)
-	app := fiber.New(fiber.Config{DisableStartupMessage: true})
+	app := fiber.New()
 	app.Post("/", base.relayHTTP(httpRelaySpec{
-		request: func(fiberCtx *fiber.Ctx) httpRelayRequest {
+		request: func(fiberCtx fiber.Ctx) httpRelayRequest {
 			return httpRelayRequest{body: string(fiberCtx.Body()), logMethod: http.MethodPost, logPath: "/"}
 		},
 		logReceived: func(_ context.Context, _ uint64, _, _ string, req httpRelayRequest, _ []pairingtypes.Metadata) {

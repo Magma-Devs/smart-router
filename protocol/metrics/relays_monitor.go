@@ -124,10 +124,10 @@ func (sem *RelaysMonitor) Start(ctx context.Context) {
 		return
 	}
 
-	// We run the relaySender right away, because we call this function from the RPCConsumerServer on it's initialization.
+	// We run the relaySender right away, because RPCSmartRouterServer calls this function when it starts serving.
 	// This means that the relaySender will be called right away, and we don't have to wait for the ticker to fire.
 	// There is a difference between the first call to relaySender and the subsequent calls.
-	// To see the difference, please refer to the call to NewRelaysMonitor in RPCConsumerServer.
+	// To see the difference, please refer to the call to NewRelaysMonitor in rpcsmartrouter.go.
 
 	// One goroutine runs every probe, the first included: the boot probe can take ~30s, and a
 	// ProbeSoon during it must not start a second relaySender beside it.

@@ -1264,16 +1264,28 @@ func (csm *SessionManager) providerLacksURLForMethod(address string, addon strin
 }
 
 // selectedProviderLacksURLForMethod reports whether the provider a router-select-provider header names
-// has no url for relayRoute's method in its config. The name is resolved as selection resolves it
-// (resolveSelectedProviderAddress, among the providers serving the add-on and extensions). A name
-// that matches no such provider, or more than one, is left to selection's own refusal.
+// has no url for relayRoute's method in its config. The name is resolved by the function selection
+// resolves a header with (resolveHeaderProviderLocked), among the primaries and the unblocked backups
+// serving the add-on and extensions (MAG-6802). A name selection would refuse is left to selection's
+// own refusal, so allow-retry never drops it and sends the request to the rest of the pool: a name
+// that matches no such provider or more than one, an exact name whose provider cannot take the
+// request, and a third spelling of a primary and a backup.
 func (csm *SessionManager) selectedProviderLacksURLForMethod(ctx context.Context, selectedProvider string, addon string, extensions []string, relayRoute *RelayRoute) bool {
 	if relayRoute.method() == "" {
 		return false
 	}
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
-	address, ambiguous := resolveSelectedProviderAddress(selectedProvider, csm.getValidAddresses(addon, extensions, ctx))
+	candidates := slices.Clone(csm.getValidAddresses(addon, extensions, ctx))
+	for backupAddress, backup := range csm.backupProviders {
+		if _, blocked := csm.blockedBackupProviders[backupAddress]; blocked {
+			continue
+		}
+		if backup.IsSupportingAddon(addon) && backup.IsSupportingExtensions(extensions, ctx) {
+			candidates = append(candidates, backupAddress)
+		}
+	}
+	address, ambiguous := csm.resolveHeaderProviderLocked(selectedProvider, candidates)
 	if address == "" || len(ambiguous) > 0 {
 		return false
 	}
@@ -1924,6 +1936,18 @@ func (csm *SessionManager) releaseCouldServeThisRequest(ignored map[string]struc
 	}
 
 	if selectedProvider != "" {
+		// A name that spells a backup exactly is that backup's (MAG-6802), and a release brings back
+		// primaries only: it cannot serve a pin on a blocked backup, and must not release the
+		// primary whose name differs from it only in case.
+		if _, backup := csm.backupProviders[selectedProvider]; backup {
+			return "", false
+		}
+		// A name that spells no provider exactly and matches one in each tier by case is refused by
+		// selection as matching more than one, so a release cannot serve it either: without this the
+		// primary of the two was released and answered.
+		if len(csm.caseTwinsAcrossTiersLocked(selectedProvider)) > 0 {
+			return "", false
+		}
 		// A release refills the pool with the capable pairing addresses, so resolve the pin against
 		// those, the way getValidProviderAddresses will resolve it once the pool is back. An exact
 		// spelling wins and a single case-insensitive match is accepted. A name that is not there,
@@ -2173,7 +2197,8 @@ func (csm *SessionManager) getSessionWithProviderOrError(ctx context.Context, wa
 			utils.FormatDebug("Successfully got session from blocked providers", utils.LogAttr("GUID", ctx))
 		} else if errors.Is(err, SelectedProviderUnavailableError) {
 			// A pinned request must never fall through to a provider the caller did not ask for, so
-			// neither the backup tier nor the blocked-provider walk applies here. But an empty pool
+			// neither the backup tier nor the blocked-provider walk applies here (a header naming a
+			// usable backup was served by it in selection, MAG-6802). But an empty pool
 			// still has to give the pinned provider back, as the old top-of-GetSessions reset did:
 			// without this, router-select-provider stops resolving the moment every provider is
 			// blocked, even though the pinned provider is sitting in that blocked list. Only that
@@ -2210,7 +2235,7 @@ type GetSessionsOptions struct {
 	// when it could not. Unlike a header pin it is the router's preference rather than the caller's
 	// demand: it never fails a request, never releases the blocked list, never outranks the caller's
 	// router-select-provider or router-stickiness, and is ignored under a group-diversity policy. It may
-	// name a backup, which a header pin cannot reach. Read-your-writes pins use it (MAG-4032).
+	// name a backup, as a header pin may (MAG-6802). Read-your-writes pins use it (MAG-4032).
 	PreferredProvider string
 	// MinGroups > 1 makes selection fan out across at least this many distinct provider groups so a
 	// group-diversity cross-validation policy can be satisfied. Default 0/1 means group-blind selection.
@@ -2352,6 +2377,12 @@ func (csm *SessionManager) GetSessions(ctx context.Context, wantedProviderNumber
 		selectedProvider = ""
 	}
 
+	// Read here, after the allow-retry drop above and before a sticky claim below can fill
+	// selectedProvider: a value still set at this point is the caller's own header. A claim only
+	// resolves when it is empty, also behind a header the drop above removed, so a claim is never
+	// taken for a header (MAG-6802).
+	selectedByHeader := selectedProvider != ""
+
 	// Cross-pod stickiness resolves BEFORE any lock is taken, because it may call the fleet
 	// store and no network round trip may happen while csm.lock is held.
 	//
@@ -2368,25 +2399,29 @@ func (csm *SessionManager) GetSessions(ctx context.Context, wantedProviderNumber
 	// reaches the sticky block — and naming a provider explicitly is the more specific ask of
 	// the two. Resolving stickiness here unconditionally would silently invert it, and only on
 	// deployments running --shared-state.
+	unclaimed := false // a sticky request no primary can take
 	if stickiness != "" && selectedProvider == "" && csm.sharedSticky != nil {
-		resolved, localKey, stickyErr := csm.resolveStickyPin(ctx, stickiness, cuNeededForSession, requestedBlock, addon, common.GetExtensionNames(extensions), relayRoute, stateful)
+		resolved, localKey, stickyErr := csm.resolveStickyPin(ctx, stickiness, usedProviders, cuNeededForSession, requestedBlock, addon, common.GetExtensionNames(extensions), relayRoute, stateful)
 		switch {
 		case errors.Is(stickyErr, PairingListEmptyError):
-			// This pod has no PRIMARY upstream to claim. Claims only ever name primaries today,
-			// so there is nothing here to be consistent with — and failing closed would buy the
-			// caller nothing while costing it the backup tier that ordinary traffic still gets.
+			// This pod has no PRIMARY upstream to claim, and the session holds no claim on one that
+			// can serve it. Claims only ever name primaries today, so there is nothing here to be
+			// consistent with — and failing closed would buy the caller nothing while costing it
+			// the backup tier that ordinary traffic still gets.
 			//
-			// Without this, an all-primaries-blocked incident hard-failed every NEW sticky
-			// session while identical traffic without the header was served from backups. Fail
-			// closed protects a claim that exists; it must not invent an outage where no claim
-			// could be made in the first place.
+			// Without this, an all-primaries-blocked incident hard-failed every sticky session
+			// while identical traffic without the header was served from backups. A claim already
+			// made is left in the registry: the session is back on its node if that returns first.
 			//
-			// The request proceeds unclaimed: normal selection runs, which is what reaches the
-			// backup cascade. The session is simply not pinned until primaries return. Backup
+			// The request proceeds unclaimed: normal selection runs, kept off the providers that are
+			// down (ignoreDownProviders), which is what reaches the backup cascade. The session is
+			// simply not pinned until primaries return, though the request still gets one attempt
+			// only: the retry policy reads the header (relaycore.PinnedByDirectives). Backup
 			// providers becoming claimable is separate work.
 			utils.FormatDebug("sticky session: no primary upstream to claim, serving unpinned",
 				utils.LogAttr("chainID", csm.rpcEndpoint.ChainID), utils.LogAttr("GUID", ctx))
 			stickiness = ""
+			unclaimed = true
 		case stickyErr != nil:
 			return nil, stickyErr
 		case csm.providerLacksURLForMethod(resolved, addon, common.GetExtensionNames(extensions), relayRoute):
@@ -2406,9 +2441,9 @@ func (csm *SessionManager) GetSessions(ctx context.Context, wantedProviderNumber
 			selectedProvider = resolved
 			stickiness = ""
 		}
-		// A resolved claim is enforced as a hard pin below, so an upstream that is no longer
-		// selectable here fails this request. Drop the local claim on that outcome, or the fast
-		// path replays the same dead decision on every following request until it ages out.
+		// A resolved claim is enforced as a hard pin below, so an upstream that stopped being
+		// selectable here since the claim was resolved fails this request. Drop the local claim on
+		// that outcome, so the next request reads the registry and moves the session if it must.
 		defer func() {
 			// selectedProvider is empty on the unpinned fall-through above, so this only ever
 			// fires for a request that actually routed on a claim.
@@ -2449,6 +2484,7 @@ func (csm *SessionManager) GetSessions(ctx context.Context, wantedProviderNumber
 		triedByThisRequest: maps.Clone(initUnwantedProviders),
 		currentEpoch:       csm.atomicReadCurrentEpoch(),
 		crossValidation:    len(opts) > 0 && opts[0].CrossValidation,
+		selectedByHeader:   selectedByHeader,
 	}
 	if len(opts) > 0 {
 		tempIgnoredProviders.requiredBlock = opts[0].RequiredBlock
@@ -2457,6 +2493,9 @@ func (csm *SessionManager) GetSessions(ctx context.Context, wantedProviderNumber
 	// directive of the caller's outranks the router's own preference.
 	if selectedProvider == "" && stickiness == "" && len(opts) > 0 {
 		tempIgnoredProviders.preferredProvider = opts[0].PreferredProvider
+	}
+	if unclaimed {
+		csm.ignoreDownProviders(ctx, tempIgnoredProviders, addon, extensionNames, relayRoute, stateful)
 	}
 	utils.FormatTrace("GetSessions tempIgnoredProviders", utils.LogAttr("tempIgnoredProviders", tempIgnoredProviders), utils.LogAttr("GUID", ctx))
 
@@ -2660,6 +2699,12 @@ func (csm *SessionManager) GetSessions(ctx context.Context, wantedProviderNumber
 // enabling the backup tier widens the broadcast instead of evicting primaries from it.
 const statefulFanoutPerTier = 10
 
+// broadcastsWrite reports whether a relay of this statefulness goes to every provider and not to one.
+// The cost strategy sends a write to one provider.
+func (csm *SessionManager) broadcastsWrite(stateful uint32) bool {
+	return stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS && csm.providerOptimizer.Strategy() != provideroptimizer.StrategyCost
+}
+
 // getProvidersForStatefulCalls returns the providers a stateful relay broadcasts to.
 //
 // The primary tier is always included. The backup tier is appended only when this chain enables it
@@ -2712,7 +2757,7 @@ func (csm *SessionManager) getProvidersForStatefulCalls(ctx context.Context, val
 // keeps the fallback chain too. A write's route carries no extension the caller names (ParseRelay):
 // extensions describe the blocks a request reads.
 func (csm *SessionManager) writeBroadcastsPastEjectedPrimaries(ctx context.Context, stateful uint32, selectedProvider, stickiness string, ignored *ignoredProviders, addon string, extensions []string) bool {
-	if stateful != common.CONSISTENCY_SELECT_ALL_PROVIDERS || csm.providerOptimizer.Strategy() == provideroptimizer.StrategyCost {
+	if !csm.broadcastsWrite(stateful) {
 		return false
 	}
 	if selectedProvider != "" || stickiness != "" || ignored.crossValidation {
@@ -2957,6 +3002,65 @@ func (csm *SessionManager) providerByAddress(address string) *ProviderSessions {
 		return provider
 	}
 	return csm.backupProviders[address]
+}
+
+// resolveHeaderProviderLocked resolves the name a router-select-provider header carries to one of
+// candidates, the providers that can take the request. Selection and the allow-retry method check
+// both call it, so the two cannot disagree on which provider a header names (MAG-6802). It is
+// resolveSelectedProviderAddress with two rules on top:
+//
+//   - A name that spells a provider of this router exactly is that provider or nothing. When that
+//     provider is not among candidates (it is blocked, or lacks the add-on or the method), a provider
+//     whose name differs from it only in case, a primary or a backup, is not the one the caller asked
+//     for: the name resolves to nothing, and is not folded. This holds for two primaries with such
+//     names too, where the other one used to answer.
+//   - A name that spells no provider exactly and matches one in each tier by case is returned as
+//     ambiguous, whatever their state. candidates leave out a provider that cannot take the request,
+//     so with one of the two blocked the other would be the only match and would answer: the node
+//     that answers would follow which one is healthy.
+//
+// csm must be rlocked here.
+func (csm *SessionManager) resolveHeaderProviderLocked(name string, candidates []string) (address string, ambiguous []string) {
+	address, ambiguous = resolveSelectedProviderAddress(name, candidates)
+	if address != name && csm.providerByAddress(name) != nil {
+		return "", nil
+	}
+	if twins := csm.caseTwinsAcrossTiersLocked(name); len(twins) > 0 {
+		return "", twins
+	}
+	return address, ambiguous
+}
+
+// caseTwinsAcrossTiersLocked returns the providers whose names equal name ignoring case, sorted, when
+// name spells none of them exactly and they are spread over both tiers: at least one primary and at
+// least one backup. Every provider of the route counts, blocked or not, so the answer does not move
+// with their health (MAG-6802). It returns nil otherwise, also for names that differ only in case
+// inside one tier, which resolveSelectedProviderAddress judges among the providers that can take the
+// request, as before.
+//
+// csm must be rlocked here.
+func (csm *SessionManager) caseTwinsAcrossTiersLocked(name string) []string {
+	if csm.providerByAddress(name) != nil {
+		return nil
+	}
+	var twins []string
+	primaries := 0
+	for address := range csm.pairing {
+		if strings.EqualFold(address, name) {
+			twins = append(twins, address)
+			primaries++
+		}
+	}
+	for address := range csm.backupProviders {
+		if strings.EqualFold(address, name) {
+			twins = append(twins, address)
+		}
+	}
+	if primaries == 0 || primaries == len(twins) {
+		return nil
+	}
+	sort.Strings(twins)
+	return twins
 }
 
 // SetConfiguredProviderNames records every provider name in the router's config, on any chain or
@@ -3206,7 +3310,7 @@ func (csm *SessionManager) filterRateLimitedProviders(ctx context.Context, valid
 // to every address returned, so a write selected here is broadcast to all of them. The selection's
 // "Choosing providers" line goes to choices (providerChoices.record).
 func (csm *SessionManager) getValidProviderAddresses(ctx context.Context, wantedProviders int, ignoredProvidersList map[string]struct{}, triedByThisRequest map[string]struct{}, cu uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32, stickiness string, selectedProvider string, choices *providerChoices) (addresses []string, err error) {
-	return csm.selectProviderAddresses(ctx, wantedProviders, ignoredProvidersList, triedByThisRequest, cu, requestedBlock, addon, extensions, relayRoute, stateful, stickiness, selectedProvider, false, choices)
+	return csm.selectProviderAddresses(ctx, wantedProviders, ignoredProvidersList, triedByThisRequest, cu, requestedBlock, addon, extensions, relayRoute, stateful, stickiness, selectedProvider, false, false, choices)
 }
 
 // providerChoice is one "Choosing providers" line: what a selection chose among, copied while
@@ -3273,7 +3377,11 @@ func writeChoosingProviders(ctx context.Context, choice providerChoice) {
 // pickOne is not wantedProviders == 1: the refill in getValidProviderSessions passes 1
 // for a broadcast too, and a broadcast ignores wantedProviders, so the refill of a write must still
 // skip the hold-off.
-func (csm *SessionManager) selectProviderAddresses(ctx context.Context, wantedProviders int, ignoredProvidersList map[string]struct{}, triedByThisRequest map[string]struct{}, cu uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32, stickiness string, selectedProvider string, pickOne bool, choices *providerChoices) (addresses []string, err error) {
+//
+// selectedByHeader says selectedProvider is the caller's own router-select-provider name, which may
+// resolve to a backup provider, and not a sticky claim carried in the same value, which may not
+// (MAG-6802).
+func (csm *SessionManager) selectProviderAddresses(ctx context.Context, wantedProviders int, ignoredProvidersList map[string]struct{}, triedByThisRequest map[string]struct{}, cu uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32, stickiness string, selectedProvider string, selectedByHeader bool, pickOne bool, choices *providerChoices) (addresses []string, err error) {
 	// cs.Lock must be Rlocked here.
 	ignoredProvidersListLength := len(ignoredProvidersList)
 	// A provider with no url the request's method may take by its configuration cannot serve it, as
@@ -3288,7 +3396,29 @@ func (csm *SessionManager) selectProviderAddresses(ctx context.Context, wantedPr
 	if selectedProvider != "" {
 		// Resolve to the router's own spelling first, so every check below — and everything
 		// downstream — keys on the canonical address rather than on what the header said.
-		providerAddress, ambiguous := resolveSelectedProviderAddress(selectedProvider, validAddresses)
+		//
+		// A name the caller's own router-select-provider header carries is resolved among the
+		// primaries and the backups that can take this request, as one list (MAG-6802): a backup is
+		// reachable by name while the primaries are healthy, and names that differ only in case are
+		// told apart across both tiers. A blocked backup is not in the list, so a header naming it
+		// is refused as unavailable and the backup stays blocked. A sticky claim under
+		// --shared-state travels in selectedProvider too, and it only ever names a primary: it is
+		// resolved among the primaries alone, so a claim whose primary is blocked here cannot land
+		// on a backup whose name differs from it only in case.
+		pinCandidates := validAddresses
+		if selectedByHeader {
+			pinCandidates = append(slices.Clone(validAddresses), csm.eligibleBackupAddresses(addon, extensions, relayRoute, nil, ctx)...)
+		}
+		var providerAddress string
+		var ambiguous []string
+		if selectedByHeader {
+			// A header gets two more rules than a claim (resolveHeaderProviderLocked): an exact name is
+			// that provider or a refusal, and a third spelling of a primary and a backup is refused
+			// whatever their state.
+			providerAddress, ambiguous = csm.resolveHeaderProviderLocked(selectedProvider, pinCandidates)
+		} else {
+			providerAddress, ambiguous = resolveSelectedProviderAddress(selectedProvider, pinCandidates)
+		}
 
 		if len(ambiguous) > 0 {
 			// Providers whose names differ only in case, and a header matching none of them
@@ -3325,7 +3455,7 @@ func (csm *SessionManager) selectProviderAddresses(ctx context.Context, wantedPr
 				sentence,
 				SelectedProviderUnavailableError,
 				utils.LogAttr("selectedProvider", selectedProvider),
-				utils.LogAttr("validProviders", validAddresses),
+				utils.LogAttr("validProviders", pinCandidates),
 				utils.LogAttr("addon", addon),
 				utils.LogAttr("extensions", extensions),
 				utils.LogAttr("GUID", ctx),
@@ -3472,7 +3602,7 @@ func (csm *SessionManager) selectProviderAddresses(ctx context.Context, wantedPr
 	// provider held off, on the soonest-to-expire alone. A write that still reaches one provider
 	// keeps the filter: a sticky write collapses to providers[0] below, a pickOne caller uses only
 	// the first address, and the cost strategy does not broadcast.
-	broadcastsWrite := stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS && csm.providerOptimizer.Strategy() != provideroptimizer.StrategyCost
+	broadcastsWrite := csm.broadcastsWrite(stateful)
 	deliveredToOne := stickiness != "" || pickOne // the tail collapses a sticky selection to providers[0]
 	honourHoldoff := !broadcastsWrite || deliveredToOne
 	if honourHoldoff {
@@ -3982,7 +4112,7 @@ func (csm *SessionManager) getValidProviderSessions(ctx context.Context, wantedP
 				utils.LogAttr("GUID", ctx),
 			)
 		}
-		providerAddresses, err = csm.getValidProviderAddresses(ctx, wantedProviderNumber, ignoredProviders.providers, ignoredProviders.triedByThisRequest, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful, stickiness, selectedProvider, &choices)
+		providerAddresses, err = csm.selectProviderAddresses(ctx, wantedProviderNumber, ignoredProviders.providers, ignoredProviders.triedByThisRequest, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful, stickiness, selectedProvider, ignoredProviders.selectedByHeader, false, &choices)
 		if err != nil {
 			utils.FormatDebug(csm.rpcEndpoint.ChainID+" could not get a provider addresses", utils.LogAttr("error", err), utils.LogAttr("GUID", ctx))
 			return nil, err
@@ -4053,7 +4183,7 @@ func (csm *SessionManager) getValidProviderSessions(ctx context.Context, wantedP
 		// Carrying it through routes the refill into the "selected provider already failed in
 		// this request" guard, so the request fails instead — which is what pinning means. The
 		// first fetch above has always passed it; only this one did not.
-		providerAddresses, err = csm.getValidProviderAddresses(ctx, 1, ignoredProviders.providers, ignoredProviders.triedByThisRequest, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful, stickiness, selectedProvider, &choices)
+		providerAddresses, err = csm.selectProviderAddresses(ctx, 1, ignoredProviders.providers, ignoredProviders.triedByThisRequest, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful, stickiness, selectedProvider, ignoredProviders.selectedByHeader, false, &choices)
 
 		// If error exists but we have providers, return them
 		if err != nil && len(sessionWithProviderMap) != 0 {
@@ -4748,7 +4878,6 @@ func (csm *SessionManager) OnSessionDone(
 	latestServicedBlock int64,
 	specComputeUnits uint64,
 	currentLatency time.Duration,
-	expectedLatency time.Duration,
 	syncGap int64,
 	numOfProviders int,
 	providersCount uint64,
@@ -4802,7 +4931,7 @@ func (csm *SessionManager) OnSessionDone(
 	session.ConsecutiveErrors = []error{}
 	session.LatestBlock = latestServicedBlock // update latest serviced block
 	// calculate QoS - syncGap is the difference between expected and actual block height (0 if not tracked)
-	csm.qosManager.CalculateQoS(csm.atomicReadCurrentEpoch(), session.SessionId, session.Parent.PublicAddress, currentLatency, expectedLatency, syncGap, numOfProviders, int64(providersCount))
+	csm.qosManager.CalculateQoS(csm.atomicReadCurrentEpoch(), session.SessionId, session.Parent.PublicAddress, syncGap, numOfProviders, int64(providersCount))
 	if !isHangingApi {
 		// Append relay data only for non-hanging apis. Two composed fixes:
 		//
@@ -5431,6 +5560,13 @@ const (
 	// feature closes. Exported so the wiring site can warn when the configured epoch pushes the
 	// TTL past the ceiling.
 	StickyClaimEpochSpan = 2
+	// stickyClaimRecheckInterval is how old a pod's copy of a claim may get before the session's
+	// next request reads the registry again. A peer that finds the claim's upstream gone or down
+	// moves the session (MAG-6881), and a pod that still reaches the old upstream would otherwise
+	// serve it from there until its copy expires, up to two epochs later: one session on two
+	// upstreams, which is the split cross-pod stickiness exists to remove. This bounds that split,
+	// for one registry read per session, pod and interval.
+	stickyClaimRecheckInterval = 5 * time.Second
 )
 
 // stickyOutcome is one way a sticky id resolves, counted by smartrouter_csm_sticky_claims_total and
@@ -5447,9 +5583,15 @@ const (
 	// stickyOutcomeNoCandidate is this pod having no upstream to offer (an empty pairing), which
 	// is not a registry failure and must not share a series with one.
 	stickyOutcomeNoCandidate
-	// stickyOutcomeInvalidated is a local claim dropped because its upstream could not serve
-	// here. A climbing series means claims are outliving the upstreams they name.
+	// stickyOutcomeInvalidated is a request that failed because its claim's upstream could not serve
+	// here, with the local claim dropped. The next request moves the session, unless the cache
+	// server is too old to move one.
 	stickyOutcomeInvalidated
+	// stickyOutcomeConfirmed is a claim this pod holds, read again and found unchanged.
+	stickyOutcomeConfirmed
+	// stickyOutcomeMoved is this pod taking a session off an upstream that is gone, down or
+	// out of rotation: its write took the place of the claim naming it.
+	stickyOutcomeMoved
 	numStickyOutcomes
 )
 
@@ -5463,6 +5605,8 @@ var stickyOutcomes = [numStickyOutcomes]string{
 	stickyOutcomeError:       "error",
 	stickyOutcomeNoCandidate: "no_candidate",
 	stickyOutcomeInvalidated: "invalidated",
+	stickyOutcomeConfirmed:   "confirmed",
+	stickyOutcomeMoved:       "moved",
 }
 
 // SetSharedStickyStore wires the fleet-wide claim registry and the epoch length used to size a
@@ -5510,14 +5654,93 @@ func stickyClaimExpiry(sent time.Time, timeLeft time.Duration) time.Time {
 	return sent.Add(timeLeft)
 }
 
+// canHoldStickyClaimLocked reports whether the primary at address has a url a session of this
+// service class can be sent to now. It is one rule for making a claim (stickyCandidate) and for
+// keeping one (stickyClaimIsDead), so a session is never moved to an upstream the next request
+// would move it off. While its node is busy, held off after a rate limit or behind the tip the session
+// waits for it (MAG-4826). csm.lock must be held.
+func (csm *SessionManager) canHoldStickyClaimLocked(address string, addon string, extensions []string, relayRoute *RelayRoute) bool {
+	provider := csm.pairing[address]
+	return provider != nil && provider.canTakeSession(addon, extensions, relayRoute)
+}
+
+// ignoreDownProviders keeps a request of a sticky session that no primary can take off every provider
+// that is down (nextRelayURLDown), when there is a backup to take it. Such a provider is still in
+// rotation, so ordinary selection would hand it the request, and a sticky request gets one attempt
+// only (relaycore.PinnedByDirectives). With no backup to take it, a provider that looks down is asked
+// all the same. A write that is broadcast to the backup tier too (--stateful-to-backup) reaches the
+// backups as it is, and keeps its whole broadcast.
+func (csm *SessionManager) ignoreDownProviders(ctx context.Context, request *ignoredProviders, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32) {
+	if csm.statefulToBackup && csm.broadcastsWrite(stateful) {
+		return
+	}
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	if !slices.ContainsFunc(csm.eligibleBackupAddresses(addon, extensions, relayRoute, request.providers, ctx), func(address string) bool {
+		return csm.backupProviders[address].canTakeSession(addon, extensions, relayRoute)
+	}) {
+		return
+	}
+	for _, tier := range []map[string]*ProviderSessions{csm.pairing, csm.backupProviders} {
+		for address, provider := range tier {
+			if provider != nil && provider.nextRelayURLDown(addon, extensions, relayRoute) {
+				request.providers[address] = struct{}{}
+			}
+		}
+	}
+}
+
+// stickyClaimIsDead reports whether a session claimed to provider has to leave it: the provider is
+// not in this pod's config, is blocked, no longer serves the claim's add-on or extensions, or has
+// no url in rotation for the request: the cases a pod-local session moves on as well
+// (selectProviderAddresses, MAG-4826 D1). It is dead too once the url its next request goes to is
+// down (nextRelayURLDown), which is well before that url leaves rotation.
+//
+// revivable is true for a provider that is dead only because it is on the blocked list while its
+// urls are back in rotation. With no other primary to move to, a pinned request gets such a
+// provider released and is served by it (releaseBlockedProvidersIfPoolEmpty).
+//
+// A provider with no url for the request's method in its config is not dead: the claim stays for
+// the methods it serves, and GetSessions serves this one request elsewhere (MAG-5857).
+func (csm *SessionManager) stickyClaimIsDead(ctx context.Context, provider string, addon string, extensions []string, relayRoute *RelayRoute) (dead bool, revivable bool) {
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	if held := csm.pairing[provider]; held != nil && held.lacksURLForMethod(addon, extensions, relayRoute) {
+		return false, false
+	}
+	// Resolved as selection resolves the pin the claim becomes, so the two agree on a name whose
+	// letter case changed in the config.
+	if address, _ := resolveSelectedProviderAddress(provider, csm.getValidAddresses(addon, extensions, ctx)); address != "" {
+		return !csm.canHoldStickyClaimLocked(address, addon, extensions, relayRoute), false
+	}
+	held := csm.pairing[provider]
+	return true, held != nil && held.IsSupportingAddon(addon) && held.IsSupportingExtensions(extensions, ctx) &&
+		csm.canHoldStickyClaimLocked(provider, addon, extensions, relayRoute)
+}
+
+// alreadyAskedForThisRequest returns a provider this request was already sent to, or "" when there is
+// none. The caller's own router-providers-block list does not count.
+func alreadyAskedForThisRequest(usedProviders UsedProvidersInf, extensions []string) string {
+	asked := usedProviders.GetUnwantedProvidersToSend(NewRouterKey(extensions))
+	if caller, ok := usedProviders.(interface{ CallerBlockedProviders() map[string]struct{} }); ok {
+		for blocked := range caller.CallerBlockedProviders() {
+			delete(asked, blocked)
+		}
+	}
+	for provider := range asked {
+		return provider
+	}
+	return ""
+}
+
 // stickyCandidate picks the upstream this pod would choose for a session it has never seen,
 // using the ordinary optimizer path. Held under the read lock only for the pick itself: the
 // fleet-store round trip that follows must never happen while csm.lock is held, or a slow
 // backend would stall pairing updates and provider blocking fleet-wide.
 //
-// A primary none of whose urls can take a relay (inRotation) is no candidate, blocked or not. A
-// provider joins the blocked list only once a request picks it and finds nothing to dial, so until
-// then selection still offers it, and a claim on it held the session to a dead node on every
+// A primary none of whose urls can take a relay (inRotation), or whose next url is down
+// (nextRelayURLDown), is no candidate, blocked or not. A provider joins the blocked list only once a
+// request picks it and finds nothing to dial, so until then selection still offers it, and a claim on it held the session to a dead node on every
 // replica until the claim expired, two epochs later (MAG-5078). With no candidate left this returns
 // PairingListEmptyError, and the request is served unclaimed, as during an outage of every primary.
 //
@@ -5531,17 +5754,15 @@ func (csm *SessionManager) stickyCandidate(ctx context.Context, cuNeededForSessi
 	defer choices.write(ctx)
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
-	scoped := addon != "" || len(extensions) > 0
 	outOfRotation := map[string]struct{}{}
 	for _, address := range csm.getValidAddresses(addon, extensions, ctx) {
-		provider := csm.pairing[address]
-		if provider == nil || !provider.inRotation() || (scoped && len(provider.relayURLs(addon, extensions, relayRoute)) == 0) || provider.methodURLsOut(addon, extensions, relayRoute) {
+		if !csm.canHoldStickyClaimLocked(address, addon, extensions, relayRoute) {
 			outOfRotation[address] = struct{}{}
 		}
 	}
 	// A single pick even for a write: the claim pins the whole session to the first address, so it
 	// is chosen among providers the hold-off is not holding off, as a read's provider is.
-	addresses, err := csm.selectProviderAddresses(ctx, 1, outOfRotation, nil, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful, "", "", true, &choices)
+	addresses, err := csm.selectProviderAddresses(ctx, 1, outOfRotation, nil, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful, "", "", false, true, &choices)
 	if err != nil {
 		return "", err
 	}
@@ -5553,21 +5774,47 @@ func (csm *SessionManager) stickyCandidate(ctx context.Context, cuNeededForSessi
 
 // resolveStickyPin turns a client's sticky id into the upstream the WHOLE FLEET routes it to.
 //
-// The fast path is a locally confirmed claim, which costs nothing: a confirmed claim cannot go
-// stale while this pod still trusts it (stickyPinLive), because the store keeps it at least that
-// long and first-writer-wins stops any peer claiming a different upstream in the meantime. Only
-// a pod that does not hold the session's live claim pays a round trip.
+// The fast path is a locally confirmed claim, which costs nothing. The registry keeps the claim at
+// least as long as this pod trusts it (stickyPinLive), and first-writer-wins stops a peer claiming
+// a different upstream meanwhile, with one exception: a peer that finds the upstream gone or down
+// moves the session. So a copy is read again once it is stickyClaimRecheckInterval old, and at
+// once when its upstream is dead here.
+//
+// A claim whose upstream is dead on this pod (stickyClaimIsDead) is moved: this pod proposes
+// another upstream in its place, and the fleet follows (MAG-6881). Pods whose views differ can
+// move a session more than once. During a rolling config change that replaces every provider, old
+// and new pods hold no upstream in common: the claim goes back and forth, and each pod keeps the
+// session on the upstream it holds it on. A pod that first reads the claim while it names an upstream
+// dead here takes its own pick, and keeps it until it reads a claim of a pod it shares providers
+// with, which it then joins. Once every pod has, the session is on two upstreams, one old and one
+// new, until the last old pod is gone. The alternative is refusing the session on half the fleet.
+// For up to a minute after a node comes back, a pod whose next poll of it is backed off still finds
+// it down, and moves a session a peer has just claimed to it. Moves only ever leave an upstream
+// that is dead here.
 //
 // Every failure is returned, never swallowed. Answering "no claim" when the truth is "could not
 // find out" would let this pod invent its own upstream while a peer routes the same session
 // elsewhere, which is the split cross-pod stickiness exists to remove.
-func (csm *SessionManager) resolveStickyPin(ctx context.Context, stickiness string, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32) (provider string, localKey string, err error) {
+func (csm *SessionManager) resolveStickyPin(ctx context.Context, stickiness string, usedProviders UsedProvidersInf, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32) (provider string, localKey string, err error) {
 	scope := StickyServiceScope(addon, extensions)
 	localKey = StickyLocalKey(scope, stickiness)
 
+	// A request that was already sent to an upstream stays with it, and fails there, wherever the
+	// claim points now: it may be a write, and asking a second upstream could run it twice.
+	if asked := alreadyAskedForThisRequest(usedProviders, extensions); asked != "" {
+		return asked, localKey, nil
+	}
+
+	// held is the upstream of this pod's own live copy, while that upstream can serve the session.
+	held := ""
 	if pin, ok := csm.stickySessions.Get(localKey); ok && pin.Confirmed && csm.stickyPinLive(pin) {
+		if dead, _ := csm.stickyClaimIsDead(ctx, pin.Provider, addon, extensions, relayRoute); !dead {
+			held = pin.Provider
+		}
+	}
+	if held != "" && !csm.stickySessions.TakeRecheck(localKey, stickyClaimRecheckInterval) {
 		csm.recordStickyOutcome(stickyOutcomeLocalHit)
-		return pin.Provider, localKey, nil
+		return held, localKey, nil
 	}
 
 	digest := StickyIDDigest(stickiness)
@@ -5579,32 +5826,66 @@ func (csm *SessionManager) resolveStickyPin(ctx context.Context, stickiness stri
 	claimed, epoch, timeLeft, found, fetchErr := csm.sharedSticky.Fetch(fetchCtx, chainID, apiInterface, scope, digest)
 	cancelFetch()
 	if fetchErr != nil {
+		if held != "" {
+			// The copy is still within the life the registry gave it, so an unreachable registry
+			// does not refuse the session: it is served as it was a moment ago.
+			csm.recordStickyOutcome(stickyOutcomeLocalHit)
+			return held, localKey, nil
+		}
 		csm.recordStickyOutcome(stickyOutcomeError)
 		return "", localKey, utils.FormatWarning("sticky session: could not read the fleet claim", ErrStickyUnavailable,
 			utils.LogAttr("error", fetchErr), utils.LogAttr("chainID", chainID), utils.LogAttr("GUID", ctx))
 	}
 	// A claim the registry returned with its remaining life is live, and is adopted whatever its
 	// epoch. Only a registry that does not report the remaining life leaves the epoch to decide.
+	deadUpstream := ""
 	if found && (timeLeft > 0 || csm.stickyEpochValid(epoch)) {
-		csm.stickySessions.Set(localKey, &StickySession{Provider: claimed, Epoch: epoch, Confirmed: true, Expires: stickyClaimExpiry(fetchSent, timeLeft)})
-		csm.recordStickyOutcome(stickyOutcomeAdopted)
-		return claimed, localKey, nil
+		dead, revivable := csm.stickyClaimIsDead(ctx, claimed, addon, extensions, relayRoute)
+		if !dead || (revivable && !csm.hasStickyCandidate(ctx, addon, extensions, relayRoute)) {
+			csm.stickySessions.Set(localKey, &StickySession{Provider: claimed, Epoch: epoch, Confirmed: true, Expires: stickyClaimExpiry(fetchSent, timeLeft), CheckedAt: fetchSent})
+			if claimed == held {
+				csm.recordStickyOutcome(stickyOutcomeConfirmed)
+			} else {
+				csm.recordStickyOutcome(stickyOutcomeAdopted)
+			}
+			return claimed, localKey, nil
+		}
+		deadUpstream = claimed
 	}
 
-	// Nobody holds a live claim, so this pod proposes one. The claim is what makes the choice
-	// fleet-wide; the local pick alone would only be this pod's opinion.
-	candidate, candidateErr := csm.stickyCandidate(ctx, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful)
-	if candidateErr != nil {
-		// Not a registry failure — this pod simply has nothing to offer for this request. Kept
-		// off the error series so an alert on it means what it says.
-		csm.recordStickyOutcome(stickyOutcomeNoCandidate)
-		return "", localKey, candidateErr
+	// Nobody holds a live claim, or the one there is names an upstream that is dead here, so this
+	// pod proposes one. The claim is what makes the choice fleet-wide; the local pick alone would
+	// only be this pod's opinion. While the upstream this pod holds the session on can serve it,
+	// that is the one proposed: a registry that lost the claim does not move the session, and
+	// against a peer whose claim names an upstream dead here, the session stays on one upstream
+	// on this pod and does not take a new one at every read.
+	candidate := held
+	if candidate == "" || candidate == deadUpstream {
+		var candidateErr error
+		candidate, candidateErr = csm.stickyCandidate(ctx, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful)
+		if candidateErr != nil {
+			// Not a registry failure — this pod simply has nothing to offer for this request. Kept
+			// off the error series so an alert on it means what it says.
+			csm.recordStickyOutcome(stickyOutcomeNoCandidate)
+			return "", localKey, candidateErr
+		}
 	}
 
 	publishCtx, cancelPublish := context.WithTimeout(ctx, stickyStoreTimeout)
+	defer cancelPublish()
 	publishSent := time.Now()
-	winner, winnerEpoch, winnerLeft, created, publishErr := csm.sharedSticky.PublishIfAbsent(publishCtx, chainID, apiInterface, scope, digest, candidate, csm.atomicReadCurrentEpoch(), csm.stickyClaimTTL())
-	cancelPublish()
+	var (
+		winner      string
+		winnerEpoch uint64
+		winnerLeft  time.Duration
+		created     bool
+		publishErr  error
+	)
+	if deadUpstream != "" {
+		winner, winnerEpoch, winnerLeft, created, publishErr = csm.sharedSticky.Replace(publishCtx, chainID, apiInterface, scope, digest, deadUpstream, candidate, csm.atomicReadCurrentEpoch(), csm.stickyClaimTTL())
+	} else {
+		winner, winnerEpoch, winnerLeft, created, publishErr = csm.sharedSticky.PublishIfAbsent(publishCtx, chainID, apiInterface, scope, digest, candidate, csm.atomicReadCurrentEpoch(), csm.stickyClaimTTL())
+	}
 	if publishErr != nil {
 		csm.recordStickyOutcome(stickyOutcomeError)
 		return "", localKey, utils.FormatWarning("sticky session: could not claim an upstream for the fleet", ErrStickyUnavailable,
@@ -5618,9 +5899,18 @@ func (csm *SessionManager) resolveStickyPin(ctx context.Context, stickiness stri
 	if winnerLeft <= 0 {
 		won = winner == candidate
 	}
-	if won {
+	switch {
+	case won && deadUpstream != "":
+		csm.recordStickyOutcome(stickyOutcomeMoved)
+		utils.FormatDebug("sticky session: moved off an upstream that cannot serve it",
+			utils.LogAttr("from", deadUpstream), utils.LogAttr("to", winner), utils.LogAttr("chainID", chainID), utils.LogAttr("GUID", ctx))
+	case won:
 		csm.recordStickyOutcome(stickyOutcomeClaimed)
-	} else {
+	case winner == deadUpstream:
+		// A cache server older than Replace kept the claim. The request fails on the dead upstream
+		// below, and the session with it until the claim expires or the cache server is upgraded.
+		csm.recordStickyOutcome(stickyOutcomeAdopted)
+	default:
 		// A peer claimed this session first. Adopting its winner here — rather than using our
 		// own pick and letting the two pods disagree until the claim expires — is why the write
 		// returns the effective claim instead of a bare success.
@@ -5628,20 +5918,28 @@ func (csm *SessionManager) resolveStickyPin(ctx context.Context, stickiness stri
 		utils.FormatTrace("sticky session: adopting a peer's claim after losing the race",
 			utils.LogAttr("ourPick", candidate), utils.LogAttr("winner", winner), utils.LogAttr("GUID", ctx))
 	}
-	csm.stickySessions.Set(localKey, &StickySession{Provider: winner, Epoch: winnerEpoch, Confirmed: true, Expires: stickyClaimExpiry(publishSent, winnerLeft)})
+	csm.stickySessions.Set(localKey, &StickySession{Provider: winner, Epoch: winnerEpoch, Confirmed: true, Expires: stickyClaimExpiry(publishSent, winnerLeft), CheckedAt: publishSent})
 	return winner, localKey, nil
+}
+
+// hasStickyCandidate reports whether any selectable primary could hold a claim of this service
+// class for the request (stickyCandidate would find one).
+func (csm *SessionManager) hasStickyCandidate(ctx context.Context, addon string, extensions []string, relayRoute *RelayRoute) bool {
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	return slices.ContainsFunc(csm.withoutProvidersLackingMethodLocked(csm.getValidAddresses(addon, extensions, ctx), addon, extensions, relayRoute), func(address string) bool {
+		return csm.canHoldStickyClaimLocked(address, addon, extensions, relayRoute)
+	})
 }
 
 // invalidateStickyPin drops a pod-local claim whose upstream turned out to be unusable here.
 //
-// Without it the pin wedges. The resolved claim is enforced as a hard pin, so an upstream that
-// has been drained — or that cannot serve this request's add-on — makes the request fail; and
-// the local fast path would then replay that same dead decision on every following request
-// until the pin aged out, an epoch or two later. Dropping it means the next request re-reads
-// the registry instead of re-deciding from memory.
+// It covers an upstream that stopped being selectable between resolving the claim and selecting
+// on it. Dropping the copy means the next request reads the registry again, and moves the session
+// if the upstream is still dead (resolveStickyPin).
 //
-// The FLEET claim is deliberately left alone. Selectability is judged per pod, so releasing it
-// here would let one pod's local view evict a claim its peers are still serving happily.
+// The FLEET claim is left alone here. A claim is only ever moved by a write that names the upstream
+// to move to, never released: a gap with no claim would let two pods fill it with two upstreams.
 func (csm *SessionManager) invalidateStickyPin(localKey string) {
 	if localKey == "" {
 		return

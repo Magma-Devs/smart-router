@@ -2,6 +2,7 @@ package score
 
 import (
 	"math"
+	"math/rand"
 	"testing"
 	"time"
 
@@ -456,4 +457,69 @@ func TestAdaptiveMaxCalculator_Stats_IncludesBounds(t *testing.T) {
 	require.Greater(t, p10, 0.0)
 	require.Greater(t, p90, 0.0)
 	require.Greater(t, p95, 0.0)
+}
+
+// AddSample rebuilds the digest only when the decay moves a weight. Skipping the other rebuilds must
+// leave the weights and the percentiles of a digest rebuilt on every sample.
+func TestAdaptiveMaxCalculator_SkippedRebuildsChangeNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		gap      func(sample int) time.Duration
+		rebuilds bool // whether some decay moves a weight
+	}{
+		{"steady traffic", func(int) time.Duration { return 10 * time.Millisecond }, false},
+		{"sparse traffic", func(int) time.Duration { return 10 * time.Minute }, true},
+		{"an idle hour between two busy spells", func(sample int) time.Duration {
+			if sample == 1000 {
+				return time.Hour
+			}
+			return 10 * time.Millisecond
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			random := rand.New(rand.NewSource(1))
+			calc := newTestAdaptiveMaxCalculator(time.Hour, 0, 1000, 100)
+			always := newTestAdaptiveMaxCalculator(time.Hour, 0, 1000, 100)
+			at := time.Now()
+			calc.lastUpdate, always.lastUpdate = at, at
+			rebuilds := 0
+			for sample := range 2000 {
+				value, gap := 0.1*math.Exp(random.NormFloat64()), tc.gap(sample)
+				at = at.Add(gap)
+				before := calc.digest
+				require.NoError(t, calc.AddSample(value, at))
+				if calc.digest != before {
+					rebuilds++
+				}
+				always.applyDecayToDigest(math.Exp(-math.Ln2 * gap.Seconds() / time.Hour.Seconds()))
+				require.NoError(t, always.digest.AddWeighted(value, 1))
+
+				require.Equal(t, always.digest.Count(), calc.digest.Count(), "total weight after sample %d", sample)
+			}
+			require.Equal(t, tc.rebuilds, rebuilds > 0, "rebuilds: %d", rebuilds)
+			for _, quantile := range []float64{0.1, 0.5, 0.9, 0.95} {
+				require.InEpsilon(t, always.digest.Quantile(quantile), calc.digest.Quantile(quantile), 0.001, "quantile %v", quantile)
+			}
+		})
+	}
+}
+
+// BenchmarkAdaptiveMaxCalculator_AddSample is the cost of one relay's sample at 100 relays a second.
+func BenchmarkAdaptiveMaxCalculator_AddSample(b *testing.B) {
+	random := rand.New(rand.NewSource(1))
+	calc := newTestAdaptiveMaxCalculator(time.Hour, 1, 30, 100)
+	at := time.Now()
+	add := func() {
+		at = at.Add(10 * time.Millisecond)
+		if err := calc.AddSample(0.1*math.Exp(random.NormFloat64()), at); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for range 5000 {
+		add()
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		add()
+	}
 }

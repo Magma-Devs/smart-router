@@ -595,7 +595,7 @@ func TestUncachedReplyReason_ABatchReplyIsHeldToItsRequestCount(t *testing.T) {
 	three := "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + fmt.Sprintf(answeredElement, 2, 6) + "," + fmt.Sprintf(answeredElement, 3, 7) + "]"
 	for _, tc := range []struct {
 		name    string
-		message chainlib.ChainMessageForSend
+		message chainlib.ChainMessage
 		reply   string
 		want    string
 	}{

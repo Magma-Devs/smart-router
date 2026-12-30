@@ -11,13 +11,13 @@ import (
 
 	"github.com/goccy/go-json"
 
-	"github.com/gofiber/fiber/v2"
-	"github.com/gofiber/websocket/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/parser"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -295,13 +295,13 @@ func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags comm
 	refuseOtherFaviconMethodsJSONRPC(app)
 
 	// ConnectionType "": ParseMsg looks a Tendermint subscription method up without one.
-	wsUpgradeMiddleware, websocketCallbackWithDappID := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "tendermintrpc", "", tendermintRPCServedMethods, tendermintRPCFailedRelay)
+	serveWebSocket := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "tendermintrpc", "", tendermintRPCServedMethods, tendermintRPCFailedRelay)
 
 	testMode := common.IsTestMode(ctx)
 	handlerPost := apil.relayHTTP(httpRelaySpec{
 		testMode:    testMode,
 		debugRelays: cmdFlags.DebugRelays,
-		request: func(fiberCtx *fiber.Ctx) httpRelayRequest {
+		request: func(fiberCtx fiber.Ctx) httpRelayRequest {
 			return httpRelayRequest{body: string(fiberCtx.Body()), logMethod: "POST", logPath: fiberCtx.Request().URI().String()}
 		},
 		logReceived: func(ctx context.Context, guid uint64, msgSeed, dappID string, req httpRelayRequest, headers []pairingtypes.Metadata) {
@@ -319,8 +319,8 @@ func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags comm
 	handlerGet := apil.relayHTTP(httpRelaySpec{
 		testMode:    testMode,
 		debugRelays: cmdFlags.DebugRelays,
-		request: func(fiberCtx *fiber.Ctx) httpRelayRequest {
-			path := fiberCtx.Params("*")
+		request: func(fiberCtx fiber.Ctx) httpRelayRequest {
+			path := requestPathBelowRoot(fiberCtx)
 			query := "?" + string(fiberCtx.Request().URI().QueryString())
 			return httpRelayRequest{path: path, url: path + query, logMethod: "GET", logPath: fiberCtx.Request().URI().String()}
 		},
@@ -343,12 +343,12 @@ func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags comm
 	// carrying the upgrade headers — the ws/wss scheme never reaches the server,
 	// so that header is the only signal. Serve any such GET from the handler
 	// /ws and /websocket already use; every other GET is a URI-style query.
-	app.Get("/*", func(fiberCtx *fiber.Ctx) error {
-		if !websocket.IsWebSocketUpgrade(fiberCtx) {
+	app.Get("/*", func(fiberCtx fiber.Ctx) error {
+		if !isWebSocketUpgrade(fiberCtx) {
 			return handlerGet(fiberCtx)
 		}
-		return fiberCtx.Next()
-	}, wsUpgradeMiddleware, websocketCallbackWithDappID)
+		return serveWebSocket(fiberCtx)
+	})
 
 	apil.listen(ctx, app)
 }
@@ -452,7 +452,7 @@ func (cp *tendermintRpcChainProxy) SendURI(ctx context.Context, nodeMessage *rpc
 	// checking if rest reply data is in json format
 	err = cp.HandleJSONFormatError(reply.RelayReply.Data)
 	if err != nil {
-		return nil, utils.FormatError("Tendermint reply is neither a JSON object nor a JSON array of objects", nil, utils.Attribute{Key: "reply.Data", Value: string(reply.RelayReply.Data)})
+		return nil, utils.FormatError("Tendermint reply is neither a JSON object nor a JSON array of objects", nil, utils.Attribute{Key: "reply.Data", Value: parser.CapStringLen(string(reply.RelayReply.Data))})
 	}
 
 	return reply, nil

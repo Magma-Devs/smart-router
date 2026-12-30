@@ -31,7 +31,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	cachecore "github.com/magma-Devs/smart-router/ecosystem/cache/core"
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
@@ -273,7 +272,7 @@ type rpcSmartRouterStartOptions struct {
 	staticProvidersList      []*routersession.RPCStaticProviderEndpoint // define static providers as primary providers
 	backupProvidersList      []*routersession.RPCStaticProviderEndpoint // define backup providers as emergency fallback when no providers available
 	// configuredProviderNames is every provider name in the config as written, before a gRPC node
-	// url is refused for its grpc-config (refuseGRPCConfigs); nil reads the two lists above.
+	// url is refused for its config (refuseGRPCConfigs); nil reads the two lists above.
 	configuredProviderNames []string
 	upstreamSelectorConfig  provideroptimizer.UpstreamSelectorConfig
 	// bootBarrier holds every endpoint at its configuration check until all have passed theirs, so one
@@ -1741,8 +1740,10 @@ func buildDebugMux(deps debugMuxDeps) *http.ServeMux {
 					// sees — Enabled AND no state reason. StateReasons lists head-stalled
 					// with when it was added and the block it was stuck on; SameBlockCycles
 					// and HighestBlockSince (how long the highest block has stood still,
-					// MAG-5243) are the evidence that adds it, and a HighestBlockSeen above
-					// the stuck block removes it.
+					// MAG-5243) are the evidence that adds it, and a HighestBlockSeen or a
+					// LastAnsweredBlock above the stuck block removes it. A LastAnsweredBlock
+					// above HighestBlockSeen is an answer too far above the chain tip to be
+					// taken as the url's highest block (MAG-6848).
 					"Usable":            health.Usable,
 					"StateReasons":      debugStateReasons(health.StateReasons),
 					"SameBlockCycles":   obs.SameBlockCycles,
@@ -1849,7 +1850,7 @@ func buildDebugMux(deps debugMuxDeps) *http.ServeMux {
 	// array of self-describing records (ChainID + ApiInterface). SharedSticky says whether the fleet-wide
 	// claim registry is wired (--shared-state with a cache backend that holds claims), and
 	// SharedStickyReason says why when it is not: never requested, or requested and refused by the backend.
-	// Outcomes holds the seven counts smartrouter_csm_sticky_claims_total carries, cumulative since the
+	// Outcomes holds the nine counts smartrouter_csm_sticky_claims_total carries, cumulative since the
 	// process started, every outcome present. The counts are this process's alone: PodID names the process
 	// that answered (endpointstate.LocalPodID: the host name and a per-process suffix), and the debug
 	// Service balances across a router's pods, so a reader pins one pod (a port-forward) or compares two
@@ -1858,8 +1859,8 @@ func buildDebugMux(deps debugMuxDeps) *http.ServeMux {
 	// peer's; a pod that dropped its local copy of its own claim (invalidated) reads it back as adopted
 	// too, and the registry does not say whose claim it holds, so the two cannot be split here.
 	// /debug/reset-all is not such a case: it clears this pod's local pins and flushes the shared claims
-	// with them (one cache backs both), so the next request re-claims (claimed), while peers keep their
-	// confirmed local pins and keep serving the old upstream from local_hit until those pins age out.
+	// with them (one cache backs both), so the next request re-claims (claimed), while peers keep serving
+	// the old upstream from local_hit until their next read of the registry, within 5 s.
 	// That reset drops the pins through Clear(), so invalidated does not move on it. Without the registry
 	// every count stays 0, so SharedSticky is what tells "off" from "never fired". Read-only; nil-router
 	// safe.
@@ -2979,37 +2980,14 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// provider configured only for another chain or interface has no URL for this route, which is
 	// the provider-unavailable reply, not the caller's mistake: only a name the router does not
 	// have at all is (Part I R-Q).
-	// A provider every url of which was refused for its grpc-config is still a configured name
+	// A provider every url of which was refused for its config is still a configured name
 	// (configuredProviderNames, read before the refusal): pinning it is unavailable, not unknown.
 	configuredNames := options.configuredProviderNames
 	if configuredNames == nil {
 		configuredNames = configuredProviderNames(options.staticProvidersList, options.backupProvidersList)
 	}
 	sessionManager.SetConfiguredProviderNames(configuredNames)
-	// Cross-pod sticky sessions. Gated on --shared-state, the same operator signal the chain-tip
-	// and tracker-gate sharing use: "this chain runs on several replicas behind one cache". A
-	// single-replica router needs no registry, and its absence leaves stickiness pod-local.
-	// Claim lifetime is sized in epochs, which every pod derives from wall clock identically, so
-	// no clock agreement is needed between them.
-	if options.stateShare {
-		epochDuration := rpsr.epochTimer.GetEpochDuration()
-		// Readers honour a claim for two epochs, so the store must keep it at least that long.
-		// The store clamps what it is asked for, and a long epoch can push the request past the
-		// ceiling — leaving a window where the claim is gone while pods still route on their
-		// local copies, which is the split this feature removes. A pod that is told how long the
-		// store still holds a claim follows the store and has no such window (MAG-4128); behind a
-		// cache server too old to say, it still does. Warn rather than fail: the feature still
-		// helps, and refusing to start over a tuning choice is worse.
-		if wanted := epochDuration * routersession.StickyClaimEpochSpan; wanted > cachecore.MaxStickyTTL {
-			utils.FormatWarning("cross-pod sticky sessions: epoch duration exceeds the claim TTL ceiling; a claim lives no longer than the ceiling, and behind a cache server that does not report a claim's remaining life it may expire while pods still honour it", nil,
-				utils.LogAttr("epochDuration", epochDuration),
-				utils.LogAttr("requestedClaimTTL", wanted),
-				utils.LogAttr("ceiling", cachecore.MaxStickyTTL),
-				utils.LogAttr("chain", rpcEndpoint.ChainID),
-			)
-		}
-		sessionManager.SetSharedStickyStore(performance.NewCacheStickyStore(options.cache), epochDuration)
-	}
+	wireSharedStickyClaims(sessionManager, options.stateShare, options.cache, rpsr.epochTimer.GetEpochDuration())
 
 	// Read per manager rather than once for the process: one manager serves one chain +
 	// api-interface, so the value is already scoped where a per-chain override would need it.
@@ -3428,7 +3406,11 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		relaysMonitorAggregator.RegisterRelaysMonitor(rpcEndpoint.String(), relaysMonitor)
 	}
 
-	rpcSmartRouterServer := &RPCSmartRouterServer{relayErrors: rpsr.relayErrors, checkRefusals: checkRefusals}
+	rpcSmartRouterServer := &RPCSmartRouterServer{
+		relayErrors:      rpsr.relayErrors,
+		checkRefusals:    checkRefusals,
+		configuredRoutes: configuredRoutes(slices.Concat(relevantStaticProviderList, relevantBackupProviderList), chainParser),
+	}
 
 	// Create WebSocket subscription manager. Interface-typed so a chain with no
 	// WebSocket endpoint gets the NoOp implementation instead of a real one.
@@ -3814,9 +3796,9 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 			if err := routersession.ValidateUniqueProviderNames(directRPCEndpoints, backupDirectRPCEndpoints); err != nil {
 				return utils.FormatError("invalid direct-rpc endpoints definition", err)
 			}
-			// A gRPC node url whose grpc-config the router cannot run as written is refused on its
-			// own, and the rest of the config boots (MAG-5134). See bootDirectRPCLists. The names as
-			// configured are kept, so a pinned provider that lost every url is unavailable, not unknown.
+			// A gRPC node url the router cannot run as configured is refused on its own, and the rest of
+			// the config boots (MAG-5134, MAG-6219). See bootDirectRPCLists. The names as configured are
+			// kept, so a pinned provider that lost every url is unavailable, not unknown.
 			var providerNames []string
 			directRPCEndpoints, backupDirectRPCEndpoints, providerNames = bootDirectRPCLists(directRPCEndpoints, backupDirectRPCEndpoints)
 
@@ -3881,6 +3863,10 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				return utils.FormatError("invalid cache backend configuration", err)
 			}
 			cacheMaxEntryBytes, err := cacheMaxEntryBytesFrom(viper.GetViper())
+			if err != nil {
+				return utils.FormatError("invalid cache configuration", err)
+			}
+			cacheLatestBlockShare, err := cacheLatestBlockShareFrom(viper.GetViper())
 			if err != nil {
 				return utils.FormatError("invalid cache configuration", err)
 			}
@@ -4093,6 +4079,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				RefusalEpisodeQuietWindow:         viper.GetDuration(common.RefusalEpisodeQuietWindowFlag),
 				InflightMerge:                     inflightMergeMode,
 				InflightMergeWait:                 inflightMergeWait,
+				CacheLatestBlockShare:             cacheLatestBlockShare,
 			}
 
 			rpcSmartRouterSharedState := viper.GetBool(common.SharedStateFlag)
@@ -4267,7 +4254,8 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	cmdRPCSmartRouter.Flags().Int64(common.CacheMaxEntryBytesFlagName, common.DefaultCacheMaxEntryBytes, "largest reply body, in bytes, written to the cache (gRPC or RESP backend); a larger reply is served but not written, since encoding a multi-MB entry costs more than its rare hits save. Off by default (0); set a value to turn it on")
 	cmdRPCSmartRouter.Flags().String(common.InflightMergeFlagName, inflightMergeOff, "merge identical reads that are in flight together: off, pod for the reads on this router process, or store for those and the reads on the other router processes that share its resp-cache store. A read that no cache tier served, while another request for the same cache key is out to a provider, waits for that request's answer instead of making a provider call of its own, and is answered with it when the cache write keeps it, or, on its own process, refuses it for its size alone. It needs a primary cache (cache-be or the resp-cache block); store needs the resp-cache block, and is pod without it. Counted by smartrouter_inflight_merge_total, and written as the merge object of relay_end")
 	cmdRPCSmartRouter.Flags().Duration(common.InflightMergeWaitFlagName, defaultInflightMergeWait, "longest a read waits for another request's answer under --"+common.InflightMergeFlagName+", the oldest a provider call may be for a new read to wait on it, and the longest a claim in the store lives; a read never waits longer than half its own attempt window. It then goes to a provider itself")
-	cmdRPCSmartRouter.Flags().Bool(common.AdditionalCacheMetricsFlagName, false, "export the additional cache series: why a lookup was skipped (smartrouter_cache_lookup_bypassed_total), what a primary lookup found by kind of key (smartrouter_cache_lookup_results_total), the looked-up requests whose key another spelling of the same call would share (smartrouter_cache_lookup_spellings_total), misses that had another request for the same key in flight (smartrouter_cache_misses_in_flight_total), what was written (smartrouter_cache_writes_total), every reason a reply was not written (smartrouter_cache_write_skipped_total, which counts reason=size alone without this flag), and on the RESP backend the bytes stored and the entry lifetimes (smartrouter_resp_cache_entry_*). It also adds the cache object to each request's relay_end event. Off by default: up to 94 series per (chain, interface, method) a pod serves and 7 per pod, and up to 191 bytes on each relay_end line")
+	cmdRPCSmartRouter.Flags().Bool(common.AdditionalCacheMetricsFlagName, false, "export the additional cache series: why a lookup was skipped (smartrouter_cache_lookup_bypassed_total), what a primary lookup found by kind of key (smartrouter_cache_lookup_results_total), the looked-up requests whose key another spelling of the same call would share (smartrouter_cache_lookup_spellings_total), misses that had another request for the same key in flight (smartrouter_cache_misses_in_flight_total), what was written (smartrouter_cache_writes_total), every reason a reply was not written (smartrouter_cache_write_skipped_total, which counts reason=size alone without this flag), and on the RESP backend the bytes stored and the entry lifetimes (smartrouter_resp_cache_entry_*). It also adds the cache object to each request's relay_end event. Off by default: up to 96 series per (chain, interface, method) a pod serves and 7 per pod, and up to 191 bytes on each relay_end line")
+	cmdRPCSmartRouter.Flags().Float64(common.CacheLatestBlockShareFlagName, 0, "share of the chain's average block time, between 0 and 1, an answer about the newest block is kept in the cache for: 0.5 is half a block, 1 a whole block. The answer is filed under the newest block the router knows, so it is passed over as soon as the router sees a newer one; the share is the oldest such an answer can be when the router has not. Off by default (0): the answer has the chain's short lifetime, an eighth of a block or the non-finalized floor, and a share that comes to less than that changes nothing. It covers every request the router files under the newest block, a fee estimate or a node's status too. The block time is the one the chain's spec states, not the pace the chain keeps. On a cache-be server of an older release the answer keeps the short lifetime. A value outside 0 to 1 is refused at startup")
 	cmdRPCSmartRouter.Flags().Uint64(common.BenchAfterFlagName, routersession.DefaultBenchAfter,
 		"consecutive failed requests to one endpoint address before it is taken out of rotation; a successful relay resets the count. A read whose reply is the node's own error document (a JSON-RPC error object, a REST JSON body, a GraphQL errors list) counts once another provider answers the same request, and not when none does. Must be > 0")
 	cmdRPCSmartRouter.Flags().IntVar(&routersession.MaxSessionsAllowedPerProvider, common.MaxSessionsPerProviderFlagName, routersession.MaxSessionsAllowedPerProvider, "max number of sessions allowed per provider")

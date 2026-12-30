@@ -114,8 +114,11 @@ func (a *AdaptiveMaxCalculator) AddSample(value float64, sampleTime time.Time) e
 			)
 		}
 
-		// Scale all existing centroids by decay factor
-		a.applyDecayToDigest(decayFactor)
+		// Scale all existing centroids by decay factor. The rebuild costs far more than the sample
+		// itself, and between two close samples the decay rounds every weight back to itself.
+		if a.decayChangesAWeight(decayFactor) {
+			a.applyDecayToDigest(decayFactor)
+		}
 	}
 
 	// Add new sample with weight = 1
@@ -133,11 +136,26 @@ func (a *AdaptiveMaxCalculator) AddSample(value float64, sampleTime time.Time) e
 	return nil
 }
 
+// decayedWeight is a centroid's weight after decay. The caio/go-tdigest library holds weights as
+// uint64, so it is rounded to the nearest one; 0 drops the centroid.
+func decayedWeight(count uint64, decayFactor float64) uint64 {
+	return uint64(math.Round(float64(count) * decayFactor))
+}
+
+// decayChangesAWeight reports whether decayFactor moves any centroid to another weight.
+func (a *AdaptiveMaxCalculator) decayChangesAWeight(decayFactor float64) bool {
+	changes := false
+	a.digest.ForEachCentroid(func(_ float64, count uint64) bool {
+		changes = decayedWeight(count, decayFactor) != count
+		return !changes
+	})
+	return changes
+}
+
 // applyDecayToDigest applies exponential decay to all centroids in the T-Digest.
 // This is done by scaling all centroid weights by the decay factor.
 //
-// Note: The caio/go-tdigest library uses uint64 for weights. We round decayed
-// weights and drop any centroids with weight < 1 after decay.
+// A centroid whose decayed weight rounds to 0 is dropped (decayedWeight).
 func (a *AdaptiveMaxCalculator) applyDecayToDigest(decayFactor float64) {
 	// Get the current digest's compression
 	compression := a.digest.Compression()
@@ -151,12 +169,7 @@ func (a *AdaptiveMaxCalculator) applyDecayToDigest(decayFactor float64) {
 
 	// Collect all centroids with decayed weights
 	a.digest.ForEachCentroid(func(mean float64, count uint64) bool {
-		// Apply decay to the weight
-		newWeight := float64(count) * decayFactor
-
-		// Round to nearest integer, but drop if < 0.5 (would round to 0)
-		weightRounded := uint64(math.Round(newWeight))
-		if weightRounded > 0 {
+		if weightRounded := decayedWeight(count, decayFactor); weightRounded > 0 {
 			if err := newDigest.AddWeighted(mean, weightRounded); err != nil {
 				utils.FormatWarning("failed to add decayed centroid", err,
 					utils.LogAttr("mean", mean),
