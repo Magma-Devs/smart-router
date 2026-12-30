@@ -1850,7 +1850,7 @@ func buildDebugMux(deps debugMuxDeps) *http.ServeMux {
 	// array of self-describing records (ChainID + ApiInterface). SharedSticky says whether the fleet-wide
 	// claim registry is wired (--shared-state with a cache backend that holds claims), and
 	// SharedStickyReason says why when it is not: never requested, or requested and refused by the backend.
-	// Outcomes holds the seven counts smartrouter_csm_sticky_claims_total carries, cumulative since the
+	// Outcomes holds the nine counts smartrouter_csm_sticky_claims_total carries, cumulative since the
 	// process started, every outcome present. The counts are this process's alone: PodID names the process
 	// that answered (endpointstate.LocalPodID: the host name and a per-process suffix), and the debug
 	// Service balances across a router's pods, so a reader pins one pod (a port-forward) or compares two

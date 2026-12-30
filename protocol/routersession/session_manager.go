@@ -2399,6 +2399,7 @@ func (csm *SessionManager) GetSessions(ctx context.Context, wantedProviderNumber
 	// reaches the sticky block — and naming a provider explicitly is the more specific ask of
 	// the two. Resolving stickiness here unconditionally would silently invert it, and only on
 	// deployments running --shared-state.
+	unclaimed := false // a sticky request no primary can take
 	if stickiness != "" && selectedProvider == "" && csm.sharedSticky != nil {
 		resolved, localKey, stickyErr := csm.resolveStickyPin(ctx, stickiness, usedProviders, cuNeededForSession, requestedBlock, addon, common.GetExtensionNames(extensions), relayRoute, stateful)
 		switch {
@@ -2412,12 +2413,15 @@ func (csm *SessionManager) GetSessions(ctx context.Context, wantedProviderNumber
 			// while identical traffic without the header was served from backups. A claim already
 			// made is left in the registry: the session is back on its node if that returns first.
 			//
-			// The request proceeds unclaimed: normal selection runs, which is what reaches the
-			// backup cascade. The session is simply not pinned until primaries return. Backup
+			// The request proceeds unclaimed: normal selection runs, kept off the providers that are
+			// down (ignoreDownProviders), which is what reaches the backup cascade. The session is
+			// simply not pinned until primaries return, though the request still gets one attempt
+			// only: the retry policy reads the header (relaycore.PinnedByDirectives). Backup
 			// providers becoming claimable is separate work.
 			utils.FormatDebug("sticky session: no primary upstream to claim, serving unpinned",
 				utils.LogAttr("chainID", csm.rpcEndpoint.ChainID), utils.LogAttr("GUID", ctx))
 			stickiness = ""
+			unclaimed = true
 		case stickyErr != nil:
 			return nil, stickyErr
 		case csm.providerLacksURLForMethod(resolved, addon, common.GetExtensionNames(extensions), relayRoute):
@@ -2489,6 +2493,9 @@ func (csm *SessionManager) GetSessions(ctx context.Context, wantedProviderNumber
 	// directive of the caller's outranks the router's own preference.
 	if selectedProvider == "" && stickiness == "" && len(opts) > 0 {
 		tempIgnoredProviders.preferredProvider = opts[0].PreferredProvider
+	}
+	if unclaimed {
+		csm.ignoreDownProviders(ctx, tempIgnoredProviders, addon, extensionNames, relayRoute, stateful)
 	}
 	utils.FormatTrace("GetSessions tempIgnoredProviders", utils.LogAttr("tempIgnoredProviders", tempIgnoredProviders), utils.LogAttr("GUID", ctx))
 
@@ -2692,6 +2699,12 @@ func (csm *SessionManager) GetSessions(ctx context.Context, wantedProviderNumber
 // enabling the backup tier widens the broadcast instead of evicting primaries from it.
 const statefulFanoutPerTier = 10
 
+// broadcastsWrite reports whether a relay of this statefulness goes to every provider and not to one.
+// The cost strategy sends a write to one provider.
+func (csm *SessionManager) broadcastsWrite(stateful uint32) bool {
+	return stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS && csm.providerOptimizer.Strategy() != provideroptimizer.StrategyCost
+}
+
 // getProvidersForStatefulCalls returns the providers a stateful relay broadcasts to.
 //
 // The primary tier is always included. The backup tier is appended only when this chain enables it
@@ -2744,7 +2757,7 @@ func (csm *SessionManager) getProvidersForStatefulCalls(ctx context.Context, val
 // keeps the fallback chain too. A write's route carries no extension the caller names (ParseRelay):
 // extensions describe the blocks a request reads.
 func (csm *SessionManager) writeBroadcastsPastEjectedPrimaries(ctx context.Context, stateful uint32, selectedProvider, stickiness string, ignored *ignoredProviders, addon string, extensions []string) bool {
-	if stateful != common.CONSISTENCY_SELECT_ALL_PROVIDERS || csm.providerOptimizer.Strategy() == provideroptimizer.StrategyCost {
+	if !csm.broadcastsWrite(stateful) {
 		return false
 	}
 	if selectedProvider != "" || stickiness != "" || ignored.crossValidation {
@@ -3589,7 +3602,7 @@ func (csm *SessionManager) selectProviderAddresses(ctx context.Context, wantedPr
 	// provider held off, on the soonest-to-expire alone. A write that still reaches one provider
 	// keeps the filter: a sticky write collapses to providers[0] below, a pickOne caller uses only
 	// the first address, and the cost strategy does not broadcast.
-	broadcastsWrite := stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS && csm.providerOptimizer.Strategy() != provideroptimizer.StrategyCost
+	broadcastsWrite := csm.broadcastsWrite(stateful)
 	deliveredToOne := stickiness != "" || pickOne // the tail collapses a sticky selection to providers[0]
 	honourHoldoff := !broadcastsWrite || deliveredToOne
 	if honourHoldoff {
@@ -5644,16 +5657,37 @@ func stickyClaimExpiry(sent time.Time, timeLeft time.Duration) time.Time {
 // canHoldStickyClaimLocked reports whether the primary at address has a url a session of this
 // service class can be sent to now. It is one rule for making a claim (stickyCandidate) and for
 // keeping one (stickyClaimIsDead), so a session is never moved to an upstream the next request
-// would move it off. Being busy, held off after a rate limit or behind the tip is not part of it:
-// the session waits for its node then (MAG-4826). csm.lock must be held.
+// would move it off. While its node is busy, held off after a rate limit or behind the tip the session
+// waits for it (MAG-4826). csm.lock must be held.
 func (csm *SessionManager) canHoldStickyClaimLocked(address string, addon string, extensions []string, relayRoute *RelayRoute) bool {
 	provider := csm.pairing[address]
-	if provider == nil || !provider.inRotation() || provider.methodURLsOut(addon, extensions, relayRoute) ||
-		provider.nextRelayURLDown(addon, extensions, relayRoute) {
-		return false
+	return provider != nil && provider.canTakeSession(addon, extensions, relayRoute)
+}
+
+// ignoreDownProviders keeps a request of a sticky session that no primary can take off every provider
+// that is down (nextRelayURLDown), when there is a backup to take it. Such a provider is still in
+// rotation, so ordinary selection would hand it the request, and a sticky request gets one attempt
+// only (relaycore.PinnedByDirectives). With no backup to take it, a provider that looks down is asked
+// all the same. A write that is broadcast to the backup tier too (--stateful-to-backup) reaches the
+// backups as it is, and keeps its whole broadcast.
+func (csm *SessionManager) ignoreDownProviders(ctx context.Context, request *ignoredProviders, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32) {
+	if csm.statefulToBackup && csm.broadcastsWrite(stateful) {
+		return
 	}
-	scoped := addon != "" || len(extensions) > 0
-	return !scoped || len(provider.relayURLs(addon, extensions, relayRoute)) > 0
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	if !slices.ContainsFunc(csm.eligibleBackupAddresses(addon, extensions, relayRoute, request.providers, ctx), func(address string) bool {
+		return csm.backupProviders[address].canTakeSession(addon, extensions, relayRoute)
+	}) {
+		return
+	}
+	for _, tier := range []map[string]*ProviderSessions{csm.pairing, csm.backupProviders} {
+		for address, provider := range tier {
+			if provider != nil && provider.nextRelayURLDown(addon, extensions, relayRoute) {
+				request.providers[address] = struct{}{}
+			}
+		}
+	}
 }
 
 // stickyClaimIsDead reports whether a session claimed to provider has to leave it: the provider is
@@ -5684,17 +5718,19 @@ func (csm *SessionManager) stickyClaimIsDead(ctx context.Context, provider strin
 		csm.canHoldStickyClaimLocked(provider, addon, extensions, relayRoute)
 }
 
-// alreadyAskedForThisRequest reports whether this request was already sent to provider. The
-// caller's own router-providers-block list does not count.
-func alreadyAskedForThisRequest(usedProviders UsedProvidersInf, extensions []string, provider string) bool {
-	if _, unwanted := usedProviders.GetUnwantedProvidersToSend(NewRouterKey(extensions))[provider]; !unwanted {
-		return false
-	}
+// alreadyAskedForThisRequest returns a provider this request was already sent to, or "" when there is
+// none. The caller's own router-providers-block list does not count.
+func alreadyAskedForThisRequest(usedProviders UsedProvidersInf, extensions []string) string {
+	asked := usedProviders.GetUnwantedProvidersToSend(NewRouterKey(extensions))
 	if caller, ok := usedProviders.(interface{ CallerBlockedProviders() map[string]struct{} }); ok {
-		_, blocked := caller.CallerBlockedProviders()[provider]
-		return !blocked
+		for blocked := range caller.CallerBlockedProviders() {
+			delete(asked, blocked)
+		}
 	}
-	return true
+	for provider := range asked {
+		return provider
+	}
+	return ""
 }
 
 // stickyCandidate picks the upstream this pod would choose for a session it has never seen,
@@ -5763,6 +5799,12 @@ func (csm *SessionManager) resolveStickyPin(ctx context.Context, stickiness stri
 	scope := StickyServiceScope(addon, extensions)
 	localKey = StickyLocalKey(scope, stickiness)
 
+	// A request that was already sent to an upstream stays with it, and fails there, wherever the
+	// claim points now: it may be a write, and asking a second upstream could run it twice.
+	if asked := alreadyAskedForThisRequest(usedProviders, extensions); asked != "" {
+		return asked, localKey, nil
+	}
+
 	// held is the upstream of this pod's own live copy, while that upstream can serve the session.
 	held := ""
 	if pin, ok := csm.stickySessions.Get(localKey); ok && pin.Confirmed && csm.stickyPinLive(pin) {
@@ -5799,9 +5841,7 @@ func (csm *SessionManager) resolveStickyPin(ctx context.Context, stickiness stri
 	deadUpstream := ""
 	if found && (timeLeft > 0 || csm.stickyEpochValid(epoch)) {
 		dead, revivable := csm.stickyClaimIsDead(ctx, claimed, addon, extensions, relayRoute)
-		// A request its upstream was already asked for stays with it, and fails there: it may be a
-		// write, and asking a second upstream could run it twice.
-		if !dead || alreadyAskedForThisRequest(usedProviders, extensions, claimed) || (revivable && !csm.hasStickyCandidate(ctx, addon, extensions, relayRoute)) {
+		if !dead || (revivable && !csm.hasStickyCandidate(ctx, addon, extensions, relayRoute)) {
 			csm.stickySessions.Set(localKey, &StickySession{Provider: claimed, Epoch: epoch, Confirmed: true, Expires: stickyClaimExpiry(fetchSent, timeLeft), CheckedAt: fetchSent})
 			if claimed == held {
 				csm.recordStickyOutcome(stickyOutcomeConfirmed)

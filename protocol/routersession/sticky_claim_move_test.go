@@ -3,6 +3,8 @@ package routersession
 import (
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -125,7 +127,7 @@ func TestStickyClaimMove_AProviderThatStoppedAnswering(t *testing.T) {
 				for i := 0; i < tc.failures; i++ {
 					endpoint.MarkUnhealthy(EndpointDisableUnreachable)
 				}
-				endpoint.RecordPollOutcome(tc.pollFailing)
+				endpoint.RecordPollOutcome(tc.pollFailing, true)
 				if tc.answered {
 					endpoint.ResetHealth()
 				}
@@ -146,6 +148,63 @@ func TestStickyClaimMove_AProviderThatStoppedAnswering(t *testing.T) {
 	}
 }
 
+// Once a dead node's last block is too far behind the tip, the consistency gate stops sending it the
+// requests that would have failed on it, so those refusals count as failures too. They count only while
+// the url is silent: a node that lags but still answers keeps its sessions.
+func TestStickyClaimMove_ANodeTheConsistencyGateKeepsRequestsFrom(t *testing.T) {
+	for name, tc := range map[string]struct {
+		failures    int
+		pollFailing bool
+		alive       bool
+		letBackIn   bool // the probe turned the url back on, and no request has been answered since
+		refusals    int
+		then        func(e *Endpoint)
+		moves       bool
+	}{
+		"too few requests failed before the gate closed": {failures: 2, pollFailing: true, refusals: 1, moves: true},
+		"no request reached it before the gate closed":   {pollFailing: true, refusals: 3, moves: true},
+		"too few in all":                         {failures: 1, pollFailing: true, refusals: 1},
+		"it lags, and answers its polls":         {alive: true, refusals: 50},
+		"it lags, and one poll failed":           {pollFailing: true, alive: true, refusals: 50},
+		"a url the probe has just let back in":   {letBackIn: true, pollFailing: true, refusals: 3, moves: true},
+		"let back in, too few refusals":          {letBackIn: true, pollFailing: true, refusals: 2},
+		"a poll was answered after the refusals": {pollFailing: true, refusals: 3, then: func(e *Endpoint) { e.RecordPollOutcome(false, true); e.RecordPollOutcome(true, false) }},
+		"a request was answered after them":      {pollFailing: true, refusals: 3, then: func(e *Endpoint) { e.ResetHealth() }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newFakeSharedSticky()
+			pod := stickyCSMWithProviders(t, store, "p1", "p2", "p3")
+			claimed := resolvedProvider(t, pod, "s1")
+			endpoint := pod.pairing[claimed].Endpoints[0]
+			if tc.letBackIn {
+				for i := uint64(0); i < BenchAfter(); i++ {
+					endpoint.MarkUnhealthy(EndpointDisableUnreachable)
+				}
+				require.True(t, endpoint.RecordProbeVerdict(time.Now().Add(time.Second), true, 1))
+			}
+			for i := 0; i < tc.failures; i++ {
+				endpoint.MarkUnhealthy(EndpointDisableUnreachable)
+			}
+			endpoint.RecordPollOutcome(tc.pollFailing, tc.alive)
+			for i := 0; i < tc.refusals; i++ {
+				endpoint.NoteStaleRefusal()
+			}
+			if tc.then != nil {
+				tc.then(endpoint)
+			}
+
+			next := resolvedProvider(t, pod, "s1")
+			require.True(t, pod.pairing[claimed].inRotation(), "rotation is not touched")
+			if tc.moves {
+				require.NotEqual(t, claimed, next)
+				require.Equal(t, next, fleetClaim(t, pod, store, "s1"))
+			} else {
+				require.Equal(t, claimed, next)
+			}
+		})
+	}
+}
+
 // A provider often lists one node several times, a plain url and one per add-on. Requests go to the
 // first, so the others never fail one, and they do not hold the session on the node.
 func TestStickyClaimMove_AProviderThatStoppedAnsweringWithSeveralURLs(t *testing.T) {
@@ -156,7 +215,7 @@ func TestStickyClaimMove_AProviderThatStoppedAnsweringWithSeveralURLs(t *testing
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, providers, nil))
 	store.claims[fleetClaimKey(csm, StickyServiceScope("", nil), "s1")] = StickySession{Provider: "p1", Epoch: firstEpochHeight}
 	for _, endpoint := range providers[0].Endpoints {
-		endpoint.RecordPollOutcome(true)
+		endpoint.RecordPollOutcome(true, true)
 	}
 	for i := uint64(0); i < stickyDownAfterFailures; i++ {
 		require.Equal(t, "p1", resolvedProvider(t, csm, "s1"))
@@ -176,7 +235,7 @@ func TestStickyClaimMove_AURLTheProbeLetBackIn(t *testing.T) {
 		endpoint.MarkUnhealthy(EndpointDisableUnreachable)
 	}
 	require.True(t, endpoint.RecordProbeVerdict(time.Now().Add(time.Second), true, 1))
-	endpoint.RecordPollOutcome(true)
+	endpoint.RecordPollOutcome(true, true)
 	for i := uint64(0); i < probeReenableTrialBudget; i++ {
 		require.Equal(t, claimed, resolvedProvider(t, pod, "s1"), "after %d failed requests", i)
 		endpoint.MarkUnhealthy(EndpointDisableUnreachable)
@@ -194,16 +253,92 @@ func TestStickyClaimMove_EveryPrimaryStoppedAnswering(t *testing.T) {
 		for i := uint64(0); i < stickyDownAfterFailures; i++ {
 			provider.Endpoints[0].MarkUnhealthy(EndpointDisableUnreachable)
 		}
-		provider.Endpoints[0].RecordPollOutcome(true)
+		provider.Endpoints[0].RecordPollOutcome(true, true)
 	}
 	_, err := stickyGet(pod, NewUsedProviders(nil), "s1")
 	require.NoError(t, err)
 	require.Equal(t, claimed, fleetClaim(t, pod, store, "s1"))
 
-	pod.pairing[claimed].Endpoints[0].RecordPollOutcome(false)
+	pod.pairing[claimed].Endpoints[0].RecordPollOutcome(false, true)
 	for i := 0; i < 10; i++ {
 		require.Equal(t, claimed, resolvedProvider(t, pod, "s1"))
 	}
+}
+
+// takeDown makes a provider down (nextRelayURLDown) and leaves it in rotation.
+func takeDown(t *testing.T, provider *ProviderSessions) {
+	t.Helper()
+	for i := uint64(0); i < stickyDownAfterFailures; i++ {
+		provider.Endpoints[0].MarkUnhealthy(EndpointDisableUnreachable)
+	}
+	provider.Endpoints[0].RecordPollOutcome(true, false)
+	require.True(t, provider.inRotation())
+}
+
+// With every primary down, backup serves the session. A sticky request gets one attempt, and a primary
+// that is down is still in rotation, so selection has to be kept off it: handed the request, it fails it.
+func TestStickyClaimMove_BackupServesTheSessionWhenEveryPrimaryIsDown(t *testing.T) {
+	setup := func(t *testing.T, statefulToBackup bool) (*SessionManager, *fakeSharedSticky, string) {
+		store := newFakeSharedSticky()
+		csm := CreateSessionManager()
+		csm.statefulToBackup = statefulToBackup
+		csm.SetSharedStickyStore(store, common.StandaloneEpochDuration)
+		require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createNamedPairingList(claimOutagePrimaries...), createNamedPairingList(claimOutageBackups...)))
+		claimed := resolvedProvider(t, csm, "s1")
+		for _, primary := range csm.pairing {
+			takeDown(t, primary)
+		}
+		return csm, store, claimed
+	}
+	// served is the providers one request goes to.
+	served := func(t *testing.T, csm *SessionManager, stickyID string, stateful uint32) []string {
+		t.Helper()
+		sessions, err := csm.GetSessions(context.Background(), 1, cuForFirstRequest, NewUsedProviders(nil), servicedBlockNumber, "", nil, stateful, 0, stickyID, "")
+		require.NoError(t, err)
+		providers := slices.Collect(maps.Keys(sessions))
+		for _, session := range sessions {
+			session.Session.Free(nil)
+		}
+		return providers
+	}
+
+	t.Run("reads", func(t *testing.T) {
+		csm, store, claimed := setup(t, false)
+		for i := 0; i < 20; i++ {
+			require.Subset(t, claimOutageBackups, served(t, csm, "s1", common.NO_STATE))
+			require.Subset(t, claimOutageBackups, served(t, csm, "new-"+strconv.Itoa(i), common.NO_STATE))
+		}
+		require.Equal(t, claimed, fleetClaim(t, csm, store, "s1"), "the claim stands")
+		csm.pairing[claimed].Endpoints[0].RecordPollOutcome(false, true)
+		require.Equal(t, []string{claimed}, served(t, csm, "s1", common.NO_STATE), "the session is back with the first answered poll")
+	})
+	t.Run("a backup that is down is passed over", func(t *testing.T) {
+		csm, _, _ := setup(t, false)
+		takeDown(t, csm.backupProviders["backupA"])
+		for i := 0; i < 20; i++ {
+			require.Equal(t, []string{"backupB"}, served(t, csm, "s1", common.NO_STATE))
+		}
+	})
+	t.Run("no backup can take it", func(t *testing.T) {
+		csm, _, _ := setup(t, false)
+		takeDown(t, csm.backupProviders["backupA"])
+		disableEveryEndpoint(t, csm.backupProviders["backupB"])
+		require.Subset(t, claimOutagePrimaries, served(t, csm, "s1", common.NO_STATE), "a primary that looks down is still asked, as there is nothing else to ask")
+	})
+	t.Run("a request without a sticky id is routed as before", func(t *testing.T) {
+		csm, _, _ := setup(t, false)
+		for i := 0; i < 20; i++ {
+			require.Subset(t, claimOutagePrimaries, served(t, csm, "", common.NO_STATE))
+		}
+	})
+	t.Run("a write goes to a backup", func(t *testing.T) {
+		csm, _, _ := setup(t, false)
+		require.Subset(t, claimOutageBackups, served(t, csm, "s1", common.CONSISTENCY_SELECT_ALL_PROVIDERS))
+	})
+	t.Run("a write that is broadcast to the backups as well keeps its whole broadcast", func(t *testing.T) {
+		csm, _, _ := setup(t, true)
+		require.ElementsMatch(t, append(slices.Clone(claimOutagePrimaries), claimOutageBackups...), served(t, csm, "s1", common.CONSISTENCY_SELECT_ALL_PROVIDERS))
+	})
 }
 
 // Many pods find the same provider dead at once, and end on one upstream. Each proposes its own pick,
@@ -413,6 +548,30 @@ func TestStickyClaimMove_ARequestAlreadySentIsNotMoved(t *testing.T) {
 	next, err := stickyGet(pod, NewUsedProviders(blockedProviders{claimed}), "s1")
 	require.NoError(t, err, "a caller that blocks the dead provider is served")
 	require.NotEqual(t, claimed, next)
+}
+
+// Nor is it when the claim has changed since: a peer has moved the session, or the claim is gone.
+func TestStickyClaimMove_ARequestAlreadySentDoesNotFollowTheClaim(t *testing.T) {
+	for name, claimNow := range map[string]string{"moved to a provider that is up": "p3", "moved to one this pod does not have": "green", "gone": ""} {
+		t.Run(name, func(t *testing.T) {
+			store := newFakeSharedSticky()
+			pod := stickyCSMWithProviders(t, store, "p1", "p2")
+			request := NewUsedProviders(nil)
+			claimed, err := stickyGet(pod, request, "s1")
+			require.NoError(t, err)
+			require.NoError(t, pod.UpdateAllProviders(pod.atomicReadCurrentEpoch(), createNamedPairingList("p1", "p2", "p3"), nil))
+			key := fleetClaimKey(pod, StickyServiceScope("", nil), "s1")
+			delete(store.claims, key)
+			if claimNow != "" {
+				store.claims[key] = StickySession{Provider: claimNow, Epoch: pod.atomicReadCurrentEpoch()}
+			}
+			makeRecheckDue(t, pod, "s1")
+
+			second, err := stickyGet(pod, request, "s1")
+			require.ErrorIs(t, err, SelectedProviderAlreadyFailedError, "sent to %s, then to %s", claimed, second)
+			require.Equal(t, claimNow, store.claims[key].Provider, "and it writes no claim")
+		})
+	}
 }
 
 // A provider on the blocked list whose url is usable again. While another primary can take the
