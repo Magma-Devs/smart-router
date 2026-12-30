@@ -855,6 +855,12 @@ type RelayResult struct {
 	// counting: R-O's per-class side effects are BatchReading's (ticket 5248), and R-0.3 keeps a C2
 	// element from ever counting against it.
 	HasFailedBatchElement bool
+	// BatchWriteOutcome is set on the router's reply to a client's batch whose Router-Write-Outcome
+	// lists one value per request: the worst outcome of its writes, which is what the request counts
+	// under on smartrouter_requests_outcome_total (metrics.WorstWriteOutcome, Part I R-D). It is read
+	// from every request, not from the header, which stops at 100 values. "" on a single request, whose
+	// header is its outcome.
+	BatchWriteOutcome string
 	// IsNodeAtFault — positive evidence the endpoint itself is broken or unable to serve, as
 	// opposed to answering truthfully about a request it cannot satisfy. This is what the
 	// endpoint-health counter reads; see RouterError.EndpointAtFault for why it is not Retryable.

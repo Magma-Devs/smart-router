@@ -192,3 +192,22 @@ func TestRequestsOutcome_NormalisesTheCustomerOnce(t *testing.T) {
 	require.Equal(t, 1.0, requestsOutcome(t, m, map[string]string{"method": UnparsedRequestMethod, "customer": "acme"}),
 		"an admitted customer keeps its label")
 }
+
+// A batch's write_outcome is the worst of its writes' (Part I R-D: "unknown > rejected > not_sent >
+// accepted"); a request that states none is passed over.
+func TestWorstWriteOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		outcomes []string
+		want     string
+	}{
+		{nil, ""},
+		{[]string{"-", "-"}, ""},
+		{[]string{"-", WriteOutcomeAccepted}, WriteOutcomeAccepted},
+		{[]string{WriteOutcomeAccepted, WriteOutcomeNotSent}, WriteOutcomeNotSent},
+		{[]string{WriteOutcomeRejected, WriteOutcomeNotSent}, WriteOutcomeRejected},
+		{[]string{WriteOutcomeRejected, WriteOutcomeUnknown, WriteOutcomeAccepted}, WriteOutcomeUnknown},
+		{[]string{"see-log"}, ""},
+	} {
+		require.Equal(t, tc.want, WorstWriteOutcome(tc.outcomes), "%v", tc.outcomes)
+	}
+}

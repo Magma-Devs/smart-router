@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -260,8 +262,9 @@ func (rpcss *RPCSmartRouterServer) sendWriteBatchSplit(ctx context.Context, anal
 		if errors.Is(part.err, routersession.SelectedProviderNotConfiguredError) {
 			mergePartAnalytics(analytics, protocolMessage, reads.analytics, writes.analytics, false)
 			if part.result != nil && part.result.Reply != nil {
-				part.result.Reply.Metadata = withClientRequestType(splitWriteOutcomeHeaders(part.result.Reply.Metadata, split, statedWriteValues(split, writes.result), nil),
-					protocolMessage.GetApi().GetName())
+				metadata, worst := splitWriteOutcomeHeaders(part.result.Reply.Metadata, split, statedWriteValues(split, writes.result), nil)
+				part.result.Reply.Metadata = withClientRequestType(metadata, protocolMessage.GetApi().GetName())
+				part.result.BatchWriteOutcome = worst
 			}
 			return part.result, part.err
 		}
@@ -315,10 +318,12 @@ func (rpcss *RPCSmartRouterServer) writeBatchReply(ctx context.Context, apiName 
 		body = append(body, ']')
 	}
 
+	metadata, worst := splitWriteOutcomeHeaders(mergedPartMetadata(writes.result, reads.result), split, stated, routerWrites)
 	reply := &common.RelayResult{
-		StatusCode: http.StatusOK,
-		Finalized:  true,
-		Reply:      &pairingtypes.RelayReply{Metadata: withClientRequestType(splitWriteOutcomeHeaders(mergedPartMetadata(writes.result, reads.result), split, stated, routerWrites), apiName)},
+		StatusCode:        http.StatusOK,
+		Finalized:         true,
+		Reply:             &pairingtypes.RelayReply{Metadata: withClientRequestType(metadata, apiName)},
+		BatchWriteOutcome: worst,
 	}
 	if err != nil {
 		reply.ClientFacing = &common.ClientFacingError{
@@ -916,8 +921,9 @@ func statedValue(values map[int]string, position int) string {
 // what the write part stated for it (statedWriteValues). A write whose object is the router's own
 // (routerWrites, fillPartObjects's result) gets the outcome that object states; a write forwarded
 // with its node's element and no verdict reads "-". Router-Tx-Hash is left out when no write has a
-// hash.
-func splitWriteOutcomeHeaders(metadata []pairingtypes.Metadata, split *writeBatchSplit, stated writeValues, routerWrites map[int]string) []pairingtypes.Metadata {
+// hash. worst is the outcome the request is counted under (metrics.WorstWriteOutcome), read from
+// every write: the header stops at 100 values.
+func splitWriteOutcomeHeaders(metadata []pairingtypes.Metadata, split *writeBatchSplit, stated writeValues, routerWrites map[int]string) (kept []pairingtypes.Metadata, worst string) {
 	withMissing := func(values map[int]string, missing func(position int) string) (map[int]string, bool) {
 		byPosition := make(map[int]string, len(values))
 		anyValue := false
@@ -939,7 +945,7 @@ func splitWriteOutcomeHeaders(metadata []pairingtypes.Metadata, split *writeBatc
 	}
 	hashes, anyHash := withMissing(stated.hashes, func(int) string { return "-" })
 
-	kept := make([]pairingtypes.Metadata, 0, len(metadata)+2)
+	kept = make([]pairingtypes.Metadata, 0, len(metadata)+2)
 	for _, md := range metadata {
 		if strings.EqualFold(md.Name, common.WRITE_OUTCOME_HEADER_NAME) || strings.EqualFold(md.Name, common.TX_HASH_HEADER_NAME) {
 			continue
@@ -963,7 +969,7 @@ func splitWriteOutcomeHeaders(metadata []pairingtypes.Metadata, split *writeBatc
 	if anyHash {
 		kept = append(kept, pairingtypes.Metadata{Name: common.TX_HASH_HEADER_NAME, Value: list(hashes)})
 	}
-	return kept
+	return kept, metrics.WorstWriteOutcome(slices.Collect(maps.Values(outcomes)))
 }
 
 // partReplyBody is the body a part's relay ended with: the answer it was served, or, when it failed,

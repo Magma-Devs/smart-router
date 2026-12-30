@@ -28,6 +28,7 @@ func countedListenerRouter(t *testing.T, counters *outcomeCounters, iface failed
 	t.Cleanup(cancel)
 	parser := iface.parser(t)
 	providers := map[uint64]*routersession.ProviderSessions{}
+	var names []string
 	for i, upstreamURL := range upstreamURLs {
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstreamURL, Timeout: iface.upstreamTimeout}, 5, iface.apiInterface)
 		require.NoError(t, err)
@@ -36,8 +37,11 @@ func countedListenerRouter(t *testing.T, counters *outcomeCounters, iface failed
 		provider := routersession.NewProviderSessions(fmt.Sprintf("upstream-%d", i+1), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		providers[uint64(i)] = provider
+		names = append(names, provider.PublicAddress)
 	}
 	sessionManager, rpcEndpoint := createTestSessionManager(iface.chainID, iface.apiInterface)
+	// As the router's boot records them: a pin to any other name is refused as the caller's mistake.
+	sessionManager.SetConfiguredProviderNames(names)
 	rpcEndpoint.NetworkAddress = "127.0.0.1:0"
 	rpcEndpoint.HealthCheckPath = common.DEFAULT_HEALTH_PATH
 	require.NoError(t, sessionManager.UpdateAllProviders(1, providers, map[uint64]*routersession.ProviderSessions{}))

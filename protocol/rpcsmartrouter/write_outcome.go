@@ -802,6 +802,7 @@ func refusedWriteBatchReply(ctx context.Context, protocolMessage chainlib.Protoc
 		Reply: &pairingtypes.RelayReply{},
 	}
 	ensureWriteOutcomeHeader(reply, chainlib.WriteOutcomeList(batchWrites(elements), writeOutcomeNotSent))
+	reply.BatchWriteOutcome = writeOutcomeNotSent
 	return reply
 }
 
@@ -830,6 +831,19 @@ func writeOutcomeHeaderValue(ctx context.Context, protocolMessage chainlib.Proto
 		return outcome
 	}
 	return chainlib.WriteOutcomeList(batchWrites(elements), outcome)
+}
+
+// stampVerdict puts a write's verdict on its reply: Router-Write-Outcome as writeOutcomeHeaderValue
+// writes it, Router-Tx-Hash when the router computed it, and, on a batch, the one outcome the request
+// is counted under (RelayResult.BatchWriteOutcome): every write of the batch has this verdict.
+func stampVerdict(ctx context.Context, result *common.RelayResult, protocolMessage chainlib.ProtocolMessage, outcome, txHash string) {
+	if result == nil {
+		return
+	}
+	stampWriteOutcome(result, writeOutcomeHeaderValue(ctx, protocolMessage, outcome), txHash)
+	if protocolMessage.IsBatch() && !isSplitPart(ctx) {
+		result.BatchWriteOutcome = outcome
+	}
 }
 
 // noAttempt is the header builder's view of a request refused before any attempt: nothing was
