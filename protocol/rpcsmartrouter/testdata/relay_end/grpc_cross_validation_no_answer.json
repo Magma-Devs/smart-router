@@ -38,7 +38,7 @@
   "method": "test.v1.Node/Call",
   "outcome": "no_answer",
   "request_bytes": 2,
-  "schema": 2,
+  "schema": 3,
   "selection": "cross_validation",
   "served_by": "",
   "stateful": false,

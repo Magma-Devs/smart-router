@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -91,7 +90,7 @@ func newAddonRelayTestServer(t *testing.T, chainParser chainlib.ChainParser, ups
 	primaries := map[uint64]*routersession.ProviderSessions{}
 	for i, upstreamCfg := range upstreams {
 		counter := &hits[i]
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstream := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			atomic.AddInt64(counter, 1)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(addonRelayTestAnswer))

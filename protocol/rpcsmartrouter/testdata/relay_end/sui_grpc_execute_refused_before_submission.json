@@ -29,7 +29,7 @@
   "outcome": "node_error",
   "reply_bytes": 76,
   "request_bytes": 261,
-  "schema": 2,
+  "schema": 3,
   "selection": "stateful",
   "served_by": "grpc-node",
   "stateful": true,

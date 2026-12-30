@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -379,7 +378,7 @@ func TestRESTListener_HedgedLoserCountsAsARetry(t *testing.T) {
 	require.NoError(t, err)
 	defer closeServer()
 
-	fastNode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	fastNode := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != path {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -482,7 +481,7 @@ func TestJsonRpcListener_FirstAttemptBeatingItsHedgeCountsTheHedge(t *testing.T)
 	hedgeCut := make(chan struct{})
 	markHedgeCut := sync.OnceFunc(func() { close(hedgeCut) })
 	slowUpstream := func(blockNumber string) string {
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstream := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			arrivals.Add(1)
 			// Read to the end first: only then does the server watch the connection, and see the
 			// router hang up.

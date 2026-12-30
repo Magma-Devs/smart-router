@@ -3,7 +3,6 @@ package rpcsmartrouter
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -173,7 +172,7 @@ func TestCometBFTBroadcastTxCommitRefusedBeforeSendingOverGETIsNotCountedAgainst
 			hits := &atomic.Int64{}
 			var nodes []string
 			for range 3 {
-				node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				node := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					hits.Add(1)
 					if r.Method != http.MethodGet || r.URL.Path != "/broadcast_tx_commit" {
 						http.NotFound(w, r)
@@ -233,7 +232,7 @@ func TestCometBFTChunkedGenesisOverGETEndsAtTheFirstNode(t *testing.T) {
 	hits := &atomic.Int64{}
 	var nodes []string
 	for range 3 {
-		node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		node := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			hits.Add(1)
 			if r.Method != http.MethodGet || r.URL.Path != "/genesis" {
 				http.NotFound(w, r)

@@ -3,7 +3,6 @@ package rpcsmartrouter
 import (
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -39,15 +38,20 @@ func TestJSONRPCWriteBatch_OneErrorElementForTheWholeBatchIsTheNodesReply_MAG524
 	answered := `[{"jsonrpc":"2.0","id":"w1","result":"` + hash + `"},{"jsonrpc":"2.0","id":"w2","result":"` + hash + `"}]`
 
 	// send starts a router whose two primaries answer replies[0] and replies[1] to the batch, sends
-	// it, and returns what the client read, each primary's strikes and how often each was asked.
-	send := func(t *testing.T, replies [2]string) (failedReplyClientRead, [2]uint64, [2]int32) {
+	// it, and returns what the client read, each primary's strikes and how often each was asked. Each
+	// primary answers under the ids it was sent, or, with underItsIDs, under the ids its reply names
+	// (null, or an id the batch did not send).
+	send := func(t *testing.T, replies [2]string, underItsIDs bool) (failedReplyClientRead, [2]uint64, [2]int32) {
 		t.Helper()
 		var calls [2]atomic.Int32
 		urls := make([]string, len(replies))
 		for i := range replies {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.ReadAll(r.Body)
 				calls[i].Add(1)
+				if underItsIDs {
+					w.Header().Set(keepIDsHeader, "true")
+				}
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(replies[i]))
 			}))
@@ -61,7 +65,7 @@ func TestJSONRPCWriteBatch_OneErrorElementForTheWholeBatchIsTheNodesReply_MAG524
 
 	for _, id := range []string{`"w1"`, `null`} {
 		t.Run("every primary refuses the whole batch, under id "+id, func(t *testing.T) {
-			read, strikes, calls := send(t, [2]string{refused(id), refused(id)})
+			read, strikes, calls := send(t, [2]string{refused(id), refused(id)}, id == "null")
 			require.Equal(t, [2]int32{1, 1}, calls, "a write batch goes to every primary")
 			require.Equal(t, http.StatusOK, read.status)
 			require.JSONEq(t, refused(id), read.body, "the client gets the node's reply")
@@ -72,20 +76,23 @@ func TestJSONRPCWriteBatch_OneErrorElementForTheWholeBatchIsTheNodesReply_MAG524
 	}
 
 	t.Run("one primary refuses the whole batch, the other answers it", func(t *testing.T) {
-		read, strikes, _ := send(t, [2]string{refused(`"w1"`), answered})
+		read, strikes, _ := send(t, [2]string{refused(`"w1"`), answered}, false)
 		require.Equal(t, http.StatusOK, read.status)
 		require.JSONEq(t, answered, read.body, "the answer is served")
 		require.Equal(t, [2]uint64{0, 0}, strikes)
 	})
 
-	for _, shape := range []struct{ name, reply string }{
-		{"a short array of results only", `[{"jsonrpc":"2.0","id":"w1","result":"` + hash + `"}]`},
-		{"one error element under an id the batch did not send", refused(`"w9"`)},
+	for _, shape := range []struct {
+		name, reply string
+		underItsIDs bool
+	}{
+		{"a short array of results only", `[{"jsonrpc":"2.0","id":"w1","result":"` + hash + `"}]`, false},
+		{"one error element under an id the batch did not send", refused(`"w9"`), true},
 	} {
 		t.Run(shape.name+" is no reply to the batch: counted at once", func(t *testing.T) {
-			read, strikes, _ := send(t, [2]string{shape.reply, shape.reply})
+			read, strikes, _ := send(t, [2]string{shape.reply, shape.reply}, shape.underItsIDs)
 			require.Equal(t, [2]uint64{1, 1}, strikes, "a provider fault on each primary")
-			require.Equal(t, "unknown", read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			require.Equal(t, "unknown, unknown", read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "one outcome per request (MAG-5279)")
 			require.Equal(t, 2, strings.Count(read.body, `"OUTCOME_UNKNOWN"`), "each write is unknown: %s", read.body)
 		})
 	}

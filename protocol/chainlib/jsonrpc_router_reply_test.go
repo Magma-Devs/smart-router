@@ -504,6 +504,25 @@ func TestJSONRPCFailedRelayReply_ARefusedWriteStatesNotSent(t *testing.T) {
 		require.JSONEq(t, `{"router_error":"REQUEST_REFUSED","write_outcome":"not_sent","tx_hash":"0xabc","guid":"42"}`, gjson.GetBytes(reply.body, "error.data").Raw)
 		require.Equal(t, "7", gjson.GetBytes(reply.body, "id").Raw)
 	})
+	// A batch's Router-Write-Outcome has one value per request: the body reads the outcome the batch's
+	// writes share, and names no hash (R-C: "data.write_outcome: not_sent when it holds a write").
+	batchOf := func(header, batchOutcome string) *common.RelayResult {
+		return &common.RelayResult{StatusCode: http.StatusOK, BatchWriteOutcome: batchOutcome, Reply: &pairingtypes.RelayReply{Metadata: []pairingtypes.Metadata{
+			{Name: common.WRITE_OUTCOME_HEADER_NAME, Value: header},
+			{Name: common.TX_HASH_HEADER_NAME, Value: "-, 0xabc"},
+		}}}
+	}
+	const batch = `[{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]},` + request + `]`
+	t.Run("a batch pinned to a name the router does not have: one object stating not_sent, no hash", func(t *testing.T) {
+		reply := jsonRPCFailedRelayReply(batchOf("-, not_sent", "not_sent"), notConfiguredRelayError(), "42", []byte(batch), false, nil)
+		require.Equal(t, http.StatusBadRequest, reply.status)
+		require.Equal(t, "null", gjson.GetBytes(reply.body, "id").Raw, "%s", reply.body)
+		require.JSONEq(t, `{"router_error":"REQUEST_REFUSED","write_outcome":"not_sent","guid":"42"}`, gjson.GetBytes(reply.body, "error.data").Raw)
+	})
+	t.Run("a batch whose writes are not all not_sent states none, as a single write's would", func(t *testing.T) {
+		reply := jsonRPCFailedRelayReply(batchOf("-, unknown", "unknown"), notConfiguredRelayError(), "42", []byte(batch), false, nil)
+		require.JSONEq(t, `{"router_error":"REQUEST_REFUSED","guid":"42"}`, gjson.GetBytes(reply.body, "error.data").Raw)
+	})
 	t.Run("a read's refusal states no outcome", func(t *testing.T) {
 		reply := jsonRPCFailedRelayReply(&common.RelayResult{}, notConfiguredRelayError(), "42", []byte(`{"jsonrpc":"2.0","id":7,"method":"eth_blockNumber","params":[]}`), false, nil)
 		require.Equal(t, http.StatusBadRequest, reply.status)

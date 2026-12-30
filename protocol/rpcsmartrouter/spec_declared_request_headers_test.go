@@ -3,7 +3,6 @@ package rpcsmartrouter
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -45,7 +44,7 @@ func TestDirectRelaySendsTheSpecDeclaredRequestHeaders(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			received := make(chan http.Header, 1)
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstream := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				select {
 				case received <- r.Header.Clone():
 				default:

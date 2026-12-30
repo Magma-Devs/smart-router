@@ -707,7 +707,15 @@ list (below).
 
 `write="true"` marks a write; `write_outcome` is the outcome its reply's
 `Router-Write-Outcome` names (`accepted`, `rejected`, `not_sent`, `unknown`),
-`none` on a read and on a write whose reply names none. `client_gone="true"`
+`none` on a read and on a write whose reply names none. A JSON-RPC or
+Tendermint RPC batch that holds a write has one value per request in that
+header, and counts under the worst of them, in the order `unknown`, `rejected`,
+`not_sent`, `accepted` (Part I R-D). A request that names none (`-`: a read, or
+a write whose node's own refusal went back as it came) is passed over, and the
+values past the header's first 100 are read too. The batch's `outcome` is its
+worst element's, not its write's: a read the node refuses for its parameters
+beside an accepted write counts `caller_error` with `write_outcome="accepted"`.
+`client_gone="true"`
 marks a request whose client hung up first; it is outside the success rate.
 Only WebSocket and gRPC see a hang-up today (the HTTP listeners build the
 request context from `Background`), so on HTTP the series reads zero and is no

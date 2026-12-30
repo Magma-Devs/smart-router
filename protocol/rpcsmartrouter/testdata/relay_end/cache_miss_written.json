@@ -21,7 +21,7 @@
   "reply_bytes": 127,
   "request_bytes": 80,
   "requested_block": 100,
-  "schema": 2,
+  "schema": 3,
   "seen_block": 20000000,
   "selection": "stateless",
   "served_by": "node-a",

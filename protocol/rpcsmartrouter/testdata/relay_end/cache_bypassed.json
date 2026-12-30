@@ -20,7 +20,7 @@
   "outcome": "ok",
   "reply_bytes": 40,
   "request_bytes": 60,
-  "schema": 2,
+  "schema": 3,
   "seen_block": 20000000,
   "selection": "stateless",
   "served_by": "node-a",

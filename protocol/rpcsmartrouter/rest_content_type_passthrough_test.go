@@ -31,12 +31,12 @@ func contentTypeRelayHarness(t *testing.T, chainID, apiInterface string, specOve
 	received := make(chan string, 1)
 	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx, chainID, apiInterface,
-		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.HandlerFunc(echoingRequestIDs(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			received <- r.Header.Get("Content-Type")
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x1"}`))
-		}),
+		})).ServeHTTP),
 		nil, "../../", nil,
 	)
 	require.NoError(t, err)

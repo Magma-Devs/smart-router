@@ -25,7 +25,7 @@
   "method": "eth_getBalance",
   "outcome": "rejected_before_dispatch",
   "request_bytes": 115,
-  "schema": 2,
+  "schema": 3,
   "selection": "cross_validation",
   "served_by": "",
   "stateful": false,

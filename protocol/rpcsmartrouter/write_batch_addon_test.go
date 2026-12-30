@@ -107,8 +107,10 @@ func TestRefusesWriteBatchForAddOn_SentOnlyWhenEveryWriteNeedsTheAddOn(t *testin
 	}
 
 	// Through the real listener. No upstream here serves the add-on, so a batch that is routed is
-	// answered NO_PROVIDERS, and one that is refused REQUEST_REFUSED; neither reaches an upstream.
-	send := func(t *testing.T, body string) (failedReplyClientRead, []routerWriteReply) {
+	// answered NO_PROVIDERS, and one that is refused gets Part I R-C's refusal of a batch
+	// (requireRefusedWriteBatch: HTTP 400, one REQUEST_REFUSED object under id null); neither reaches
+	// an upstream.
+	send := func(t *testing.T, body string) failedReplyClientRead {
 		t.Helper()
 		if !rand.Initialized() {
 			rand.InitRandomSeed()
@@ -137,29 +139,22 @@ func TestRefusesWriteBatchForAddOn_SentOnlyWhenEveryWriteNeedsTheAddOn(t *testin
 		}
 		read := startFailedReplyRouter(t, iface, upstream.URL)()
 		time.Sleep(100 * time.Millisecond)
-		require.Equal(t, http.StatusOK, read.status, read.body)
-		require.Equal(t, writeOutcomeNotSent, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), read.body)
-		var replies []routerWriteReply
-		require.NoError(t, json.Unmarshal([]byte(read.body), &replies), read.body)
 		require.Zero(t, hits.Load(), "no upstream is asked")
-		return read, replies
+		return read
 	}
 
 	t.Run("through the listener: every write needs the add-on, routed", func(t *testing.T) {
-		read, replies := send(t, "["+addOnRead+","+addOnWrite+"]")
+		read := send(t, "["+addOnRead+","+addOnWrite+"]")
+		require.Equal(t, http.StatusOK, read.status, read.body)
+		require.Equal(t, "-, "+writeOutcomeNotSent, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "one value per request, - for the read: %s", read.body)
+		var replies []routerWriteReply
+		require.NoError(t, json.Unmarshal([]byte(read.body), &replies), read.body)
 		require.Len(t, replies, 2)
 		for _, reply := range replies {
 			require.Equal(t, chainlib.RouterReplyNoProviders.Code, reply.Error.Code, read.body)
 		}
 	})
 	t.Run("through the listener: a write that needs the add-on beside one that needs none, refused", func(t *testing.T) {
-		read, replies := send(t, "["+addOnWrite+","+baseWrite+"]")
-		require.Len(t, replies, 2)
-		for i, id := range []string{`2`, `3`} {
-			require.JSONEq(t, id, string(replies[i].ID), read.body)
-			require.Equal(t, chainlib.RouterReplyRequestRefused.Code, replies[i].Error.Code, read.body)
-			require.Equal(t, writeOutcomeNotSent, replies[i].Error.Data["write_outcome"], read.body)
-			require.Equal(t, "This batch holds a write and a request that needs an add-on: send the transaction in its own request - this transaction was not sent.", replies[i].Error.Message)
-		}
+		requireRefusedWriteBatch(t, send(t, "["+addOnWrite+","+baseWrite+"]"), writeOutcomeNotSent+", "+writeOutcomeNotSent)
 	})
 }

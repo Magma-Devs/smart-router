@@ -1,6 +1,7 @@
 package rpcsmartrouter
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -42,7 +43,7 @@ func gzipBoundAnswers() map[string]gzipBoundAnswer {
 	return map[string]gzipBoundAnswer{
 		"jsonrpc": {
 			plain:  `{"jsonrpc":"2.0","id":77,"result":"0x10"}`,
-			padded: pad(`{"jsonrpc":"2.0","id":77,"result":"0x10","pad":"`, `"}`),
+			padded: pad(`{"jsonrpc":"2.0","id":77,"result":"0x10","pad":"`, `"}`+gzipBodyIDRoom),
 		},
 		"rest": {
 			plain:  `{"block_id":{"hash":"abc"},"block":{"header":{"height":"17"}}}`,
@@ -50,7 +51,7 @@ func gzipBoundAnswers() map[string]gzipBoundAnswer {
 		},
 		"tendermintrpc": {
 			plain:  `{"jsonrpc":"2.0","id":77,"result":{"sync_info":{"latest_block_height":"16"}}}`,
-			padded: pad(`{"jsonrpc":"2.0","id":77,"result":{"sync_info":{"latest_block_height":"16"},"pad":"`, `"}}`),
+			padded: pad(`{"jsonrpc":"2.0","id":77,"result":{"sync_info":{"latest_block_height":"16"},"pad":"`, `"}}`+gzipBodyIDRoom),
 		},
 		"graphql": {
 			plain:  `{"data":{"chainIdentifier":"35834a8a"}}`,
@@ -59,16 +60,28 @@ func gzipBoundAnswers() map[string]gzipBoundAnswer {
 	}
 }
 
-// gzipUpstream answers every request 200 with body, in a lone gzip when gzipped, and counts the
-// requests in arrivals.
+// gzipBodyIDRoom ends a JSON-RPC body whose size a test sets. A node answers under the id the router
+// sent, which can be longer than the one the body is written with, and the spaces give way to it, so
+// the body a node sends has the size the test asked for (underSentID).
+var gzipBodyIDRoom = strings.Repeat(" ", 20)
+
+// underSentID is body as a node answers request with it: under the id the request carries, at the size
+// body has. A body that holds no gzipBodyIDRoom grows with a longer id.
+func underSentID(request []byte, body string) []byte {
+	sent := bytes.TrimRight(echoRequestIDs(request, []byte(body)), " ")
+	return append(sent, bytes.Repeat([]byte(" "), max(0, len(body)-len(sent)))...)
+}
+
+// gzipUpstream answers every request 200 with body, under the id the request carries, in a lone gzip
+// when gzipped, and counts the requests in arrivals.
 func gzipUpstream(t *testing.T, body string, gzipped bool, arrivals *atomic.Int32) string {
 	t.Helper()
-	sent := []byte(body)
-	if gzipped {
-		sent = fasthttp.AppendGzipBytes(nil, sent)
-	}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
+		request, _ := io.ReadAll(r.Body)
+		sent := underSentID(request, body)
+		if gzipped {
+			sent = fasthttp.AppendGzipBytes(nil, sent)
+		}
 		arrivals.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		if gzipped {
@@ -185,8 +198,8 @@ func TestAWriteReplyPastTheGzipBound_IsAnUnknownOutcome(t *testing.T) {
 		prefix, suffix string // the node's acceptance, around its padding
 		unknownStatus  int
 	}{
-		{evmWrite, `{"jsonrpc":"2.0","id":77,"result":"0xabc","pad":"`, `"}`, http.StatusOK},
-		{tendermintPostWrite, `{"jsonrpc":"2.0","id":77,"result":{"code":0,"data":"","log":"","hash":"ABC","pad":"`, `"}}`, http.StatusOK},
+		{evmWrite, `{"jsonrpc":"2.0","id":77,"result":"0xabc","pad":"`, `"}` + gzipBodyIDRoom, http.StatusOK},
+		{tendermintPostWrite, `{"jsonrpc":"2.0","id":77,"result":{"code":0,"data":"","log":"","hash":"ABC","pad":"`, `"}}` + gzipBodyIDRoom, http.StatusOK},
 		{restWrite, `{"tx_response":{"code":0,"txhash":"ABC","pad":"`, `"}}`, http.StatusInternalServerError},
 		{graphQLWrite, `{"data":{"executeTransaction":{"digest":"D1"}},"extensions":{"pad":"`, `"}}`, http.StatusOK},
 	} {

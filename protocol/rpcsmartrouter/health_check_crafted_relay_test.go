@@ -63,10 +63,11 @@ func newHealthRelayFleetServing(t *testing.T, policy *CrossValidationPolicy, han
 	ctx := t.Context()
 
 	var served atomic.Int32
-	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	echoing := echoingRequestIDs(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		served.Add(1)
 		handler(w, r)
-	})
+	}))
+	upstream := http.HandlerFunc(echoing.ServeHTTP)
 	chainParser, _, _, closeServer, providerEndpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx, "ETH1", spectypes.APIInterfaceJsonRPC, upstream, nil, "../../", nil)
 	var stopOnce sync.Once

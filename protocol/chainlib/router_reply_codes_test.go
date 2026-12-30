@@ -18,8 +18,9 @@ func TestRouterReplyCodes_ArePublishedOnce(t *testing.T) {
 		require.NotContains(t, names, code.Name)
 		codes[code.Code], names[code.Name] = code.Name, code.Code
 	}
-	require.Len(t, RouterReplyCodes, 7, "MAG-5247 Step 1 names seven router errors")
+	require.Len(t, RouterReplyCodes, 8, "MAG-5247 Step 1 names seven router errors; Part I R-O adds NODE_REPLY_UNFRAMED (Q227)")
 	require.Equal(t, -32096, RouterReplyOutcomeUnknown.Code)
+	require.Equal(t, -32097, RouterReplyNodeReplyUnframed.Code, "the next free code: a published code never changes meaning")
 	require.Equal(t, -32093, RouterReplyNoProviderAnswer.Code)
 }
 

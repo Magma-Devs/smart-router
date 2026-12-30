@@ -951,25 +951,21 @@ func TestInflightMerge_AWaiterStillHedges(t *testing.T) {
 	cache, _ := valkeyCacheForTest(t)
 	taken := &atomic.Int32{}
 	fast := echoNode(constantResult(`"0x10"`), 0, &atomic.Int32{})
-	// Each request's first call never answers, on whichever node it lands; its hedge is answered.
-	var seen sync.Map
+	// The first two calls never answer, on whichever node they land; the third, a hedge, is answered.
+	// They are the two requests' first calls: the waiter's leaves after limit, and a hedge after a
+	// whole window. A call carries an id of the router's, so the node cannot tell whose it is.
 	node := func(w http.ResponseWriter, r *http.Request) {
-		taken.Add(1)
-		body, _ := io.ReadAll(r.Body)
-		var call struct {
-			ID json.RawMessage `json:"id"`
-		}
-		_ = json.Unmarshal(body, &call)
-		if _, again := seen.LoadOrStore(string(call.ID), true); !again {
+		if taken.Add(1) <= 2 {
+			_, _ = io.Copy(io.Discard, r.Body)
 			<-r.Context().Done()
 			return
 		}
-		r.Body = io.NopCloser(strings.NewReader(string(body)))
 		fast(w, r)
 	}
 	const limit = 300 * time.Millisecond
 	server, _ := mergeRouter(t, cache, limit, relayEndNode{"node-a", node}, relayEndNode{"node-b", node})
 	window := attemptWindowOf(t, server, balanceWithID(1, "0x64"))
+	require.Greater(t, window, 2*limit, "premise: the waiter's first call leaves before a hedge")
 	events := captureRelayEnds(t)
 
 	var leader, waiter mergeAnswer

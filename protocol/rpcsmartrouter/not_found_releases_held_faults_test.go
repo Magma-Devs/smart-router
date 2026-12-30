@@ -2,7 +2,6 @@ package rpcsmartrouter
 
 import (
 	"net/http"
-	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -191,7 +190,7 @@ func runHeldFaultOrder(t *testing.T, chainID, request string, tc heldFaultOrder)
 		servedBy []int        // servedBy[n-1] is the provider that got the read's n-th request
 	)
 	upstream := func(provider int) string {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		server := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			inFlight.Add(1)
 			defer inFlight.Add(-1)
 			mu.Lock()

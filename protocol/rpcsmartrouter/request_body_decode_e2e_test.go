@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -25,7 +24,7 @@ import (
 // the node received.
 
 // encodedBodyNode is a node that records the body and Content-Encoding of each request it receives,
-// and answers each with reply.
+// and answers each with reply, under the id it was sent (newIDEchoingServer).
 type encodedBodyNode struct {
 	mu        sync.Mutex
 	bodies    []string
@@ -34,7 +33,7 @@ type encodedBodyNode struct {
 
 func (n *encodedBodyNode) serve(t *testing.T, reply string) string {
 	t.Helper()
-	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	node := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			body = []byte("read error: " + err.Error())
@@ -57,6 +56,17 @@ func (n *encodedBodyNode) received() (bodies, encodings []string) {
 	bodies, encodings = n.bodies, n.encodings
 	n.bodies, n.encodings = nil, nil
 	return bodies, encodings
+}
+
+// underCallerIDs is each of bodies with the ids of request written back onto it. The router sends a
+// JSON-RPC request under an id it assigns (MAG-5279), so the bytes a node received are compared with
+// the caller's after that id is put back.
+func underCallerIDs(request []byte, bodies []string) []string {
+	restored := make([]string, len(bodies))
+	for i, body := range bodies {
+		restored[i] = string(echoRequestIDs(request, []byte(body)))
+	}
+	return restored
 }
 
 // encodedBodyInterface is a listener under test, a request it relays (prefix, a field of fill bytes,
@@ -175,7 +185,7 @@ func TestRequestBodyDecode_EachListenerDecodesOnceWithinTheBodyLimit(t *testing.
 				status, _, body := send(t, gzipped(plain), "gzip")
 				require.Equal(t, http.StatusOK, status, body)
 				bodies, encodings := node.received()
-				require.Equal(t, []string{string(plain)}, bodies, "the node gets the decoded body, once")
+				require.Equal(t, []string{string(plain)}, underCallerIDs(plain, bodies), "the node gets the decoded body, once")
 				require.Equal(t, []string{""}, encodings)
 			})
 

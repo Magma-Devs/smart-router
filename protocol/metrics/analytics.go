@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"slices"
 	"time"
 )
 
@@ -67,6 +68,20 @@ const (
 	WriteOutcomeUnknown  = "unknown"
 	WriteOutcomeNone     = "none"
 )
+
+// WorstWriteOutcome is the write outcome a batch is counted under, from what the reply says of each
+// of its requests, in any order: the worst of them (Part I R-D: "its write_outcome label carries the
+// worst transaction outcome (unknown > rejected > not_sent > accepted)"). A request that states none
+// ("-": a read, or a write whose node's own element went back as it came) is passed over, as a lone
+// write that states none counts none. "" when no request states one.
+func WorstWriteOutcome(outcomes []string) string {
+	for _, worst := range []string{WriteOutcomeUnknown, WriteOutcomeRejected, WriteOutcomeNotSent, WriteOutcomeAccepted} {
+		if slices.Contains(outcomes, worst) {
+			return worst
+		}
+	}
+	return ""
+}
 
 // UnparsedRequestMethod is the method label, on smartrouter_requests_outcome_total, of a request the
 // router refused before it could read its method (a body that is not JSON, an empty batch, a batch

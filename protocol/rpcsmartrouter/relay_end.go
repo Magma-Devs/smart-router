@@ -29,7 +29,7 @@ import (
 // to know about bumps relayEndSchema and the document together.
 const (
 	relayEndEvent  = "relay_end"
-	relayEndSchema = 2
+	relayEndSchema = 3
 )
 
 // What the client got.
@@ -153,6 +153,7 @@ type relayEndAttempt struct {
 	batch            int
 	sentAfter        time.Duration // from the relay's start
 	staleFallback    bool          // sent although the consistency check had passed its upstream over
+	part             string        // "read" or "write" on a split batch's attempt (splitRelayEnd); "" otherwise
 
 	// Not written: what the relay-level fields are derived from.
 	reply       *pairingtypes.RelayReply
@@ -413,6 +414,9 @@ func (a *relayEndAttempt) MarshalZerologObject(event *zerolog.Event) {
 	if a.staleFallback {
 		event.Bool("stale_fallback", true)
 	}
+	if a.part != "" {
+		event.Str("part", a.part)
+	}
 	if a.latency > 0 {
 		event.Int64("latency_ms", a.latency.Milliseconds())
 	}
@@ -441,16 +445,29 @@ var _ chainlib.RelayRejectionReporter = (*RPCSmartRouterServer)(nil)
 
 // writeRelayEnd writes the relay's relay_end event. Each exit calls it once. It returns how the
 // request is counted on smartrouter_requests_outcome_total, read from the same event
-// (customerOutcomeOf).
+// (customerOutcomeOf). A split batch's part hands its event to the request instead (relayEndHold),
+// which writes one for both parts and counts the request once (sendWriteBatchSplit), so a part
+// counts nothing.
 func (rpcss *RPCSmartRouterServer) writeRelayEnd(ctx context.Context, in relayEndInput) customerOutcome {
 	end := rpcss.buildRelayEnd(ctx, in)
+	if hold, _ := ctx.Value(relayEndHoldKey{}).(*relayEndHold); hold != nil {
+		hold.end, hold.processor = end, in.processor
+		return customerOutcome{} // the request counts once, from its one event (sendWriteBatchSplit)
+	}
+	rpcss.countRelayEnd(in, end)
+	emitRelayEnd(end)
+	return end.clientOutcome
+}
+
+// countRelayEnd counts a client request once from its one event: its size and its reply's, how far
+// behind the router's head the reply was, and the part of its time it waited on no provider. A split
+// batch's parts are not counted; the request counts itself (sendWriteBatchSplit).
+func (rpcss *RPCSmartRouterServer) countRelayEnd(in relayEndInput, end *relayEnd) {
 	rpcss.countRequestSize(in.protocolMessage, end)
 	rpcss.countServedLag(end)
 	if in.providers != nil {
 		rpcss.countOwnLatency(end, in.providers.stop(in.start.Add(end.latency)))
 	}
-	emitRelayEnd(end)
-	return end.clientOutcome
 }
 
 // countRequestSize records how large a client's request and its reply are, as the event says, under

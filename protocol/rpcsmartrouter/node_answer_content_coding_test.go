@@ -54,18 +54,22 @@ func inCodings(t *testing.T, body []byte, codings string) []byte {
 }
 
 // nodeAnswersCoded answers every request with status and sent, under the Content-Encoding codings
-// ("" for none), and counts the requests in arrivals.
+// ("" for none), and counts the requests in arrivals. An answer in no coding goes under the id the
+// request carries (echoRequestIDs).
 func nodeAnswersCoded(t *testing.T, status int, sent []byte, codings string, arrivals *atomic.Int32) string {
 	t.Helper()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
+		request, _ := io.ReadAll(r.Body)
 		arrivals.Add(1)
+		answer := sent
 		w.Header().Set("Content-Type", "application/json")
 		if codings != "" {
 			w.Header().Set("Content-Encoding", codings)
+		} else {
+			answer = echoRequestIDs(request, sent)
 		}
 		w.WriteHeader(status)
-		_, _ = w.Write(sent)
+		_, _ = w.Write(answer)
 	}))
 	t.Cleanup(upstream.Close)
 	return upstream.URL

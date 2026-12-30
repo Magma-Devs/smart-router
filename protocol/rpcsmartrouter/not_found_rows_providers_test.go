@@ -194,7 +194,7 @@ func TestNotFoundRow_ASolanaBatchOfMinus32009IsAskedOfOneMoreProvider(t *testing
 			benchAfter(t, 1) // one strike would disable an endpoint
 			hits := &atomic.Int64{}
 			upstream := func() string {
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				server := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					hits.Add(1)
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusOK)

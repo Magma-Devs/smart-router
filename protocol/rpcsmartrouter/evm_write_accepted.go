@@ -71,8 +71,8 @@ func evmCopyAlreadyKnown(nodeError relaycore.RelayError) bool {
 // evmAcceptedCopy is the reply to an EVM write that a copy shows the node holds. It is chosen
 // before the request's headers are built, so they describe the copy the client gets:
 //
-//   - the relay's own result when a copy served the write: ProcessingResult returns the first
-//     success, with no error;
+//   - the relay's own result when a copy served the write with a JSON-RPC reply: ProcessingResult
+//     returns the first success, with no error;
 //   - otherwise the first copy that answered "already known" (evmCopyAlreadyKnown), as the node's
 //     answer. The copy is new, but its reply is the stored one, as for any node error the relay
 //     returns, so relay_end knows which attempt the client got.
@@ -84,7 +84,9 @@ func evmAcceptedCopy(relayProcessor *relaycore.RelayProcessor, result *common.Re
 	}
 	successes, nodeErrors, _ := relayProcessor.GetResultsDetail()
 	if len(successes) > 0 {
-		return result, err == nil && result != nil && result.Reply != nil
+		// A send as a notification is served by an empty 2xx, which shows nothing: only a JSON-RPC
+		// reply says the node took the transaction.
+		return result, err == nil && result != nil && result.Reply != nil && rpcInterfaceMessages.IsJsonrpcReply(result.Reply.Data)
 	}
 	for _, nodeError := range nodeErrors {
 		if evmCopyAlreadyKnown(nodeError) {

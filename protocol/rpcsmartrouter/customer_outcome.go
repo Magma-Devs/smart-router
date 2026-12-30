@@ -84,8 +84,10 @@ func (o customerOutcome) stamp(analytics *metrics.RelayMetrics) {
 
 // ofRequest adds what R-D counts beside the outcome, read from the request: whether it is a write
 // and the outcome its reply's Router-Write-Outcome names (none when the reply names none; an
-// accepted write counts answer), whether
+// accepted write counts answer), on a batch the worst its writes' values name, whether
 // its client hung up before the reply, and whether its method is an unlisted api it named by URL.
+// A batch keeps its outcome whatever its writes' is: R-D counts it by its worst element, so a read the
+// node refuses beside an accepted write counts that refusal.
 // A request whose client hung up before any reply was chosen is router:NO_PROVIDER_ANSWER, and a
 // write's outcome then unknown (R-D).
 func (o customerOutcome) ofRequest(ctx context.Context, in relayEndInput, end *relayEnd) customerOutcome {
@@ -94,7 +96,7 @@ func (o customerOutcome) ofRequest(ctx context.Context, in relayEndInput, end *r
 	}
 	o.write = end.stateful
 	o.writeOutcome = replyWriteOutcome(in.result)
-	if o.write && o.writeOutcome == metrics.WriteOutcomeAccepted {
+	if o.write && o.writeOutcome == metrics.WriteOutcomeAccepted && in.result.BatchWriteOutcome == "" {
 		// The write was accepted, whatever its reply's class: an EVM "already known" or a Cosmos
 		// BroadcastTx code 19 reads as a duplicate (C2) until the copies are read together, and the
 		// client is told accepted (R-L point 4). R-D: "already known" counts as answer.
@@ -120,8 +122,12 @@ func (o customerOutcome) ofRequest(ctx context.Context, in relayEndInput, end *r
 }
 
 // replyWriteOutcome is the write outcome result's reply names in Router-Write-Outcome, "" when it
-// names none.
+// names none. On a batch, whose header has one value per request, it is the worst of its writes'
+// (RelayResult.BatchWriteOutcome).
 func replyWriteOutcome(result *common.RelayResult) string {
+	if result != nil && result.BatchWriteOutcome != "" {
+		return result.BatchWriteOutcome
+	}
 	for _, md := range result.GetReply().GetMetadata() {
 		if strings.EqualFold(md.Name, common.WRITE_OUTCOME_HEADER_NAME) {
 			return md.Value

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -106,7 +105,7 @@ func newSlowDownRouter(t *testing.T, tc writeInterfaceCase, chainParser chainlib
 		router.primaries = append(router.primaries, provider)
 	}
 
-	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	backup := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.ReadAll(r.Body)
 		router.backupHits.Add(1)
 		w.Header().Set("Content-Type", "application/json")
