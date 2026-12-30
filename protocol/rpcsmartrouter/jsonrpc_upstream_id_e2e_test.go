@@ -502,9 +502,13 @@ func gethIDRuleUpstream(t *testing.T, runs *atomic.Int32, bodies *[]string, mu *
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		*bodies = append(*bodies, string(body))
-		mu.Unlock()
+		// Recorded once the copy is answered, a write in it counted in runs: a test that waits for a
+		// copy's body reads that copy's runs too.
+		defer func() {
+			mu.Lock()
+			*bodies = append(*bodies, string(body))
+			mu.Unlock()
+		}()
 		w.Header().Set("Content-Type", "application/json")
 		parsed := gjson.ParseBytes(body)
 		if !parsed.IsArray() {
@@ -594,6 +598,13 @@ func TestUpstreamID_ABatchWithAnIDTheRouterDoesNotReplaceGoesWhole(t *testing.T)
 			send, endpoints := startFailedReplyRouterWithTiers(t, writeIface("geth id rule", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, "/", tc.body),
 				[]string{gethIDRuleUpstream(t, &runs[0], &bodies, &mu), gethIDRuleUpstream(t, &runs[1], &bodies, &mu)}, nil)
 			got := send()
+			// The client's reply can come back before the other provider's copy reaches it: the write
+			// goes to every provider, and the first answer is served.
+			require.Eventually(t, func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return len(bodies) >= 2
+			}, 10*time.Second, 5*time.Millisecond, "one copy of the batch to each provider: %s", got.body)
 			for i, endpoint := range endpoints {
 				require.Zero(t, endpoint.ConnectionRefusals, "provider %d is not at fault: %s", i+1, got.body)
 			}
