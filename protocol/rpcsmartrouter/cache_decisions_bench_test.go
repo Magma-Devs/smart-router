@@ -2,7 +2,9 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -109,7 +111,7 @@ func BenchmarkCacheDecisionBookkeeping(b *testing.B) {
 			for b.Loop() {
 				ctx, flight := server.trackCacheFlight(context.Background())
 				result.CacheLookup, result.CacheWrite = common.CacheLookupReport{}, common.CacheWriteDecision{}
-				server.notePrimaryLookup(&result.CacheLookup, msg, hash, block, common.CacheLookupNotFound)
+				server.notePrimaryLookup(&result.CacheLookup, msg, hash, block, common.CacheLookupNotFound, 0)
 				server.noteNoTierServed(ctx, &result.CacheLookup, msg, block)
 				server.cacheWritten(msg, &result, false, block, 8, true)
 				cache := server.relayEndCacheFor(ctx, &result)
@@ -117,6 +119,85 @@ func BenchmarkCacheDecisionBookkeeping(b *testing.B) {
 					b.Fatal("the request's cache object is the one a written miss leaves with the flag, and none without it")
 				}
 				flight.leave()
+			}
+		})
+	}
+}
+
+// BenchmarkCacheHitBookkeeping is what recording a hit on an answer about the newest block costs, on
+// all processors at once and with the hold replay full, without the request around it. It runs once
+// on each of cacheBenchRouters; the default router records nothing.
+//
+//	go test ./protocol/rpcsmartrouter/ -run '^$' -bench 'CacheHitBookkeeping$' -benchmem -count 10 -p 1
+func BenchmarkCacheHitBookkeeping(b *testing.B) {
+	for _, router := range cacheBenchRouters {
+		b.Run(router.name, func(b *testing.B) {
+			server, _ := newCacheBenchRouter(b, router.options)
+			body := []byte(balanceRequest("latest"))
+			chainMsg, err := server.chainParser.ParseMsg("", body, http.MethodPost, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
+			if err != nil {
+				b.Fatal(err)
+			}
+			block, _ := chainMsg.RequestedBlock()
+			relayData := relayprotocol.NewRelayData(context.Background(), http.MethodPost, "", body, decisionTip, block, spectypes.APIInterfaceJsonRPC, chainMsg.GetRPCMessage().GetHeaders(), chainlib.GetAddon(chainMsg), common.GetExtensionNames(chainMsg.GetExtensions()))
+			msg := chainlib.NewProtocolMessage(chainMsg, nil, relayData, "bench", "127.0.0.1")
+			hash, _, err := msg.HashCacheRequest("ETH1")
+			if err != nil {
+				b.Fatal(err)
+			}
+			now := time.Now()
+			if server.holdReplay != nil {
+				fingerprint, _ := common.CacheKeyFingerprint(hash)
+				for key := range uint64(holdReplayMaxKeys) {
+					server.holdReplay.replay(&holdReplayAnswer{key: fingerprint + key, block: decisionTip, blockTime: time.Hour, written: 1, askedAt: now}, 1, now)
+				}
+			}
+
+			b.ReportAllocs()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					var report common.CacheLookupReport
+					server.notePrimaryLookup(&report, msg, hash, block, common.CacheLookupHit, now.UnixMilli())
+					server.replayHoldsOnHit("eth_getBalance", &report, decisionTip, now.UnixMilli())
+				}
+			})
+		})
+	}
+}
+
+// BenchmarkHoldReplaySweep is how long a sweep of a full replay keeps the others waiting. It runs at
+// most once per block time.
+func BenchmarkHoldReplaySweep(b *testing.B) {
+	now := time.Now()
+	replay := newHoldReplay()
+	for key := range uint64(holdReplayMaxKeys) {
+		replay.replay(&holdReplayAnswer{key: key, block: 1, blockTime: time.Hour, askedAt: now}, 1, now)
+	}
+	for b.Loop() {
+		replay.nextSweep = time.Time{}
+		replay.sweep(now, time.Hour)
+	}
+}
+
+// BenchmarkHoldReplayAnswer is what the hold replay spends on one answer about the newest block that
+// was written to the cache: a balance, and blocks with full transactions.
+func BenchmarkHoldReplayAnswer(b *testing.B) {
+	hash := `"0x` + strings.Repeat("a1", 32) + `"`
+	transaction := `{"blockHash":` + hash + `,"from":"0x` + strings.Repeat("b2", 20) + `","gas":"0x5208","hash":` + hash + `,"input":"0x` + strings.Repeat("c3", 200) + `","nonce":"0x1","r":` + hash + `,"s":` + hash + `,"value":"0x0"}`
+	replay := newHoldReplay()
+	for _, transactions := range []int{0, 250, 2500} {
+		result := `"0x1b4"`
+		if transactions > 0 {
+			result = `{"number":"0x1b4","transactions":[` + strings.TrimSuffix(strings.Repeat(transaction+",", transactions), ",") + `]}`
+		}
+		answer := []byte(`{"jsonrpc":"2.0","id":1,"result":` + result + `}`)
+		b.Run(fmt.Sprintf("%dKB", len(answer)>>10), func(b *testing.B) {
+			b.SetBytes(int64(len(answer)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, comparable := replay.sumOf(spectypes.APIInterfaceJsonRPC, answer); !comparable {
+					b.Fatal("the answer holds a result")
+				}
 			}
 		})
 	}

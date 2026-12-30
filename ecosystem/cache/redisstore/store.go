@@ -560,6 +560,9 @@ type storedEnvelope struct {
 	IsNodeError  bool `json:"is_node_error,omitempty"`
 	StatusCode   int  `json:"status_code,omitempty"`
 	IsCompressed bool `json:"is_compressed"`
+	// WrittenAt is an additive field like the two above: a reader that does not know it ignores it,
+	// and an entry without it reads as written at an unknown time.
+	WrittenAt int64 `json:"written_at,omitempty"`
 }
 
 func encodeEnvelope(env *core.Envelope) ([]byte, error) {
@@ -572,6 +575,7 @@ func encodeEnvelope(env *core.Envelope) ([]byte, error) {
 		IsNodeError:      env.IsNodeError,
 		StatusCode:       env.StatusCode,
 		IsCompressed:     env.IsCompressed,
+		WrittenAt:        env.WrittenAt,
 	})
 }
 
@@ -588,6 +592,7 @@ func decodeEnvelope(data []byte) (*core.Envelope, error) {
 		IsNodeError:      stored.IsNodeError,
 		StatusCode:       stored.StatusCode,
 		IsCompressed:     stored.IsCompressed,
+		WrittenAt:        stored.WrittenAt,
 	}, nil
 }
 
@@ -1054,7 +1059,7 @@ func (s *Store) PublishEndpointObservation(ctx context.Context, key string, obs 
 // round trip (that server need not be the one whose TIME stamped the entry — see above),
 // no script: the read may be served by a reader endpoint (read-addresses), and plain commands
 // run there without question. The two commands are not atomic, and need not be — the time
-// between them is microseconds against a freshness window of a block time (the clock skew
+// between them is microseconds against a freshness window of a block time or more (the clock skew
 // between servers, when they differ, is the larger term; the TTL bounds it).
 func (s *Store) GetEndpointObservation(ctx context.Context, key string) (core.EndpointObservation, time.Duration, bool, error) {
 	pipe := s.read.Pipeline()

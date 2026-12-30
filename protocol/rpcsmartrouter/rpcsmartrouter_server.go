@@ -123,12 +123,15 @@ type RPCSmartRouterServer struct {
 	// (--cache-latest-block-share); 0 = the chain's short lifetime.
 	cacheLatestBlockShare float64
 	// True with --additional-cache-metrics: the server records what the cache step decided for each
-	// request (cache_decisions.go). Set with cacheFlights by setAdditionalCacheMetrics.
+	// request (cache_decisions.go). Set with cacheFlights and holdReplay by setAdditionalCacheMetrics.
 	additionalCacheMetrics bool
 	// The client requests that missed the primary cache and have not ended, by cache key
 	// (smartrouter_cache_misses_in_flight_total). Nil, as it is without --additional-cache-metrics,
 	// tracks nothing.
 	cacheFlights *cacheFlights
+	// What a longer hold on answers about the newest block would do (hold_replay.go,
+	// smartrouter_cache_hold_replay_total). Nil without --additional-cache-metrics.
+	holdReplay *holdReplay
 	// The provider calls other requests for the same cache key may wait on (--inflight-merge,
 	// inflight_merge.go). Nil, as it is with the merge off, merges nothing.
 	inflightMerge *inflightMerge
@@ -383,6 +386,8 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 		// truncate 0.25 to 0 — which is the "unset" sentinel, so an operator asking for the
 		// largest relief would silently receive the default instead.
 		PollIntervalDivisor: viper.GetFloat64(endpointstate.PollDivisorFlagName),
+		// How long a relay's or another pod's reading replaces a poll; absent is false, one block time.
+		GateFullInterval: viper.GetBool(endpointstate.GateFullIntervalFlagName),
 		// Idle mode (endpointstate/idle.go): pause this chain+interface's dedicated polls once it
 		// has served no client relay for IdleAfter, optionally keeping a slow heartbeat. Both read
 		// from viper for the same reason as the flags above; 0 (absent) is off, the default.
@@ -3789,7 +3794,8 @@ func (rpcss *RPCSmartRouterServer) lookUpPrimary(ctx context.Context, step *cach
 	}
 	rpcss.smartRouterEndpointMetrics.RecordCacheResult(chainId, apiInterface, step.protocolMessage.GetApi().GetName(), metrics.CacheTierPrimary, primaryOutcome, cacheLatencyMs)
 	result = primaryLookupResult(primaryOutcome, unusable, entryRead.passOver != "", found)
-	rpcss.notePrimaryLookup(report, step.protocolMessage, step.hashKey, step.requestedBlock, result)
+	rpcss.notePrimaryLookup(report, step.protocolMessage, step.hashKey, step.requestedBlock, result, cacheReply.GetWrittenAt())
+	rpcss.replayHoldsOnHit(step.protocolMessage.GetApi().GetName(), report, step.keyBlock, cacheReply.GetWrittenAt())
 	if entryRead.passOver != "" && utils.IsDebugEnabled() {
 		// The entry is one this router never writes (primaryLookupVerdict): recorded
 		// as a miss, and the request proceeds to a node (MAG-5249, MAG-5061). The
@@ -5777,6 +5783,9 @@ func (rpcss *RPCSmartRouterServer) runProbeCycle(appender probeQoSAppender, cfg 
 	// MAG-3986: after the re-enable pass, so an endpoint the probe just returned to rotation is
 	// counted as usable by never-empty. While idle it still runs, removing only (MAG-5742).
 	stallAddPaused := rpcss.runHeadStall(endpoints, startedAt)
+	// MAG-6878: on the rotation settled above, so the traffic gate replaces no poll of a url that is
+	// out of it, and the url comes back on this pod's own polls.
+	rpcss.endpointChainTrackerManager.ReviewRotation(endpoints)
 	// MAG-4275: on the rotation settled above, so a primary that just left it wakes a backup.
 	rpcss.updateParking(endpoints, startedAt)
 	// MAG-5244: last, so the per-url gauge shows what the re-enable pass and the head-stall step left.
@@ -6907,11 +6916,20 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 	// each other's cache would start one on every read. The copy lives for the short lifetime and
 	// the next reader finds the first entry again, for as long as its own hold lasts.
 	copiedFromSecondary := resolvedBlock != nil
+	// Read off the result and the entry here, before the write below and the response path go on
+	// changing them.
+	answer := rpcss.holdReplayAnswerOf(apiName, relayResult, write)
 
 	// Write to cache in a non-blocking goroutine
 	go func() {
 		written := false
-		defer func() { landed(written) }()
+		defer func() {
+			// The requests waiting on this answer are let go first: the replay reads the whole body.
+			landed(written)
+			if written {
+				rpcss.replayHolds(answer)
+			}
+		}()
 		// Read here, off the response path: it walks a block trace, which can be megabytes.
 		if write.byHash && !write.set.Finalized && !copiedFromSecondary {
 			write.set.KeepFor = int64(byHashKeepFor(apiName, write.set.Response.Data))
@@ -7310,6 +7328,13 @@ func (rpcss *RPCSmartRouterServer) decideCacheWrite(
 		sharedStateId = rpcss.listenEndpoint.Key()
 	}
 
+	// A copy of a secondary-tier hit says nothing: this router does not know when a provider gave
+	// that answer, and the time of the copy would make it look new.
+	var writtenAt int64
+	if resolvedBlock == nil {
+		writtenAt = time.Now().UnixMilli()
+	}
+
 	// Snapshot the reply for the async write; see cacheWriteReplySnapshot for what it shares.
 	copyReply := cacheWriteReplySnapshot(relayResult.Reply)
 	// The snapshot is what the cache server reads: it carries the bounded claim, not the
@@ -7335,6 +7360,7 @@ func (rpcss *RPCSmartRouterServer) decideCacheWrite(
 			// would be a cross-goroutine read of live state.
 			StatusCode: statusCode,
 			KeepFor:    int64(latestHold),
+			WrittenAt:  writtenAt,
 		},
 		byHash:               byHash,
 		requestedBlock:       requestedBlock,
