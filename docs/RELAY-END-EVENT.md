@@ -198,14 +198,24 @@ errors, successes, not by time.
 | `ok` | The upstream answered with a reply that is not a node error. |
 | `node_error` | The upstream answered with a node error: a reverted call, a rejected transaction, a refused method. |
 | `rate_limited` | The upstream refused for load: an HTTP 429, or a node error the registry marks as a rate limit. |
-| `timeout` | No answer in time: a deadline or connect timeout, or no result yet when the relay's budget ran out. |
-| `cancelled` | The router stopped waiting: a hedge or broadcast sibling answered first, or the caller hung up. |
+| `timeout` | No answer in time: a deadline or connect timeout, or no result yet when the relay's budget ran out with the attempt's whole window inside the budget. |
+| `cancelled` | The router stopped waiting: a hedge or broadcast sibling answered first, the caller hung up, or the relay's budget ran out before the attempt's window did. |
 | `transport_error` | Any other failure to get an answer: refused, reset, closed, DNS, TLS. |
 | `not_sent` | The router gave up on the request before it reached the upstream: no provider of the chain has given a definition of the gRPC method the request needs (MAG-5134), the upstream's lookup of a type the request names failed, or the request's JSON is not JSON the method's message reads. On a gRPC subscription request, also JSON or a binary body the method's input message does not read, and a method the upstream does not describe as server-streaming: the router reads the request before it opens the stream, so the method's call never opens on the upstream. The request never reached the upstream, and nothing counts against it. Looking a definition up may have asked the upstream's reflection, which `latency_ms` includes. No `batch` or `sent_ms`. `error_code` is `""` when the router lacked a definition, of the method or of a type the upstream's lookup failed: the attempt counts against no upstream, and `message` says why. It is `USER_INVALID_PARAMS` for JSON or a binary body the method's message does not read, the caller's mistake, and `USER_INVALID_REQUEST` for a subscription to a method that is not server-streaming. The code is read from the error's type, never from its text, which can repeat the caller's JSON or say "unexpected EOF". |
 
-An attempt with no result when the relay ends is `timeout` if the budget ran out and `cancelled`
-otherwise. Its upstream may still act on the request: a stateful write keeps delivering for up to
-5 s after the relay ends, so a transaction reported this way may still land.
+An attempt with no result when the relay ends is `timeout` if the budget ran out with the attempt's
+whole window inside the budget, and `cancelled` otherwise. Its window runs from when the router asked
+for the attempt, and the first attempt's from the start of the budget, so an attempt the budget cut
+before its window ran out is `cancelled`, and a first attempt silent through the whole budget is
+`timeout` even when its window is the whole budget. A read's attempt that goes out only once the
+budget has ended is `cancelled`, however early the router asked for it: it was never out within the
+budget. An attempt that came back cancelled by the budget's end is read the same way, and endpoint
+health and the per-endpoint metric read a budget cut as relay_end does (MAG-6428). Its upstream may
+still act on the request: a stateful write keeps
+delivering for up to 5 s after the relay ends, so a transaction reported this way may still land.
+The budget's end cuts such a delivery only those 5 s later, so its window is read against the budget
+and the 5 s. A cross-validation straggler and a read's deciding attempt run on to their own deadline,
+which the budget's end does not cut: one still out when the budget ran out is `timeout`.
 
 ## cross_validation
 
