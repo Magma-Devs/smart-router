@@ -150,16 +150,9 @@ func requireReadObject(t *testing.T, object json.RawMessage, id string, code cha
 	require.JSONEq(t, `{"jsonrpc":"2.0","id":`+id+`,"error":`+string(errorObject)+`}`, string(object), "a read's object is compact")
 }
 
-// requireFullWriteObject asserts a write's object in a batch reply: under id, the write's full
-// outcome reply, with code's code, message, and data naming the code, the outcome and the guid
-// Router-Guid carries.
-func requireFullWriteObject(t *testing.T, object json.RawMessage, id string, code chainlib.RouterReplyCode, message, outcome, guid string) {
-	t.Helper()
-	requireFullWriteObjectWithHash(t, object, id, code, message, outcome, guid, "")
-}
-
-// requireFullWriteObjectWithHash is requireFullWriteObject for a write whose hash the router computed,
-// txHash, in data too; "" for none.
+// requireFullWriteObjectWithHash asserts a write's object in a batch reply: under id, the write's full
+// outcome reply, with code's code, message, and data naming the code, the outcome, the guid
+// Router-Guid carries and txHash, the hash the router computed ("" for none).
 func requireFullWriteObjectWithHash(t *testing.T, object json.RawMessage, id string, code chainlib.RouterReplyCode, message, outcome, guid, txHash string) {
 	t.Helper()
 	require.NotEmpty(t, guid)
