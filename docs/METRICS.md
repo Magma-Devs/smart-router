@@ -1220,8 +1220,11 @@ request's spelling: of these families it counts `smartrouter_cache_write_skipped
 
 The router looks up, serves and writes the same either way, under the same keys
 (`TestCacheSpelling_EveryKeyIsTheKeyWithoutTheCount`). The sections below list the values the
-series and the object carry. The flag costs the series in [How many series](#how-many-series) and
-up to 191 bytes on each `relay_end` line.
+series and the object carry. The flag costs the series in [How many series](#how-many-series), up to
+191 bytes on each `relay_end` line, and one more read of each answer about the newest block that is
+written to the cache: [the hold replay](#what-a-longer-hold-would-do) hashes it after its caller is
+answered. That is well under a microsecond for a small answer and about 2 ms for each megabyte of a
+large one (`BenchmarkHoldReplayAnswer`).
 
 ##### Why no tier was asked
 

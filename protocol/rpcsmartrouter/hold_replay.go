@@ -140,7 +140,7 @@ func (r *holdReplay) sumOf(apiInterface string, data []byte) (uint64, bool) {
 		if !result.Exists() {
 			return 0, false
 		}
-		data = []byte(result.Raw)
+		data = data[result.Index : result.Index+len(result.Raw)]
 	}
 	// Data that is not JSON, as a gRPC message, comes back as it is.
 	canonical, _ := cacheformat.CanonicalJSON(data)

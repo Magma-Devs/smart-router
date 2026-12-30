@@ -2,7 +2,9 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -174,5 +176,29 @@ func BenchmarkHoldReplaySweep(b *testing.B) {
 	for b.Loop() {
 		replay.nextSweep = time.Time{}
 		replay.sweep(now, time.Hour)
+	}
+}
+
+// BenchmarkHoldReplayAnswer is what the hold replay spends on one answer about the newest block that
+// was written to the cache: a balance, and blocks with full transactions.
+func BenchmarkHoldReplayAnswer(b *testing.B) {
+	hash := `"0x` + strings.Repeat("a1", 32) + `"`
+	transaction := `{"blockHash":` + hash + `,"from":"0x` + strings.Repeat("b2", 20) + `","gas":"0x5208","hash":` + hash + `,"input":"0x` + strings.Repeat("c3", 200) + `","nonce":"0x1","r":` + hash + `,"s":` + hash + `,"value":"0x0"}`
+	replay := newHoldReplay()
+	for _, transactions := range []int{0, 250, 2500} {
+		result := `"0x1b4"`
+		if transactions > 0 {
+			result = `{"number":"0x1b4","transactions":[` + strings.TrimSuffix(strings.Repeat(transaction+",", transactions), ",") + `]}`
+		}
+		answer := []byte(`{"jsonrpc":"2.0","id":1,"result":` + result + `}`)
+		b.Run(fmt.Sprintf("%dKB", len(answer)>>10), func(b *testing.B) {
+			b.SetBytes(int64(len(answer)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, comparable := replay.sumOf(spectypes.APIInterfaceJsonRPC, answer); !comparable {
+					b.Fatal("the answer holds a result")
+				}
+			}
+		})
 	}
 }
