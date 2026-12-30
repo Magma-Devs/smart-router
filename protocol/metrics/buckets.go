@@ -25,6 +25,11 @@ var messageBytesBuckets = []float64{1 << 6, 1 << 8, 1 << 10, 1 << 12, 1 << 14, 1
 // the head, and 10 and 40 are consistency limits a fast chain's spec sets.
 var servedLagBuckets = []float64{0, 1, 2, 5, 10, 20, 40, 80, 160, 640}
 
+// cacheLatestHitAgeBuckets times how old a cached answer about the newest block is, in milliseconds.
+// A chain's short lifetime is 0.625 s or an eighth of a block, and a hold ends at one block:
+// 6000, 13000 and 20000 are block times of slow chains.
+var cacheLatestHitAgeBuckets = []float64{100, 250, 625, 1000, 1500, 3000, 6000, 10000, 13000, 20000, 60000}
+
 // cacheEntryBytesBuckets sizes cache entries from 1 KiB to 64 MiB in steps of 4, so a
 // 1 MiB entry cap (--cache-max-entry-bytes) falls on a bucket boundary.
 var cacheEntryBytesBuckets = []float64{1 << 10, 1 << 12, 1 << 14, 1 << 16, 1 << 18, 1 << 20, 1 << 22, 1 << 24, 1 << 26}

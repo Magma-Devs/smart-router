@@ -208,3 +208,28 @@ func TestStickySessionRPCs_ReplySaysTimeLeftAndWhetherTheWriteCreatedTheClaim(t 
 	require.NoError(t, err)
 	require.Equal(t, core.MaxStickyTTL.Milliseconds(), clamped.GetTtlMs(), "the lifetime the store holds, not the one asked for")
 }
+
+// A write that names the upstream it replaces takes the place of a live claim on that upstream, and of
+// no other (MAG-6881). The claim it stores is a new one with its whole life ahead, and the condition of
+// the write is not kept with it.
+func TestStickyPinStore_ReplacesOnlyAClaimOnTheNamedUpstream(t *testing.T) {
+	now := time.Now()
+	s := newStickyPinStore()
+	s.now = func() time.Time { return now }
+	s.setIfAbsent("k", core.StickyPin{Provider: "dead", Epoch: 1}, 30*time.Minute)
+	now = now.Add(20 * time.Minute)
+
+	moved := s.setIfAbsent("k", core.StickyPin{Provider: "node-b", Epoch: 2, Replaces: "dead"}, 30*time.Minute)
+	require.Equal(t, core.StickyPin{Provider: "node-b", Epoch: 2, TimeLeft: 30 * time.Minute, Created: true}, moved)
+
+	late := s.setIfAbsent("k", core.StickyPin{Provider: "node-c", Epoch: 2, Replaces: "dead"}, 30*time.Minute)
+	require.Equal(t, "node-b", late.Provider, "the second pod to move the session is handed the first one's choice")
+	require.False(t, late.Created)
+
+	read, found := s.get("k")
+	require.True(t, found)
+	require.Equal(t, core.StickyPin{Provider: "node-b", Epoch: 2, TimeLeft: 30 * time.Minute}, read)
+
+	free := s.setIfAbsent("free", core.StickyPin{Provider: "node-b", Epoch: 2, Replaces: "dead"}, 30*time.Minute)
+	require.True(t, free.Created, "a claim that expired in between leaves the session free to claim")
+}

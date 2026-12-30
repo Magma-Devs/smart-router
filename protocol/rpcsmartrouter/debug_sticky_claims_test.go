@@ -29,6 +29,8 @@ type stickyClaimsTestRegistry struct {
 	claims  map[string]string
 	active  bool
 	flushes int
+	// noReplace makes this a cache server that cannot move a claim (older than MAG-6881).
+	noReplace bool
 }
 
 // stickyClaimsTestHold is how long this registry says it still holds a claim it returns.
@@ -53,6 +55,15 @@ func (s *stickyClaimsTestRegistry) PublishIfAbsent(_ context.Context, chainID, a
 	}
 	s.claims[key] = provider
 	return provider, epoch, stickyClaimsTestHold, true, nil
+}
+
+func (s *stickyClaimsTestRegistry) Replace(ctx context.Context, chainID, apiInterface, service, stickyID, dead, provider string, epoch uint64, ttl time.Duration) (string, uint64, time.Duration, bool, error) {
+	s.mu.Lock()
+	if key := chainID + apiInterface + service + stickyID; s.claims[key] == dead && !s.noReplace {
+		delete(s.claims, key)
+	}
+	s.mu.Unlock()
+	return s.PublishIfAbsent(ctx, chainID, apiInterface, service, stickyID, provider, epoch, ttl)
 }
 
 func (s *stickyClaimsTestRegistry) CacheActive() bool { return s.active }
@@ -170,7 +181,7 @@ func TestDebugStickyClaims_ReportsEachEndpointsOutcomes(t *testing.T) {
 	require.NoError(t, err)
 	for chain, row := range rows {
 		require.Equal(t, spectypes.APIInterfaceJsonRPC, row.ApiInterface, chain)
-		require.Len(t, row.Outcomes, 7, "%s: every outcome is present, zeros included", chain)
+		require.Len(t, row.Outcomes, 9, "%s: every outcome is present, zeros included", chain)
 		require.Equal(t, endpointstate.LocalPodID(), row.PodID, "%s: the process that answered", chain)
 		require.True(t, strings.HasPrefix(row.PodID, host+"/"), "%s: PodID %q starts with the host name", chain, row.PodID)
 		require.Regexp(t, `^[0-9a-f]{8}$`, strings.TrimPrefix(row.PodID, host+"/"), "%s: PodID %q ends in the per-process suffix", chain, row.PodID)
@@ -210,7 +221,7 @@ func TestDebugStickyClaims_ReportsEachEndpointsOutcomes(t *testing.T) {
 // adopted: the registry no longer holds anything to read back, and the local pins went through Clear(),
 // so invalidated does not move either. The counts themselves survive the reset. A peer pod that kept its
 // confirmed pin keeps answering from it without re-reading the registry: local_hit, and the upstream the
-// flushed claim named, until that pin ages out.
+// flushed claim named, until its next read of the registry.
 func TestDebugStickyClaims_ResetAllReclaimsRatherThanAdopts(t *testing.T) {
 	registry := &stickyClaimsTestRegistry{claims: map[string]string{}, active: true}
 	pod := stickyClaimsTestCSM(t, "ETH1", registry)

@@ -335,6 +335,7 @@ func (e *Engine) SetRelay(ctx context.Context, relayCacheSet *relaytypes.RelayCa
 
 	cacheKey := RelayKey(relayCacheSet.Finalized, chainId, relayCacheSet.RequestHash, relayCacheSet.RequestedBlock)
 	cacheValue := NewEnvelope(relayCacheSet.Response, relayCacheSet.BlockHash, relayCacheSet.Finalized, relayCacheSet.OptionalMetadata, latestKnownBlock, relayCacheSet.IsNodeError, relayCacheSet.StatusCode)
+	cacheValue.WrittenAt = relayCacheSet.WrittenAt
 	utils.FormatDebug("Got Cache Set",
 		utils.Attribute{Key: "cacheKey", Value: cacheKey},
 		utils.Attribute{Key: "finalized", Value: relayCacheSet.Finalized},
@@ -418,7 +419,8 @@ func (e *Engine) GetSticky(ctx context.Context, chainId, apiInterface, service, 
 
 // SetStickyIfAbsent claims an upstream for one sticky session id, first-writer-wins, and returns
 // the EFFECTIVE pin — the claim just accepted, or the live claim that beat it. A caller that
-// finds someone else's pin in the reply lost the race and should adopt what it was handed.
+// finds someone else's pin in the reply lost the race and should adopt what it was handed. A live
+// claim naming pin.Replaces does not beat it: the write takes its place.
 func (e *Engine) SetStickyIfAbsent(ctx context.Context, chainId, apiInterface, service, stickyId string, pin StickyPin, ttl time.Duration) (StickyPin, error) {
 	if stickyId == "" {
 		return StickyPin{}, ErrEmptyStickyId

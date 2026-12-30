@@ -677,6 +677,23 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_cache_hold_replay_total",
+      "type": "counter",
+      "help": "Answers about the newest block a provider gave, by what a longer hold would have done with the request: share (0.25|0.5|1) is the hold as a share of the chain's average block time, the value --cache-latest-block-share would have, and result (asked|same|changed|changed_across_providers|asked_on_hit) says whether the request would still have gone to a provider and, if not, whether the held answer is the one the provider gave. Each answer is counted once under every share. result=asked_on_hit is the other way round: a request the cache answered that would have gone to a provider under the hold. Replayed on this router's own answers alone; nothing is held or served by it.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "share",
+        "result"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "additional-cache-metrics",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_cache_latency_milliseconds",
       "type": "histogram",
       "help": "Distribution of cache lookup latency in milliseconds, per cache tier, observed on every attempted lookup (hits and non-hits).",
@@ -690,6 +707,20 @@
       "unitless": "",
       "component": "router",
       "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cache_latest_hit_age_milliseconds",
+      "type": "histogram",
+      "help": "How long before the lookup the entry was written, in milliseconds, for each hit of the primary cache tier on an answer about the newest block. A hit on an entry that does not say when it was written is not observed.",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "milliseconds",
+      "unitless": "",
+      "component": "router",
+      "requires": "additional-cache-metrics",
       "notes": ""
     },
     {
@@ -1127,7 +1158,7 @@
     {
       "name": "smartrouter_csm_sticky_claims_total",
       "type": "counter",
-      "help": "Cross-pod sticky-session claim resolutions by outcome. local_hit: answered from this pod's confirmed table, no round trip. adopted: routed by a live claim read from the registry rather than one held in memory — normally another pod's, the signal that cross-pod stickiness is doing its job, and zero here on a multi-replica fleet means it is wired but never firing; a pod also reads back its own claim after dropping its local copy (see invalidated). claimed: this pod's write created the claim, so the sum over a fleet's pods is the number of claims made. lost_race: this pod found no live claim and wrote one, but a peer's write landed first, so this pod adopted the peer's claim, whichever upstream it names. (A cache server too old to report whether a write created the claim leaves only the upstream names to compare; a peer's claim naming the upstream this pod picked then counts as claimed.) no_candidate: this pod had no upstream to offer, which is a pairing problem rather than a registry one. invalidated: a local claim was dropped because its upstream could not serve here; a climbing series means claims outlive the upstreams they name. error: the claim could not be established, and the request was failed rather than served off an unverified pin.",
+      "help": "Cross-pod sticky-session claim resolutions by outcome. local_hit: answered from this pod's confirmed table, no round trip. adopted: routed by a live claim read from the registry rather than one held in memory — normally another pod's, the signal that cross-pod stickiness is doing its job, and zero here on a multi-replica fleet means it is wired but never firing; a pod also reads back its own claim after dropping its local copy (see invalidated). claimed: this pod's write created the claim, so the sum over a fleet's pods is the number of claims made. lost_race: this pod found no live claim and wrote one, but a peer's write landed first, so this pod adopted the peer's claim, whichever upstream it names. (A cache server too old to report whether a write created the claim leaves only the upstream names to compare; a peer's claim naming the upstream this pod picked then counts as claimed.) confirmed: a claim this pod holds was 5s old, so it was read again and found unchanged. moved: the claim's upstream was gone from the config, down or out of rotation, so this pod's write took its place with another upstream; a rise is sessions leaving an upstream that went away. no_candidate: this pod had no upstream to offer, which is a pairing problem rather than a registry one. invalidated: a request failed because its claim's upstream could not serve here and the claim could not be moved (a cache server too old to move one), or stopped serving while the request was being placed; the local copy was dropped. error: the claim could not be established, and the request was failed rather than served off an unverified pin.",
       "labels": [
         "spec",
         "apiInterface",
@@ -3007,6 +3038,11 @@
             {
               "name": "in_flight",
               "type": "boolean",
+              "always": false
+            },
+            {
+              "name": "age_ms",
+              "type": "number",
               "always": false
             },
             {

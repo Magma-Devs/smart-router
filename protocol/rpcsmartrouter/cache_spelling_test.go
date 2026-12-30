@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"math"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -333,13 +334,13 @@ func TestNotePrimaryLookup_NoKeyNoSpelling(t *testing.T) {
 	require.NoError(t, err)
 
 	var report common.CacheLookupReport
-	server.notePrimaryLookup(&report, msg, hash[:7], 100, common.CacheLookupNotFound)
+	server.notePrimaryLookup(&report, msg, hash[:7], 100, common.CacheLookupNotFound, 0)
 	require.False(t, report.HasKey)
 	require.False(t, report.HasSpellingKey)
 	require.Zero(t, reads.Load())
 	require.Empty(t, read(t, "smartrouter_cache_lookup_spellings_total", nil))
 
-	server.notePrimaryLookup(&report, msg, hash, 100, common.CacheLookupNotFound)
+	server.notePrimaryLookup(&report, msg, hash, 100, common.CacheLookupNotFound, 0)
 	require.True(t, report.HasKey)
 	require.True(t, report.HasSpellingKey)
 	require.Equal(t, int32(1), reads.Load())
@@ -606,6 +607,12 @@ func TestRelayEndCache_TheLongestObject(t *testing.T) {
 		writes = append(writes, relayEndCache{write: relayEndCacheWriteSkipped, writeSkip: reason})
 	}
 	longest := 0
+	size := func(cache relayEndCache) int {
+		var line bytes.Buffer
+		logger := zerolog.New(&line)
+		logger.Log().Object("cache", &cache).Send()
+		return line.Len() - len(`{}`+"\n") + len(`,`)
+	}
 	for _, lookup := range common.CacheLookupResults {
 		for _, keyKind := range common.CacheKeyKinds {
 			for _, write := range writes {
@@ -613,13 +620,15 @@ func TestRelayEndCache_TheLongestObject(t *testing.T) {
 					lookup: lookup, key: cacheKeyHex(1), keyKind: keyKind, spellingKey: cacheKeyHex(2),
 					inFlight: true, write: write.write, writeSkip: write.writeSkip,
 				}
-				var line bytes.Buffer
-				logger := zerolog.New(&line)
-				logger.Log().Object("cache", &cache).Send()
-				without := len(`{}` + "\n")
-				longest = max(longest, line.Len()-without+len(`,`))
+				longest = max(longest, size(cache))
 			}
 		}
+	}
+	// A hit says its age, and carries no write and no other request in flight: with the longest age
+	// there is, it is still the shorter line.
+	for _, keyKind := range common.CacheKeyKinds {
+		hit := relayEndCache{lookup: common.CacheLookupHit, key: cacheKeyHex(1), keyKind: keyKind, spellingKey: cacheKeyHex(2), age: math.MaxInt64, hasAge: true}
+		require.Less(t, size(hit), longest)
 	}
 	require.Equal(t, 191, longest, "the bytes of ,\"cache\":{...} at its longest")
 }
