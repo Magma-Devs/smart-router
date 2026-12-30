@@ -1,6 +1,7 @@
 package routersession
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
@@ -17,11 +18,30 @@ import (
 // errNoInflateLimit is gunzip's refusal of a limit of 0 or less: every inflate has a bound.
 var errNoInflateLimit = errors.New("inflating gzip: no limit above zero")
 
-// gzipReaders keeps inflaters for reuse. An upstream that gzips does it on every
+// gzipReadBytes is how many compressed bytes gunzip asks the body for at once: two of HTTP/2's 16 KB
+// DATA frames. Go's HTTP/2 client answers a read of 4 KB or more with a WINDOW_UPDATE, which is a
+// write to the connection of its own, and the 4 KB reads gzip.Reader makes by itself cost a reply of
+// 500 KB on the wire 128 of them. These cost it 17.
+const gzipReadBytes = 32 << 10
+
+// gzipInflater is a gzip reader and the buffer it reads the compressed bytes through.
+type gzipInflater struct {
+	compressed *bufio.Reader
+	reader     gzip.Reader
+}
+
+// gzipInflaters keeps inflaters for reuse. An upstream that gzips does it on every
 // reply, the tiny ones too (tatum compresses a 44-byte getSlot answer), and building
-// a reader allocates ~37 KB and takes several times longer than inflating a reply
+// an inflater allocates ~69 KB and takes several times longer than inflating a reply
 // that size.
-var gzipReaders sync.Pool
+var gzipInflaters sync.Pool
+
+func takeGzipInflater() *gzipInflater {
+	if inflater, ok := gzipInflaters.Get().(*gzipInflater); ok {
+		return inflater
+	}
+	return &gzipInflater{compressed: bufio.NewReaderSize(nil, gzipReadBytes)}
+}
 
 // readHTTPResponseBody reads resp's body, and inflates it when the upstream gzipped
 // it. net/http will not: it decodes only the gzip it asked for itself, and never
@@ -110,12 +130,14 @@ func gunzip(r io.Reader, limit int) ([]byte, error) {
 	if limit <= 0 {
 		return nil, errNoInflateLimit
 	}
-	zr, ok := gzipReaders.Get().(*gzip.Reader)
-	if !ok {
-		zr = new(gzip.Reader)
-	}
-	defer gzipReaders.Put(zr)
-	if err := zr.Reset(r); err != nil {
+	inflater := takeGzipInflater()
+	inflater.compressed.Reset(r)
+	defer func() {
+		inflater.compressed.Reset(nil) // an inflater that waits for reuse holds no reply's body
+		gzipInflaters.Put(inflater)
+	}()
+	zr := &inflater.reader
+	if err := zr.Reset(inflater.compressed); err != nil {
 		if err == io.EOF {
 			return []byte{}, nil
 		}

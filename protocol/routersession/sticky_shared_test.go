@@ -26,6 +26,9 @@ type fakeSharedSticky struct {
 	// legacy makes this a cache server older than MAG-4128: it reports neither how long it still
 	// holds a claim nor whether a write created it.
 	legacy bool
+	// noReplace makes this a cache server older than MAG-6881: a write never takes the place of a
+	// live claim, whatever the claim names.
+	noReplace bool
 	// lateForReads hides the claims from Fetch while PublishIfAbsent still finds them: a peer's
 	// write that lands between this pod's read and its own write, which is a real race.
 	lateForReads bool
@@ -78,6 +81,20 @@ func (f *fakeSharedSticky) PublishIfAbsent(_ context.Context, chainID, apiInterf
 	f.claims[key] = StickySession{Provider: provider, Epoch: epoch}
 	left, created := f.reported(true)
 	return provider, epoch, left, created, nil
+}
+
+func (f *fakeSharedSticky) Replace(ctx context.Context, chainID, apiInterface, service, stickyID, dead, provider string, epoch uint64, ttl time.Duration) (string, uint64, time.Duration, bool, error) {
+	f.mu.Lock()
+	key := chainID + "|" + apiInterface + "|" + service + "|" + stickyID
+	if claim, ok := f.claims[key]; ok && claim.Provider == dead && !f.noReplace && f.err == nil {
+		f.claims[key] = StickySession{Provider: provider, Epoch: epoch}
+		f.writes++
+		left, created := f.reported(true)
+		f.mu.Unlock()
+		return provider, epoch, left, created, nil
+	}
+	f.mu.Unlock()
+	return f.PublishIfAbsent(ctx, chainID, apiInterface, service, stickyID, provider, epoch, ttl)
 }
 
 // purge drops every claim, which is what a cache purge does to the registry: /debug/reset-all flushes
@@ -192,7 +209,7 @@ func requireStickyUnavailable(t *testing.T, csm *SessionManager, stickyID string
 
 // An outage of the registry costs only the sessions this pod holds no claim for. A session whose claim
 // it confirmed before the outage is answered from memory, by the same provider, for as long as the
-// claim lives: the registry could not have given it to another provider in the meantime. A new session
+// claim lives: a claim leaves its provider only when a pod finds that provider dead. A new session
 // that fails during the outage takes nothing away from it (MAG-6867).
 func TestSharedSticky_ConfirmedClaimIsServedWhileTheRegistryIsUnreachable(t *testing.T) {
 	store := newFakeSharedSticky()
@@ -344,11 +361,13 @@ func TestSharedSticky_ClaimsAreScopedPerServiceClass(t *testing.T) {
 	require.NotEqual(t, StickyLocalKey("base", "s1"), StickyLocalKey("base", "s2"))
 }
 
-// A claim outliving the upstream it names must not wedge the session. The resolved claim is a
-// hard pin, so the request fails — but the local copy has to be dropped, or the fast path
-// replays that same dead decision on every later request until it ages out an epoch or two on.
+// A claim outliving the upstream it names, in a registry that cannot move it: a cache server older
+// than MAG-6881 ignores the replacement and hands the dead claim back. The claim is a hard pin, so
+// the request fails, and the local copy is dropped, so the next request asks the registry again and
+// the session recovers as soon as the registry can answer differently.
 func TestSharedSticky_UnusableClaimIsDroppedSoTheNextRequestRecovers(t *testing.T) {
 	store := newFakeSharedSticky()
+	store.noReplace = true
 	csm := stickyCSM(t, store)
 
 	pinned := resolvedProvider(t, csm, "session-1")
@@ -375,6 +394,9 @@ func TestSharedSticky_UnusableClaimIsDroppedSoTheNextRequestRecovers(t *testing.
 
 	_, stillCached := csm.stickySessions.Get(localKey)
 	require.False(t, stillCached, "the dead claim must be dropped, or every later request replays it")
+
+	store.noReplace = false // the cache server is upgraded
+	require.NotEqual(t, pinned, resolvedProvider(t, csm, "session-1"))
 }
 
 // The guarantee has to survive a claimed upstream that is BUSY, not just one that is gone.
@@ -674,21 +696,22 @@ func requireNewSessionServedByBackupUnclaimed(t *testing.T, csm *SessionManager,
 	require.False(t, pinned, "nor pinned on this pod")
 }
 
-// TestVerify_B_SharedClaimAllPrimariesBlocked: with every primary down, a request holding a fleet
-// claim on one of them fails — the sticky contract is "route to the session's node, or fail" — and
-// it must fail without undoing the outage for every other relay (MAG-4731).
+// TestVerify_B_SharedClaimAllPrimariesBlocked: with every primary down, a session holding a fleet
+// claim on one of them has no primary to move to, so backup serves it, as it serves plain traffic and
+// new sessions. The claim is left as it is, and the session is back on its node if that returns first.
 //
-// It used to undo it. The claim is enforced as a pin, and the pinned path answered the empty pool by
-// releasing the whole blocked list. The claimed primary was blocked again by the same request, but
-// the other dead primary stayed in the pool, so the next new sticky session was claimed to it
-// fleet-wide and failed on it until the claim expired, two epochs later. The control below is the
-// same new session arriving one request earlier.
+// Serving it must not undo the outage for every other relay (MAG-4731). If it released the
+// whole blocked list, the claimed primary would be blocked again by the same request, but the other
+// dead primary would stay in the pool, and the next new sticky session would be claimed to it
+// fleet-wide.
 func TestVerify_B_SharedClaimAllPrimariesBlocked(t *testing.T) {
 	csm, store, claimed := sharedClaimPrimaryOutage(t)
 	blockBefore := blockedRecord(t, csm, claimed)
 
-	_, err := csm.GetSessions(context.Background(), 1, cuForFirstRequest, NewUsedProviders(nil), servicedBlockNumber, "", nil, common.NO_STATE, 0, "s1", "")
-	require.ErrorIs(t, err, SelectedProviderUnavailableError, "s1's node is down, and a sticky request is answered by its node or fails")
+	for i := 0; i < 3; i++ {
+		require.Contains(t, claimOutageBackups, resolvedProvider(t, csm, "s1"))
+	}
+	require.Equal(t, claimed, fleetClaim(t, csm, store, "s1"), "the claim stands: there was no primary to move it to")
 
 	csm.lock.RLock()
 	valid := slices.Clone(csm.validAddresses)

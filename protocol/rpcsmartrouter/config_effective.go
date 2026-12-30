@@ -51,6 +51,7 @@ var configFlagVisibility = map[string]flagVisibility{
 	"cache-max-entry-bytes":                          flagWritten,
 	"cache-timeout":                                  flagWritten,
 	"cdn-cache-duration":                             flagWritten,
+	"chain-tracker-gate-full-interval":               flagWritten,
 	"chain-tracker-idle-after":                       flagWritten,
 	"chain-tracker-idle-poll-interval":               flagWritten,
 	"chain-tracker-park-backups-after":               flagWritten,

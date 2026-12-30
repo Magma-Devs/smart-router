@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/cacheformat"
@@ -19,11 +20,12 @@ import (
 // flag the only thing recorded is a reply over --cache-max-entry-bytes, on its counter. Nothing in
 // this file changes what is looked up, served or written.
 
-// setAdditionalCacheMetrics turns the recording on or off, with the in-flight set it keeps.
+// setAdditionalCacheMetrics turns the recording on or off, with the in-flight set and the hold replay
+// it keeps.
 func (rpcss *RPCSmartRouterServer) setAdditionalCacheMetrics(on bool) {
-	rpcss.additionalCacheMetrics, rpcss.cacheFlights = on, nil
+	rpcss.additionalCacheMetrics, rpcss.cacheFlights, rpcss.holdReplay = on, nil, nil
 	if on {
-		rpcss.cacheFlights = newCacheFlights()
+		rpcss.cacheFlights, rpcss.holdReplay = newCacheFlights(), newHoldReplay()
 	}
 }
 
@@ -93,8 +95,9 @@ func (rpcss *RPCSmartRouterServer) cacheLookupBypassed(ctx context.Context, repo
 	rpcss.smartRouterEndpointMetrics.RecordCacheLookupBypassed(chainId, apiInterface, protocolMessage.GetApi().GetName(), reason)
 }
 
-// notePrimaryLookup records what a primary lookup used and found, and how its request is spelled.
-func (rpcss *RPCSmartRouterServer) notePrimaryLookup(report *common.CacheLookupReport, protocolMessage chainlib.ProtocolMessage, requestHash []byte, requestedBlock int64, result string) {
+// notePrimaryLookup records what a primary lookup used and found, how old the entry it found is, and
+// how its request is spelled. writtenAt is the entry's own, 0 when it says nothing.
+func (rpcss *RPCSmartRouterServer) notePrimaryLookup(report *common.CacheLookupReport, protocolMessage chainlib.ProtocolMessage, requestHash []byte, requestedBlock int64, result string, writtenAt int64) {
 	if !rpcss.additionalCacheMetrics {
 		return
 	}
@@ -103,8 +106,16 @@ func (rpcss *RPCSmartRouterServer) notePrimaryLookup(report *common.CacheLookupR
 	report.PrimaryResult = result
 	report.KeyKind = cacheKeyKind(identityKeyed(protocolMessage), requestedBlock, int64(rpcss.getLatestBlock()), int64(finalizationDistance))
 	report.KeyFingerprint, report.HasKey = common.CacheKeyFingerprint(requestHash)
+	report.LookedUpAt = time.Now()
 	method := protocolMessage.GetApi().GetName()
 	rpcss.smartRouterEndpointMetrics.RecordCacheLookupResult(chainId, apiInterface, method, report.KeyKind, result)
+	if result == common.CacheLookupHit && writtenAt > 0 {
+		// The writer's clock may be another machine's and run ahead of this one's.
+		report.HitAge, report.HasHitAge = max(report.LookedUpAt.Sub(time.UnixMilli(writtenAt)), 0), true
+		if report.KeyKind == common.CacheKeyLatest {
+			rpcss.smartRouterEndpointMetrics.RecordCacheLatestHitAge(chainId, apiInterface, report.HitAge)
+		}
+	}
 	if !report.HasKey {
 		return
 	}

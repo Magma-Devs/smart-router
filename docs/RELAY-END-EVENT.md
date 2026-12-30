@@ -198,14 +198,24 @@ errors, successes, not by time.
 | `ok` | The upstream answered with a reply that is not a node error. |
 | `node_error` | The upstream answered with a node error: a reverted call, a rejected transaction, a refused method. |
 | `rate_limited` | The upstream refused for load: an HTTP 429, or a node error the registry marks as a rate limit. |
-| `timeout` | No answer in time: a deadline or connect timeout, or no result yet when the relay's budget ran out. |
-| `cancelled` | The router stopped waiting: a hedge or broadcast sibling answered first, or the caller hung up. |
+| `timeout` | No answer in time: a deadline or connect timeout, or no result yet when the relay's budget ran out with the attempt's whole window inside the budget. |
+| `cancelled` | The router stopped waiting: a hedge or broadcast sibling answered first, the caller hung up, or the relay's budget ran out before the attempt's window did. |
 | `transport_error` | Any other failure to get an answer: refused, reset, closed, DNS, TLS. |
 | `not_sent` | The router gave up on the request before it reached the upstream: no provider of the chain has given a definition of the gRPC method the request needs (MAG-5134), the upstream's lookup of a type the request names failed, or the request's JSON is not JSON the method's message reads. On a gRPC subscription request, also JSON or a binary body the method's input message does not read, and a method the upstream does not describe as server-streaming: the router reads the request before it opens the stream, so the method's call never opens on the upstream. The request never reached the upstream, and nothing counts against it. Looking a definition up may have asked the upstream's reflection, which `latency_ms` includes. No `batch` or `sent_ms`. `error_code` is `""` when the router lacked a definition, of the method or of a type the upstream's lookup failed: the attempt counts against no upstream, and `message` says why. It is `USER_INVALID_PARAMS` for JSON or a binary body the method's message does not read, the caller's mistake, and `USER_INVALID_REQUEST` for a subscription to a method that is not server-streaming. The code is read from the error's type, never from its text, which can repeat the caller's JSON or say "unexpected EOF". |
 
-An attempt with no result when the relay ends is `timeout` if the budget ran out and `cancelled`
-otherwise. Its upstream may still act on the request: a stateful write keeps delivering for up to
-5 s after the relay ends, so a transaction reported this way may still land.
+An attempt with no result when the relay ends is `timeout` if the budget ran out with the attempt's
+whole window inside the budget, and `cancelled` otherwise. Its window runs from when the router asked
+for the attempt, and the first attempt's from the start of the budget, so an attempt the budget cut
+before its window ran out is `cancelled`, and a first attempt silent through the whole budget is
+`timeout` even when its window is the whole budget. A read's attempt that goes out only once the
+budget has ended is `cancelled`, however early the router asked for it: it was never out within the
+budget. An attempt that came back cancelled by the budget's end is read the same way, and endpoint
+health and the per-endpoint metric read a budget cut as relay_end does (MAG-6428). Its upstream may
+still act on the request: a stateful write keeps
+delivering for up to 5 s after the relay ends, so a transaction reported this way may still land.
+The budget's end cuts such a delivery only those 5 s later, so its window is read against the budget
+and the 5 s. A cross-validation straggler and a read's deciding attempt run on to their own deadline,
+which the budget's end does not cut: one still out when the budget ran out is `timeout`.
 
 ## cross_validation
 
@@ -242,7 +252,7 @@ What the router's cache did for the request, read off the result the relay ended
 writes it when it runs with `--additional-cache-metrics`, the flag that turns on the cache counters
 it is read beside ([METRICS.md](METRICS.md#the-additional-cache-series)); without the flag no event
 has it. A retry or a hedge is another batch and runs the cache step again: `lookup`, `bypass`,
-`key`, `key_kind`, `spelling_key` and `in_flight` are those of the batch that produced that result,
+`key`, `key_kind`, `spelling_key`, `in_flight` and `age_ms` are those of the batch that produced that result,
 and the lookups of the batches before it are on the counters only
 ([METRICS.md](METRICS.md#cache)). When the relay ends with a result no batch produced, as when it
 runs out of time with no answer back or a cross-validated round reaches no agreement, they are
@@ -259,6 +269,7 @@ bytes to the line (`TestRelayEndCache_TheLongestObject`).
 | `key_kind` | string | with `key` | What the cache entry is filed under beside the request hash. `identity`: nothing, the request names its object by hash (a transaction, a receipt, a block by hash, a block's trace by hash) or asks for a page of Starknet events from a fixed block. `final_block`: the numbered block the request names, which is final by the router's own tip. `recent_block`: a numbered block that is not final by that tip, or any numbered block while the router knows no tip. `latest`: the tip the router knew when it parsed the request. `tag`: a block tag other than `latest` (`earliest`, `pending`, `safe`, `finalized`), which the router writes no entry under. |
 | `spelling_key` | string | when the batch looked up and the request holds a spelling `spelling_key` reads | The fingerprint, in the form of `key`, of the cache key the request has when it is written the plain way: the hex digits of each `0x` string in the params of an `eth_`, `debug_` or `trace_` call in lower case, no `"params":[]`, and on REST the query's pairs in the order of their names with each percent-escape in upper case. It is the `key` of that plain request, so an event's `spelling_key`, or its `key` when it has none, is one value for one call in each of those spellings. The cache key itself is `key`: the entry the request reads and writes is its own, and `spelling_key` names the entry it would share. The spellings and what each takes in: [METRICS.md](METRICS.md#another-spelling-of-the-same-call). |
 | `in_flight` | boolean | when it is `true` | No cache tier served the batch, the primary lookup and then the secondary tier where one is active, while another such client request for the same cache entry had not ended on this router. Present only then. On a router run with `--inflight-merge` such a request waits for the other one's answer; [merge](#merge) says how that went. |
+| `age_ms` | number | when `lookup` is `hit` and the entry says when it was written | How old the entry was when the lookup found it, in milliseconds: the time since the router that wrote it took the answer from a provider. Two routers' clocks can differ, so an age across routers is off by that difference, and an entry written ahead of this router's clock reads `0`. An entry an older router or cache server wrote does not say, nor does one copied from the secondary tier. It is the age of the answer, not of the block it is about: how far behind the chain the provider was is not in it. |
 | `write` | string | when the router decided about the reply | `finalized` or `non_finalized`: the reply was handed to the cache backend for the store of that name, which decides how long the entry lives. `skipped`: it was not; `write_skip` says why. Absent when no reply reached the decision: a cache hit, a relay with no reply, a cross-validated round with no winner. |
 | `write_skip` | string | when `write` is `skipped` | Why, the `reason` label of `smartrouter_cache_write_skipped_total`: `unverified_url`, `degraded_extension`, `compare_field`, `stateful`, `node_bound`, `never_cache`, `force_refresh`, `node_pin`, `node_exclusion`, `node_error`, `failed_batch_element`, `not_found_answer`, `never_cached_answer`, `no_reply`, `no_block`, `status`, `size`, `empty_result`, `no_answer_for_block`, `graphql_not_clean`, `key_error`, `unsettled_page`, `no_tip`, `older_than_tip` or `block_tag`. [METRICS.md](METRICS.md#cache) says what each one means. |
 
@@ -289,6 +300,14 @@ sum by (method, cache_lookup) (
 # Every event of one call in each of its spellings: the plain one carries the fingerprint as key,
 # the others as spelling_key.
 {app="smart-router"} |= `"event":"relay_end"` |= `"chain":"ETH1"` |~ `"(key|spelling_key)":"63831fcf8489ce6e"`
+```
+
+The oldest answers about the newest block the cache served, by method:
+
+```logql
+max by (method) (
+  max_over_time({app="smart-router"} |= `"event":"relay_end"` |= `"chain":"ETH1"` |= `"key_kind":"latest"` |= `"age_ms":`
+    | json | unwrap cache_age_ms [1h]))
 ```
 
 A query that groups by `cache_key` makes one group for each request it reads, and a log store

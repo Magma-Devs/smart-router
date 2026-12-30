@@ -487,8 +487,9 @@ the newest block the router's callers accept
 
 `--additional-cache-metrics` adds the series that say why a lookup was skipped, what a lookup found
 by kind of key, which looked-up requests another spelling of the same call would share a key with,
-what was written and why a reply was not, and on a RESP backend the bytes stored and the entry
-lifetimes: up to 94 series per method of a listener, and 7 per router
+what was written and why a reply was not, how old the cached answers about the newest block are, what
+a longer hold on them would save and change, and on a RESP backend the bytes stored and the entry
+lifetimes: up to 112 series per method of a listener, 14 per listener and 7 per router
 ([docs/METRICS.md](../../docs/METRICS.md#the-additional-cache-series)). It also adds the `cache`
 object to each request's `relay_end` event, which carries the same decisions for that request in up
 to 191 bytes ([docs/RELAY-END-EVENT.md](../../docs/RELAY-END-EVENT.md#cache)). Without it the
