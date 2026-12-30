@@ -94,8 +94,8 @@ const aptosRESTRowsDifference = "lava-specs #344: aptos-core's REST errors get a
 // In production the router reads a refused broadcast's code itself and hands the Tron family
 // TronTxRefusalMessage's message, which tronTxRefusalRows reads. The check gives the family the reply's
 // status and text alone, so no family row sees the code. On a real refusal the rows and
-// tronTxRefusalRows agree on every code the rows name except BLOCK_UNSOLIDIFIED, which the table reads
-// as a rejected transaction (MAG-6912).
+// tronTxRefusalRows agree on every code the rows name except BLOCK_UNSOLIDIFIED, a refusal by the node's
+// own setting that says nothing about the transaction (MAG-6912).
 const tronBroadcastRowsDifference = "lava-specs #359: java-tron's broadcast refusals get a verdict by the " +
 	"tron.broadcast_result shape's code from TRX's rows, which TRXT and TRXN import. The check gives the Tron family " +
 	"the reply's status and text without that code, so the family reads the status alone, or the servlet error " +
