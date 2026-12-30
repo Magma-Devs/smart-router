@@ -45,6 +45,16 @@ type CacheRelayReply struct {
 	// unisolated — the only sign there is, since the server is otherwise
 	// silent about it (see performance.Cache).
 	KeyPrefix string `json:"key_prefix"`
+	// WrittenAt is when the router that wrote the entry took the answer from a provider
+	// (RelayCacheSet.WrittenAt). Zero means the entry does not say.
+	WrittenAt int64 `json:"written_at,omitempty"`
+}
+
+func (c *CacheRelayReply) GetWrittenAt() int64 {
+	if c != nil {
+		return c.WrittenAt
+	}
+	return 0
 }
 
 func (c *CacheRelayReply) GetKeyPrefix() string {
@@ -205,6 +215,17 @@ type RelayCacheSet struct {
 	// for nothing. A cache server that does not know the field keeps the entry for the short
 	// lifetime.
 	KeepFor int64 `json:"keep_for,omitempty"`
+	// WrittenAt is when the writer took the answer from a provider, in Unix milliseconds on its own
+	// clock. Zero says the writer does not know, as for a copy of another cache's entry. It is stored
+	// with the entry and decides nothing: not the lifetime, not whether a lookup is answered.
+	WrittenAt int64 `json:"written_at,omitempty"`
+}
+
+func (r *RelayCacheSet) GetWrittenAt() int64 {
+	if r != nil {
+		return r.WrittenAt
+	}
+	return 0
 }
 
 func (r *RelayCacheSet) GetKeyPrefix() string {

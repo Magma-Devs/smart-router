@@ -335,6 +335,7 @@ func (e *Engine) SetRelay(ctx context.Context, relayCacheSet *relaytypes.RelayCa
 
 	cacheKey := RelayKey(relayCacheSet.Finalized, chainId, relayCacheSet.RequestHash, relayCacheSet.RequestedBlock)
 	cacheValue := NewEnvelope(relayCacheSet.Response, relayCacheSet.BlockHash, relayCacheSet.Finalized, relayCacheSet.OptionalMetadata, latestKnownBlock, relayCacheSet.IsNodeError, relayCacheSet.StatusCode)
+	cacheValue.WrittenAt = relayCacheSet.WrittenAt
 	utils.FormatDebug("Got Cache Set",
 		utils.Attribute{Key: "cacheKey", Value: cacheKey},
 		utils.Attribute{Key: "finalized", Value: relayCacheSet.Finalized},

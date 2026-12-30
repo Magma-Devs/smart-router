@@ -143,11 +143,13 @@ type SmartRouterMetricsManager struct {
 	cacheEntryBytesHistogram     *prometheus.HistogramVec // smartrouter_cache_entry_bytes — body size of every entry handed to the backend
 	cacheWritesTotalMetric       *prometheus.CounterVec   // smartrouter_cache_writes_total {…, key, store}
 	// Cache lookups in detail (labels: spec, apiInterface, method, and the one each names)
-	cacheLookupBypassedTotalMetric *prometheus.CounterVec // smartrouter_cache_lookup_bypassed_total {…, reason}
-	cacheLookupResultsTotalMetric  *prometheus.CounterVec // smartrouter_cache_lookup_results_total {…, key, result}
-	cacheMissesInFlightTotalMetric *prometheus.CounterVec // smartrouter_cache_misses_in_flight_total
-	cacheLookupSpellingsMetric     *prometheus.CounterVec // smartrouter_cache_lookup_spellings_total {…, spelling}
-	additionalCacheMetrics         bool                   // --additional-cache-metrics: the five families above are registered, and write_skipped counts every reason
+	cacheLookupBypassedTotalMetric *prometheus.CounterVec   // smartrouter_cache_lookup_bypassed_total {…, reason}
+	cacheLookupResultsTotalMetric  *prometheus.CounterVec   // smartrouter_cache_lookup_results_total {…, key, result}
+	cacheMissesInFlightTotalMetric *prometheus.CounterVec   // smartrouter_cache_misses_in_flight_total
+	cacheLookupSpellingsMetric     *prometheus.CounterVec   // smartrouter_cache_lookup_spellings_total {…, spelling}
+	cacheHoldReplayMetric          *prometheus.CounterVec   // smartrouter_cache_hold_replay_total {…, share, result}
+	cacheLatestHitAgeMetric        *prometheus.HistogramVec // smartrouter_cache_latest_hit_age_milliseconds {spec, apiInterface}
+	additionalCacheMetrics         bool                     // --additional-cache-metrics: the families above are registered, and write_skipped counts every reason
 
 	// The in-flight merge (--inflight-merge): the requests that waited for another request's answer
 	inflightMergeTotalMetric *prometheus.CounterVec   // smartrouter_inflight_merge_total {spec, apiInterface, method, layer, ending}
@@ -1025,7 +1027,7 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Name: "smartrouter_cache_write_skipped_total",
 		Help: "Replies the router decided not to write to its cache, by reason (docs/METRICS.md#cache lists every value). reason=size, a reply body over --cache-max-entry-bytes, is always counted. The other reasons are counted with --additional-cache-metrics, one per write decision: each reply a provider gave without a relay error, a node error inside a normal reply included, outside cross-validation; a cross-validated request's winner; and each secondary-tier hit copied to the primary. With smartrouter_cache_writes_total it then counts every decision.",
 	}, append(append([]string{}, cacheWriteLabels...), "reason")))
-	// These five families exist only with --additional-cache-metrics: their fields stay nil
+	// These families exist only with --additional-cache-metrics: their fields stay nil
 	// without it, and their recorders return before they read a label.
 	m.additionalCacheMetrics = options.AdditionalCacheMetrics
 	if m.additionalCacheMetrics {
@@ -1049,6 +1051,15 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 			Name: "smartrouter_cache_lookup_spellings_total",
 			Help: "Lookups on the primary cache tier whose request is written a way another client writes differently, by the spelling it holds (evm_hex_case|jsonrpc_empty_params|rest_query|evm_hex_prefix|evm_hex_leading_zero|jsonrpc_null_params|json_string_escape). A lookup is counted once under each spelling its request holds, and under none when it holds none. Counting changes no key.",
 		}, append(append([]string{}, cacheWriteLabels...), "spelling")))
+		m.cacheHoldReplayMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "smartrouter_cache_hold_replay_total",
+			Help: "Answers about the newest block a provider gave, by what a longer hold would have done with the request: share (" + strings.Join(common.CacheHoldShares, "|") + ") is the hold as a share of the chain's average block time, the value --cache-latest-block-share would have, and result (" + strings.Join(common.CacheHoldResults, "|") + ") says whether the request would still have gone to a provider and, if not, whether the held answer is the one the provider gave. Each answer is counted once under every share. result=asked_on_hit is the other way round: a request the cache answered that would have gone to a provider under the hold. Replayed on this router's own answers alone; nothing is held or served by it.",
+		}, append(append([]string{}, cacheWriteLabels...), "share", "result")))
+		m.cacheLatestHitAgeMetric = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "smartrouter_cache_latest_hit_age_milliseconds",
+			Help:    "How long before the lookup the entry was written, in milliseconds, for each hit of the primary cache tier on an answer about the newest block. A hit on an entry that does not say when it was written is not observed.",
+			Buckets: cacheLatestHitAgeBuckets,
+		}, []string{"spec", "apiInterface"}))
 	}
 	m.inflightMergeTotalMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_inflight_merge_total",
@@ -2236,6 +2247,23 @@ func (m *SmartRouterMetricsManager) RecordCacheLookupSpelling(chainId, apiInterf
 		return
 	}
 	incCounter(m.cacheLookupSpellingsMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method), spelling)
+}
+
+// RecordCacheHoldReplay counts what a hold of share would have done with a request a provider
+// answered; share and result are the closed common.CacheHold* enums.
+func (m *SmartRouterMetricsManager) RecordCacheHoldReplay(chainId, apiInterface, method, share, result string) {
+	if m == nil || !m.additionalCacheMetrics {
+		return
+	}
+	incCounter(m.cacheHoldReplayMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method), share, result)
+}
+
+// RecordCacheLatestHitAge observes how old the cached answer about the newest block a lookup found is.
+func (m *SmartRouterMetricsManager) RecordCacheLatestHitAge(chainId, apiInterface string, age time.Duration) {
+	if m == nil || !m.additionalCacheMetrics {
+		return
+	}
+	observeHistogram(m.cacheLatestHitAgeMetric, float64(age.Milliseconds()), chainId, apiInterface)
 }
 
 // RecordInflightMerge counts a client request that waited for another request's answer to its cache
