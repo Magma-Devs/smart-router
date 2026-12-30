@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/chainstate"
 	"github.com/magma-Devs/smart-router/protocol/common"
@@ -167,7 +167,7 @@ func TestExtensionUnavailableHeader_WarnRegisterSurvivesKeepAliveBufferReuse(t *
 	}
 
 	app := fiber.New(fiber.Config{ReadBufferSize: 128 * 1024, WriteBufferSize: 128 * 1024})
-	app.Post("/", func(c *fiber.Ctx) error {
+	app.Post("/", func(c fiber.Ctx) error {
 		var headers []pairingtypes.Metadata
 		for name, values := range c.GetReqHeaders() {
 			headers = append(headers, pairingtypes.Metadata{Name: name, Value: strings.Join(values, ", ")})

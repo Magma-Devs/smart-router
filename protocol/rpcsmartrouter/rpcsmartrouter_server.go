@@ -4351,6 +4351,11 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 		// with Router-Retries 0, silently (MAG-4123). The request fails instead, naming the lag.
 		// Cross-validation overrides pins, so it keeps the retry.
 		if relayProcessor.GetSelection() != relaycore.CrossValidation && relaycore.PinnedByDirectives(protocolMessage.GetDirectiveHeaders()) {
+			for _, session := range failedSessions {
+				if direct, ok := session.Session.Connection.(*routersession.DirectRPCSessionConnection); ok && direct.Endpoint != nil {
+					direct.Endpoint.NoteStaleRefusal()
+				}
+			}
 			return pinnedConsistencyRejection(ctx, failedSessions, lags)
 		}
 		// This is a request-time candidate-set failure (the whole batch was filtered out before any relay
@@ -5903,6 +5908,7 @@ func runProbeCycleCore(
 		scored++
 		obs, _ := getObservation(ep.Endpoint.NetworkAddress)
 		verdict := probing.RenderEndpointVerdict(obs, baseline, hasBaseline, now, cfg)
+		ep.Endpoint.RecordPollOutcome(obs.PollUnanswered(), verdict.Alive)
 		// Proactive re-enable from POST-DISABLE successful-poll evidence only (F1). RecordProbeVerdict
 		// releases the endpoint mutex before returning, so onRecover (which takes csm.lock) cannot
 		// nest under endpoint.mu — no lock-order inversion (F2).
@@ -7386,7 +7392,8 @@ func resolvePinDirectives(ctx context.Context, directiveHeaders map[string]strin
 // once (relaycore.PinnedUpstreamUnservable), so no resend runs selection without the pin. The
 // client gets an error rather than another node's answer. The session keeps its choice: a
 // lagging upstream is not a dead one, and the health machinery, not this gate, decides when a
-// stalled upstream leaves the pool and with it the pin.
+// stalled upstream leaves the pool and with it the pin. The gate only tells it of the refusal
+// (Endpoint.NoteStaleRefusal), which counts for an upstream that has stopped answering.
 func pinnedConsistencyRejection(ctx context.Context, failed routersession.SessionsMap, lags map[string]consistencyLag) error {
 	attrs := []utils.Attribute{utils.LogAttr("GUID", ctx)}
 	for provider := range failed {

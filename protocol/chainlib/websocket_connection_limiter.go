@@ -10,8 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/gofiber/fiber/v2"
-	"github.com/gofiber/websocket/v2"
+	"github.com/fasthttp/websocket"
+	"github.com/gofiber/fiber/v3"
 	"github.com/magma-Devs/smart-router/protocol/common"
 )
 
@@ -29,7 +29,7 @@ type WebsocketConnectionLimiter struct {
 	lock                          sync.RWMutex
 }
 
-func (wcl *WebsocketConnectionLimiter) HandleFiberRateLimitFlags(c *fiber.Ctx) {
+func (wcl *WebsocketConnectionLimiter) HandleFiberRateLimitFlags(c fiber.Ctx) {
 	// X-Forwarded-For as it arrived, "" when absent. CanOpenConnection reads it only through the
 	// trusted proxies (websocketClientAddress).
 	c.Locals(common.IP_FORWARDING_HEADER_NAME, forwardedForList(c))
@@ -55,7 +55,7 @@ func (wcl *WebsocketConnectionLimiter) HandleFiberRateLimitFlags(c *fiber.Ctx) {
 // what it wrote can be in the last line; c.Get returns the first line only (MAG-3083). The lines
 // are views into fasthttp's reusable request buffer, and the list is read later, in the websocket
 // handler, so they are copied (MAG-3881).
-func forwardedForList(c *fiber.Ctx) string {
+func forwardedForList(c fiber.Ctx) string {
 	lines := c.Request().Header.PeekAll(common.IP_FORWARDING_HEADER_NAME)
 	entries := make([]string, len(lines))
 	for i, line := range lines {

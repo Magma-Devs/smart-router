@@ -243,7 +243,7 @@ func (m *EndpointMonitor) publishLocalObservation(endpointURL string, block int6
 // precondition. An adopted peer block refreshes ObservedAt, which is all probing.Verdict reads
 // for `alive` (a failed poll moves neither it nor LatestBlock), so without this a pod that lost
 // its path would read the endpoint ALIVE forever instead of disabling it after one staleness
-// window. ConsecutivePollFailures does climb, but nothing reads it for liveness.
+// window. ConsecutivePollFailures does climb, but it never makes an endpoint not alive.
 //
 // No record means unhealthy: a live tracker always has one (the init fetch records before the
 // poll loop starts), so absence is unexpected and costs one local poll.
