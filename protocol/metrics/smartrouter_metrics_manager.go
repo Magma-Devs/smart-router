@@ -854,8 +854,10 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 			"claimed: this pod's write created the claim, so the sum over a fleet's pods is the number of claims made. " +
 			"lost_race: this pod found no live claim and wrote one, but a peer's write landed first, so this pod adopted the peer's claim, whichever upstream it names. " +
 			"(A cache server too old to report whether a write created the claim leaves only the upstream names to compare; a peer's claim naming the upstream this pod picked then counts as claimed.) " +
+			"confirmed: a claim this pod holds was 5s old, so it was read again and found unchanged. " +
+			"moved: the claim's upstream was gone from the config, down or out of rotation, so this pod's write took its place with another upstream; a rise is sessions leaving an upstream that went away. " +
 			"no_candidate: this pod had no upstream to offer, which is a pairing problem rather than a registry one. " +
-			"invalidated: a local claim was dropped because its upstream could not serve here; a climbing series means claims outlive the upstreams they name. " +
+			"invalidated: a request failed because its claim's upstream could not serve here and the claim could not be moved (a cache server too old to move one), or stopped serving while the request was being placed; the local copy was dropped. " +
 			"error: the claim could not be established, and the request was failed rather than served off an unverified pin.",
 	}, []string{"spec", "apiInterface", "outcome"}))
 	m.csmReportedProvidersCount = registerOrReuse(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{

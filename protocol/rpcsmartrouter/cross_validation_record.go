@@ -55,6 +55,7 @@ const (
 	// SHA256 the result (relaycore's canonicalResponseHash). This is Go's own marshal behavior, not a
 	// standard canonical-JSON form (e.g. JCS/RFC 8785) — bump this version if that canonicalization is
 	// ever rewritten, or a Go stdlib marshal change silently makes every earlier record uninterpretable.
+	// relaycore's canonicalReplyForm writes the same bytes without the decode, so it is still version 1.
 	crossValidationRecordDigestAlgorithmVersion = 1
 
 	// crossValidationRecordChannelCapacity bounds the async write queue. Sized well above any

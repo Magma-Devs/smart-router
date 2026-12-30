@@ -6,7 +6,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 )
@@ -83,7 +83,7 @@ func withoutHeader(metadata []pairingtypes.Metadata, name string) []pairingtypes
 //
 // A Content-Type with no value names no type. The reply is labelled, and the headers returned leave
 // that one out: written after the label, it puts the web framework's text/plain in its place.
-func labelUntypedReply(fiberCtx *fiber.Ctx, untyped func(body []byte) string, metadata []pairingtypes.Metadata, body []byte) (headers []pairingtypes.Metadata, decided bool) {
+func labelUntypedReply(fiberCtx fiber.Ctx, untyped func(body []byte) string, metadata []pairingtypes.Metadata, body []byte) (headers []pairingtypes.Metadata, decided bool) {
 	if untyped == nil || replyNamesHeader(metadata, fiber.HeaderContentType) || replyIsEncoded(metadata) {
 		return metadata, false
 	}

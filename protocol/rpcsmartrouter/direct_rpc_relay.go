@@ -82,7 +82,8 @@ const maxGRPCResponseSizeForBlockExtraction = 32 * 1024 * 1024 // 32 MB
 // router's tip does not depend on this path: the per-endpoint ChainTracker polls it, and
 // Solana harvests result.context.slot separately. What reaches the cap is the heavy
 // traffic — eth_getLogs, full-transaction blocks, traces — where decoding the reply to read
-// one field costs tens of milliseconds and tens of MB per request.
+// one field costs tens of milliseconds and tens of MB per request. The EVM fallback reads by
+// path and does not pay that, but it shares the cap with the spec rules, which may still decode.
 //
 // What skipping gives up, for replies above the cap only:
 //   - eth_getBlockByNumber("latest", true) on a full block no longer feeds the tip harvest
@@ -145,7 +146,7 @@ func extractBlockHeightFromJSONResponse(
 // only reader is ParseBlockHashFromReplyAndDecode — and every spec points it at one
 // (Solana getBlock reads result.blockhash, EVM eth_getBlockByNumber result.hash, Cosmos
 // GetBlockByHeight blockId.hash). Those are the largest replies a chain serves, and the
-// parse decodes the whole of one to reach the field: a 5 MB Solana block cost 33 ms and
+// parse reads the whole of one to check it: decoding a 5 MB Solana block cost 33 ms and
 // 786k allocations per reply to learn nothing. Skipping it changes no result — a method
 // that carries a height still reaches the EVM fallback, which reads result.number itself.
 func resultRuleReadsBlockHash(parseDirective *spectypes.ParseDirective) bool {
@@ -288,71 +289,41 @@ func skipJSONScalar(b []byte, i int) int {
 	return -1
 }
 
+// evmBlockHeightPath returns where a method's reply names its block, and whether it names one at
+// all. Every other method (debug_traceTransaction, trace_replayBlockTransactions) is not read.
+func evmBlockHeightPath(method string) (path string, namesBlock bool) {
+	switch method {
+	case "eth_blockNumber":
+		return "result", true
+	case "eth_getBlockByNumber", "eth_getBlockByHash", "eth_getUncleByBlockHashAndIndex":
+		return "result.number", true
+	case "eth_getTransactionReceipt", "eth_getTransactionByHash", "eth_getTransactionByBlockHashAndIndex":
+		return "result.blockNumber", true
+	case "eth_getLogs":
+		return "result.0.blockNumber", true
+	}
+	return "", false
+}
+
 // extractBlockHeightFromEVMResponse extracts block height from EVM JSON-RPC responses.
 // This is a fallback for EVM chains when spec-driven parsing doesn't yield results.
 //
-// Only methods known to return block height info are parsed. All other methods
-// (e.g. debug_traceTransaction, trace_replayBlockTransactions) return 0 immediately
-// without any JSON parsing, avoiding expensive full
+// It returns 0 for a reply that names no block. A pending or unknown transaction answers null,
+// and the cache write reads that 0 as "no block, never settled" (byHashFinalized).
+//
+// The reply is not decoded: a block or a list of logs was, whole, to read one field of it. The
+// path read has the rules extractSolanaContextSlot describes. It does not validate the reply,
+// which the relay has done for a 2xx one, so a body that does not end in a closing brace names no
+// block: a cut inside the digits would read as a smaller height. A broken body of another status that
+// does end in one is read. Of members that appear twice, the first that holds the height counts, and
+// member names match exactly.
 func extractBlockHeightFromEVMResponse(responseData []byte, method string) int64 {
-	switch method {
-	case "eth_blockNumber":
-		result, err := unmarshalEVMResponseData(responseData)
-		if err != nil {
-			return 0
-		}
-		// Response: {"result": "0x12a7b5c"}
-		if hexStr, ok := result.(string); ok {
-			if len(hexStr) > 2 && hexStr[:2] == "0x" {
-				if block, err := strconv.ParseInt(hexStr[2:], 16, 64); err == nil {
-					return block
-				}
-			}
-		}
-
-	case "eth_getBlockByNumber", "eth_getBlockByHash", "eth_getUncleByBlockHashAndIndex":
-		result, err := unmarshalEVMResponseData(responseData)
-		if err != nil {
-			return 0
-		}
-		// Response: {"result": {"number": "0x12a7b5c", ...}}
-		if blockObj, ok := result.(map[string]interface{}); ok {
-			if numberHex, ok := blockObj["number"].(string); ok && len(numberHex) > 2 {
-				if block, err := strconv.ParseInt(numberHex[2:], 16, 64); err == nil {
-					return block
-				}
-			}
-		}
-
-	case "eth_getTransactionReceipt", "eth_getTransactionByHash", "eth_getTransactionByBlockHashAndIndex":
-		result, err := unmarshalEVMResponseData(responseData)
-		if err != nil {
-			return 0
-		}
-		// Response: {"result": {"blockNumber": "0x12a7b5c", ...}}; a pending or unknown
-		// transaction answers null and yields 0, which the cache write reads as
-		// "no block, never settled" (byHashFinalized).
-		if receiptObj, ok := result.(map[string]interface{}); ok {
-			if blockNumHex, ok := receiptObj["blockNumber"].(string); ok && len(blockNumHex) > 2 {
-				if block, err := strconv.ParseInt(blockNumHex[2:], 16, 64); err == nil {
-					return block
-				}
-			}
-		}
-
-	case "eth_getLogs":
-		// Response: {"result": [{"blockNumber": "0x12a7b5c"}, ...]}
-		result, err := unmarshalEVMResponseData(responseData)
-		if err != nil {
-			return 0
-		}
-		if logsArray, ok := result.([]interface{}); ok && len(logsArray) > 0 {
-			if firstLog, ok := logsArray[0].(map[string]interface{}); ok {
-				if blockNumHex, ok := firstLog["blockNumber"].(string); ok && len(blockNumHex) > 2 {
-					if block, err := strconv.ParseInt(blockNumHex[2:], 16, 64); err == nil {
-						return block
-					}
-				}
+	whole := bytes.HasSuffix(bytes.TrimRight(responseData, " \t\r\n"), []byte("}"))
+	if path, namesBlock := evmBlockHeightPath(method); namesBlock && whole {
+		height := gjson.GetBytes(responseData, path)
+		if digits, isHex := strings.CutPrefix(height.Str, "0x"); isHex {
+			if block, err := strconv.ParseInt(digits, 16, 64); err == nil {
+				return block
 			}
 		}
 	}
@@ -362,16 +333,6 @@ func extractBlockHeightFromEVMResponse(responseData []byte, method string) int64
 		utils.LogAttr("response_size", len(responseData)),
 	)
 	return 0
-}
-
-func unmarshalEVMResponseData(responseData []byte) (interface{}, error) {
-	var jsonResponse struct {
-		Result interface{} `json:"result"`
-	}
-	if err := json.Unmarshal(responseData, &jsonResponse); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal response data: %w", err)
-	}
-	return jsonResponse.Result, nil
 }
 
 // extractBlockHeightFromGRPCResponse extracts block height from gRPC response using spec-driven parsing.
