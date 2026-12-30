@@ -76,10 +76,6 @@ type UnifiedRelayStateMachine struct {
 	// confirmed or the sends stop, so a send the policy repeats after a failed dispatch
 	// (SendRetry) is still the deciding attempt: the failed one reached no provider.
 	decidingSendPending bool
-
-	// now is the clock the select loop reads to decide whether a further copy's attempt window fits
-	// in what is left of the request's budget (windowFits); time.Now outside tests.
-	now func() time.Time
 }
 
 // setStopReason records why the state machine is stopping. Last writer wins: a request that
@@ -312,7 +308,6 @@ func NewUnifiedRelayStateMachine(
 		relayState:            make([]*RelayState, 0),
 		config:                config,
 		policy:                policy,
-		now:                   time.Now,
 	}, nil
 }
 
@@ -534,8 +529,9 @@ func (sm *UnifiedRelayStateMachine) endOfRoadReason(err error) string {
 //
 // A write keeps the processing timeout's reading. Its deliveries are detached from the caller and run
 // on after the request ends, until the router cuts them off (statefulDeliveryLinger in rpcsmartrouter),
-// so the caller's deadline ends none of them. A delivery still silent at that cut-off is a hang, and
-// the write's outcome is unknown, as before. A write whose caller hung up still stops as CallerGone.
+// so the caller's deadline ends none of them. A delivery still silent at that cut-off is a hang when
+// its whole attempt window lay before the cut-off (MAG-6428), and the write's outcome is unknown, as
+// before. A write whose caller hung up still stops as CallerGone.
 //
 // The request ends when its deadline passes, read from the clock (budgetEnded), even before
 // processingCtx's own timer has run.
@@ -561,12 +557,6 @@ func budgetEnded(processingCtx context.Context, now time.Time) error {
 		return context.DeadlineExceeded
 	}
 	return nil
-}
-
-// windowFits reports whether a copy the select loop asks for now has its whole attempt window inside
-// what is left of the request's budget, sendBy being the last moment it does (WindowFits, MAG-6428).
-func (sm *UnifiedRelayStateMachine) windowFits(sendBy time.Time) bool {
-	return WindowFits(sendBy, sm.now())
 }
 
 // checkAndHandleTimeout checks if processingCtx has expired and handles cleanup if so.
@@ -610,27 +600,13 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 		if sm.debugRelays {
 			utils.FormatDebug("Relay initiated with the following timeout schedule", utils.LogAttr("processingTimeout", processingTimeout), utils.LogAttr("attemptWindow", relayTimeout), utils.LogAttr("GUID", sm.ctx))
 		}
-		// The router's budget, the window ticker's schedule and every window check are measured from
-		// this one start (MAG-6428).
-		budgetStart := time.Now()
-		routerBudgetEnds := budgetStart.Add(processingTimeout)
-		processingCtx, processingCtxCancel := context.WithDeadline(sm.ctx, routerBudgetEnds)
+		// Read before the budget's deadline is set, so the first attempt's window starts no later than
+		// the budget: a window as long as the budget lies within it (WindowStarts).
+		budgetStarts := time.Now()
+		processingCtx, processingCtxCancel := context.WithTimeout(sm.ctx, processingTimeout)
 		defer processingCtxCancel()
-		// Carried on every instruction that sends, so the relay path sends no copy once it has passed:
-		// the router's budget's end, or a gRPC caller's own deadline when that comes first.
+		// Carried on every instruction that sends, so the relay path sends no copy once it has passed.
 		budgetEnds, _ := processingCtx.Deadline()
-		// Every copy after the first goes out only with its whole attempt window inside the router's
-		// budget (MAG-6428). A retry, a repeated send and the deciding attempt are decided on the
-		// clock: none is asked for after sendBy (windowFits). A hedge is decided on the ticker's
-		// schedule: none is asked for after hedgeSendBy, the end of the last whole window inside the
-		// budget (LastHedgeOnTheSchedule). Both are measured on the router's own budget, not on a
-		// caller's earlier deadline: that deadline only ends the request, and a copy it cuts counts
-		// against no one (common.CallerDeadlinePassed). Read on it, a caller that allows no more than
-		// one window would get no retry even after a first attempt that failed at once. The first
-		// attempt always goes out: the budget is never shorter than one window
-		// (common.GetTimeoutForProcessing).
-		sendBy := LastSendWithAWindow(routerBudgetEnds, relayTimeout)
-		hedgeSendBy := LastHedgeOnTheSchedule(budgetStart, processingTimeout, relayTimeout)
 
 		readResultsFromProcessor := func() {
 			utils.FormatTrace("[StateMachine] Waiting for results", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
@@ -658,21 +634,6 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 			}
 		}
 
-		// noWindowLeft is the loop's answer when the copy it would ask for next would go out with less
-		// than one attempt window of the budget left: it asks for none, names NoWindowLeft as the reason
-		// there is no further attempt, and lets the request end as soon as nothing is in flight, with the
-		// best reply so far (MAG-6428). A copy still out keeps the request waiting until it answers or
-		// the budget ends, and the budget is then what the request stopped for (recordStopReason).
-		noWindowLeft := func(err error) {
-			utils.FormatDebug("[StateMachine] less than one attempt window of the request's budget is left, sending no further copy",
-				utils.LogAttr("GUID", sm.ctx),
-				utils.LogAttr("attemptWindow", relayTimeout),
-				utils.LogAttr("batch", sm.usedProviders.BatchNumber()),
-			)
-			sm.recordStopReason(StopReasonNoWindowLeft)
-			go validateReturnCondition(err, retriesAfterAnswers.Load())
-		}
-
 		// initialize relay state
 		sm.stateTransition(nil)
 
@@ -690,6 +651,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 			RelayState:     sm.getLatestState(),
 			NumOfProviders: numProviders,
 			BudgetEnds:     budgetEnds,
+			WindowStarts:   budgetStarts,
 		}
 
 		// relayTimeout is the attempt WINDOW: when to dispatch another endpoint. It no longer also
@@ -720,26 +682,6 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 			}
 		}()
 
-		// sendErr is the error of the latest dispatch the relay path reported, nil once one went out. A
-		// copy the relay path then sends none of ends the request with it, as the SendRetry arm's own
-		// decline ends it with the error of the dispatch it would have repeated.
-		var sendErr error
-
-		// declineCopy is the loop's answer to a copy that will not go out because less than one attempt
-		// window of the budget is left (MAG-6428). A hedge the ticker asked for, or the deciding
-		// attempt, is then never sent, so it is neither counted as sent nor waited for.
-		declineCopy := func(err error) {
-			sm.hedgePending = false
-			if sm.decidingSendPending {
-				sm.decidingSendPending = false
-				if decidingTimer != nil {
-					decidingTimer.Stop()
-				}
-				decidingDeadline = nil
-			}
-			noWindowLeft(err)
-		}
-
 		// Start the relay state machine
 		for {
 			// SmartRouter: Priority check for processing timeout before select
@@ -751,17 +693,6 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 
 			select {
 			case err := <-sm.batchUpdate:
-				if errors.Is(err, ErrNoWindowLeft) {
-					// The relay path sent no copy of the last instruction: by the time the copy could go
-					// out, the budget had ended or less than one attempt window of it was left (MAG-6428).
-					// No send failed, so the policy is not asked and no send attempt is spent.
-					if sm.config.EnableTimeoutPriority && sm.checkAndHandleTimeout(processingCtx, relayTaskChannel, processingTimeout, "batchUpdate_no_window") {
-						return
-					}
-					declineCopy(sendErr)
-					continue
-				}
-				sendErr = err
 				isPairingListEmpty := err != nil && errors.Is(err, routersession.PairingListEmptyError)
 				result := sm.policy.OnSendRelayResult(err, isPairingListEmpty, sm.selection)
 
@@ -827,14 +758,8 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 							return
 						}
 					}
-					if sm.windowFits(sendBy) {
-						utils.FormatTrace("[StateMachine] batchUpdate - send retry", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
-						relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1, DecidingAttempt: sm.decidingSendPending, BudgetEnds: budgetEnds, SendBy: sendBy}
-					} else {
-						// The send is not repeated: its copy would go out with less than one attempt
-						// window of the budget left (MAG-6428).
-						declineCopy(err)
-					}
+					utils.FormatTrace("[StateMachine] batchUpdate - send retry", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
+					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1, DecidingAttempt: sm.decidingSendPending, BudgetEnds: budgetEnds, WindowStarts: time.Now()}
 				}
 
 			case success := <-gotResults:
@@ -869,13 +794,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					return
 				}
 
-				switch {
-				case output.Action == ActionRetry && !sm.windowFits(sendBy):
-					// The retry, the deciding attempt included, would go out with less than one attempt
-					// window of the budget left, so none is sent (MAG-6428). A read's held faults then
-					// stay counted by nothing, as at its limits with no deciding attempt.
-					noWindowLeft(nil)
-				case output.Action == ActionRetry:
+				if output.Action == ActionRetry {
 					if output.Reason == DecisionReasonDecidingAttempt {
 						sm.decidingAttemptMade = true
 						sm.decidingSendPending = true
@@ -890,8 +809,8 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					sm.hedgePending = false
 					retriesAfterAnswers.Add(1)
 					sm.stateTransition(sm.getLatestState())
-					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1, DecidingAttempt: output.Reason == DecisionReasonDecidingAttempt, BudgetEnds: budgetEnds, SendBy: sendBy}
-				default:
+					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1, DecidingAttempt: output.Reason == DecisionReasonDecidingAttempt, BudgetEnds: budgetEnds, WindowStarts: time.Now()}
+				} else {
 					// Held back, not filed, while relays are still in flight — the same reason the
 					// line below does not return immediately. One of them may still answer, and if
 					// none does because the budget ran out, that timeout is what the request stopped
@@ -933,15 +852,6 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					continue
 				}
 
-				// A hedge too goes out only with its whole attempt window inside the router's budget,
-				// decided on the ticker's schedule rather than on the moment this tick arrived
-				// (LastHedgeOnTheSchedule, MAG-6428): the tick always arrives a moment after it was due,
-				// and that moment must not decline a copy whose window ends as the budget ends. Once no
-				// further window fits, the request waits for the copies already out.
-				if !sm.windowFits(hedgeSendBy) {
-					continue
-				}
-
 				input := sm.buildDecisionInput(true)
 				output := sm.policy.Decide(input)
 				if output.Action == ActionRetry {
@@ -952,8 +862,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 						sm.notFoundHedges++
 					}
 					sm.stateTransition(sm.getLatestState())
-					// The relay path holds the hedge to the same schedule where its copy would leave.
-					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1, BudgetEnds: budgetEnds, SendBy: hedgeSendBy}
+					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1, BudgetEnds: budgetEnds, WindowStarts: time.Now()}
 					// Counted when the dispatch is confirmed, in the batchUpdate arm — asking for a
 					// hedge is not the same as sending one.
 					sm.hedgePending = true
