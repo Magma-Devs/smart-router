@@ -8,6 +8,45 @@ Versions follow [Semantic Versioning](https://semver.org/). Commit hashes
 in `### Changes` link to the canonical commit on GitHub via reference-style
 links collected at the bottom of each section.
 
+## v1.8.8 — 2026-12-30
+
+### Highlights
+
+This release changes the behavior of shared sticky sessions: if a provider goes down or is removed, the session now immediately moves to an available provider and stays there instead of failing until its claim expires. Operators must upgrade their `cache-be` cache servers to this version to enable this failover, as older cache servers will retain the previous failing behavior. Under the hood, the router's HTTP listeners have been migrated from Fiber v2 to `fiber v3`. Relay operations now avoid unnecessary overhead by extracting block heights and hashing cross-validated replies directly from the raw payload without decoding the response. Finally, error rows in the specification validator can now explicitly cite node software for Plasma, Juno, Arbitrum, Celo, 0G, Sonic, Fetch.ai, Neutron, Monero, and XDC.
+
+### Changes
+
+#### ⚠ Breaking changes
+- fix(routersession,cache,performance)!: move a shared sticky session off a provider that is gone or down (MAG-6881) ([#1133]) [`c2134506`]
+  - a shared sticky session no longer fails until its claim expires when its provider is removed or down. It is served by another provider, and stays there. A cache server (cache-be) older than this change keeps the old behaviour until it is upgraded.
+
+#### Dependency updates
+- chore(deps): move the router's listeners from fiber v2 to fiber v3 (MAG-6555) ([#1095]) [`cacb430f`]
+
+#### New Features
+- feat(specvalidate): error rows may cite the Plasma, Juno, Arbitrum, Celo, 0G, Sonic, Fetch.ai, Neutron, Monero and XDC node software (MAG-6709) ([#1123]) [`8ea2b29d`]
+
+#### Bug fixes
+- refactor(rpcsmartrouter): wire the shared sticky claim registry in a function a test can reach (MAG-6865, MAG-6868) ([#1130]) [`ba9fafca`]
+- fix(routersession,cache,performance)!: move a shared sticky session off a provider that is gone or down (MAG-6881) ([#1133]) [`c2134506`]
+
+#### Other work
+- perf(relaycore): hash a cross-validated reply without decoding it (MAG-3087) ([#1135]) [`ceddf23b`]
+- perf(parser,rpcsmartrouter): read a reply's block height without decoding the reply (MAG-3087) ([#1136]) [`fb6085af`]
+
+[#1095]: https://github.com/magma-Devs/smart-router/pull/1095
+[#1123]: https://github.com/magma-Devs/smart-router/pull/1123
+[#1130]: https://github.com/magma-Devs/smart-router/pull/1130
+[#1133]: https://github.com/magma-Devs/smart-router/pull/1133
+[#1135]: https://github.com/magma-Devs/smart-router/pull/1135
+[#1136]: https://github.com/magma-Devs/smart-router/pull/1136
+[`8ea2b29d`]: https://github.com/magma-Devs/smart-router/commit/8ea2b29d27768c45424c6dc72698103f85ececd5
+[`ba9fafca`]: https://github.com/magma-Devs/smart-router/commit/ba9fafcac506a95f2236be3df986aef267c741a9
+[`c2134506`]: https://github.com/magma-Devs/smart-router/commit/c21345069c1441a15aa409988e2dc8362ca6b36f
+[`cacb430f`]: https://github.com/magma-Devs/smart-router/commit/cacb430fd50e7f455590c33a461d20abff58aa32
+[`ceddf23b`]: https://github.com/magma-Devs/smart-router/commit/ceddf23b8cd220ff10d2d1be03ee14b4e23ba78a
+[`fb6085af`]: https://github.com/magma-Devs/smart-router/commit/fb6085af8494e441fe7977acd9cfc3d5d64808aa
+
 ## v1.8.7 — 2026-12-28
 
 ### Highlights

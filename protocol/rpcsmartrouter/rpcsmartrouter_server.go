@@ -386,6 +386,8 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 		// truncate 0.25 to 0 — which is the "unset" sentinel, so an operator asking for the
 		// largest relief would silently receive the default instead.
 		PollIntervalDivisor: viper.GetFloat64(endpointstate.PollDivisorFlagName),
+		// How long a relay's or another pod's reading replaces a poll; absent is false, one block time.
+		GateFullInterval: viper.GetBool(endpointstate.GateFullIntervalFlagName),
 		// Idle mode (endpointstate/idle.go): pause this chain+interface's dedicated polls once it
 		// has served no client relay for IdleAfter, optionally keeping a slow heartbeat. Both read
 		// from viper for the same reason as the flags above; 0 (absent) is off, the default.
@@ -5722,6 +5724,9 @@ func (rpcss *RPCSmartRouterServer) runProbeCycle(appender probeQoSAppender, cfg 
 	// MAG-3986: after the re-enable pass, so an endpoint the probe just returned to rotation is
 	// counted as usable by never-empty. While idle it still runs, removing only (MAG-5742).
 	stallAddPaused := rpcss.runHeadStall(endpoints, startedAt)
+	// MAG-6878: on the rotation settled above, so the traffic gate replaces no poll of a url that is
+	// out of it, and the url comes back on this pod's own polls.
+	rpcss.endpointChainTrackerManager.ReviewRotation(endpoints)
 	// MAG-4275: on the rotation settled above, so a primary that just left it wakes a backup.
 	rpcss.updateParking(endpoints, startedAt)
 	// MAG-5244: last, so the per-url gauge shows what the re-enable pass and the head-stall step left.
