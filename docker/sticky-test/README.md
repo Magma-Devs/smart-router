@@ -59,7 +59,7 @@ curl -s :7801/metrics | grep smartrouter_csm_sticky_claims_total
 curl -s :9801/debug/sticky-claims
 ```
 
-The route reports the same seven counts per endpoint, cumulative for the replica's lifetime,
+The route reports the same nine counts per endpoint, cumulative for the replica's lifetime,
 with `PodID` naming the replica that answered and `SharedSticky` saying whether the claim
 registry is wired (`SharedStickyReason` says why not: with `STICKY_SHARED_STATE=false` it reads
 `--shared-state not set`). The counts are per replica: read each port, or compare two readings
@@ -77,6 +77,10 @@ only when their `PodID` matches.
   dropping its local copy (`invalidated` moves with it then). **Zero here on every pod means the
   feature is wired but never firing.**
 - `local_hit` — answered from this pod's confirmed table with no round trip.
+- `confirmed` — this pod's copy was five seconds old, so it read the claim again and found it
+  unchanged.
+- `moved` — the claim's upstream was gone from the config, down or out of rotation, and this pod moved
+  the session to another one.
 - `error` — the claim could not be established and the request was failed rather than
   served off an unverified pin.
 
@@ -157,12 +161,13 @@ Theory predicts roughly a third of unpinned rounds should fail with heads at H, 
 # Production-readiness scenarios (`run-qa.sh`)
 
 ```bash
-docker/sticky-test/run-qa.sh                          # 8 scenarios, ~6 min
+docker/sticky-test/run-qa.sh                          # 16 checks, ~14 min
 STICKY_SHARED_STATE=false docker/sticky-test/run-qa.sh # negative control: all but select-provider MUST fail
 ```
 
 Brings the stack up once and runs every scenario against it, including the ones that need the
-infrastructure disturbed — a replica restarted, the registry stopped and started again.
+infrastructure disturbed — a replica restarted, an upstream stopped, every provider replaced, the
+registry stopped and started again.
 
 | Scenario | What it proves | Detects a broken feature? |
 |---|---|---|
@@ -172,6 +177,10 @@ infrastructure disturbed — a replica restarted, the registry stopped and start
 | `router-select-provider` beats a claim | naming a provider explicitly still wins | no, by design |
 | Claims hold before a restart | each id stays on one upstream across all 3 replicas; records the claims | yes |
 | A replica restarts | the restarted pod, its table empty, adopts the claims made before the restart | yes |
+| An upstream goes down | its sessions move to one other upstream each, the same on every replica, and no other session moves | yes |
+| An upstream goes down while its sessions are quiet | the same for sessions that only read `latest`, which the router stops sending to a node that far behind | yes |
+| Every primary goes down | backup serves the sessions | yes |
+| Every provider is replaced | sessions claimed to the old providers are served by the new ones | yes |
 | Registry unreachable | sticky fails closed; traffic without the header is unaffected | yes |
 | Registry restored | sticky works again | yes |
 

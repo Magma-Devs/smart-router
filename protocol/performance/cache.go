@@ -540,7 +540,8 @@ func stickyTimeLeft(reply *pairingtypes.StickySessionReply) time.Duration {
 }
 
 // SetStickySessionIfAbsent claims an upstream for one sticky session id, first-writer-wins, and
-// returns the EFFECTIVE claim: the one just accepted, or the live one that beat it. Unlike the
+// returns the EFFECTIVE claim: the one just accepted, or the live one that beat it. A live claim
+// naming pin.Replaces does not beat it (core.StickyPin). Unlike the
 // endpoint-observation publish this is NOT fire-and-forget — a lost publish would leave this pod
 // routing on a claim no peer knows about, which is the split the guarantee rules out.
 func (cache *Cache) SetStickySessionIfAbsent(ctx context.Context, chainId, apiInterface, service, stickyId string, pin core.StickyPin, ttl time.Duration) (core.StickyPin, error) {
@@ -554,6 +555,7 @@ func (cache *Cache) SetStickySessionIfAbsent(ctx context.Context, chainId, apiIn
 			Provider:     pin.Provider,
 			Epoch:        pin.Epoch,
 			TtlMs:        ttl.Milliseconds(),
+			Replaces:     pin.Replaces,
 			KeyPrefix:    cache.keyPrefix,
 		})
 		return err

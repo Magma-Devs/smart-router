@@ -56,6 +56,7 @@ func TestEnvelopeRoundTrip(t *testing.T) {
 		OptionalMetadata: []relaytypes.Metadata{{Name: "k", Value: "v"}},
 		SeenBlock:        100,
 		IsCompressed:     false,
+		WrittenAt:        1_800_000_000_123,
 	}
 	key := core.RelayKey(false, "ETH1", []byte{0x01}, 100)
 	require.NoError(t, store.SetEntry(ctx, key, &env, time.Minute))

@@ -1,8 +1,10 @@
 package rpcInterfaceMessages
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/bits"
 )
 
 // jsonrpcScanResult holds presence flags and byte ranges for the top-level
@@ -265,8 +267,17 @@ func scanString(data []byte, pos int) (contentEnd int, tokenEnd int, err error) 
 	}
 	i := pos + 1
 	for i < len(data) {
-		b := data[i]
-		switch b {
+		// Eight bytes with no quote and no backslash are stepped over at once.
+		if i+8 <= len(data) {
+			word := binary.LittleEndian.Uint64(data[i:])
+			found := zeroBytes(word^everyByteQuote) | zeroBytes(word^everyByteBackslash)
+			if found == 0 {
+				i += 8
+				continue
+			}
+			i += bits.TrailingZeros64(found) / 8
+		}
+		switch data[i] {
 		case '"':
 			return i, i + 1, nil
 		case '\\':
@@ -290,6 +301,17 @@ func scanString(data []byte, pos int) (contentEnd int, tokenEnd int, err error) 
 		}
 	}
 	return 0, 0, errors.New("truncated string")
+}
+
+const (
+	everyByteQuote     = 0x0101010101010101 * uint64('"')
+	everyByteBackslash = 0x0101010101010101 * uint64('\\')
+)
+
+// zeroBytes sets the top bit of the lowest byte of word that is zero, and is 0 when no byte is zero.
+// A bit above the lowest one set may be wrong, so only the lowest says anything.
+func zeroBytes(word uint64) uint64 {
+	return (word - 0x0101010101010101) &^ word & 0x8080808080808080
 }
 
 // skipValue consumes one JSON value starting at data[pos] (with leading

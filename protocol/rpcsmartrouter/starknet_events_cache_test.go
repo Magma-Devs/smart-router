@@ -217,6 +217,9 @@ func TestStarknetEventsPagesAreServedAgainOnceSettled(t *testing.T) {
 				require.NoError(t, err)
 				object := cacheObjectOf(t, events(), guid)
 				delete(object, "key")
+				_, aged := object["age_ms"]
+				require.Equal(t, want["lookup"] == "hit", aged, "a hit alone says its entry's age")
+				delete(object, "age_ms")
 				require.Equal(t, want, object)
 				return result
 			}

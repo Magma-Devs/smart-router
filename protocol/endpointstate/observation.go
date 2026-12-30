@@ -5,6 +5,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/endpointtip"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 )
@@ -65,6 +66,9 @@ type EndpointObservation struct {
 	// endpoint's height is unknown, not the endpoint down, so the probe leaves it out of its
 	// provider's availability sample (MAG-5134). Cleared by any other poll outcome.
 	LastPollNoDefinition bool
+	// LastPollRateLimited says the endpoint refused the last poll for rate (common.RefusedForRate).
+	// Cleared by any other poll outcome.
+	LastPollRateLimited bool
 
 	// Stall evidence (MAG-3986), written by the poll path, the relay path and the traffic gate,
 	// from THIS pod's own polls and relays only — never a peer pod's:
@@ -239,6 +243,7 @@ func (m *EndpointMonitor) recordPollObservation(endpointURL string, gen uint64, 
 	o.LastPollAttempt = at
 
 	o.LastPollNoDefinition = err != nil && errors.Is(err, routersession.ErrNoMethodDescriptor)
+	o.LastPollRateLimited = common.RefusedForRate(err)
 	if err == nil && block > 0 {
 		o.LastSuccessfulPoll = at
 		o.LastPollLatency = latency
@@ -369,6 +374,13 @@ func (m *EndpointMonitor) RecordRelayObservation(endpointURL string, gen uint64,
 	return false
 }
 
+// PollUnanswered reports whether the last poll failed in a way that says the endpoint may be down. A
+// poll refused for rate was answered, and one that failed for want of a method definition says nothing
+// about the endpoint.
+func (o EndpointObservation) PollUnanswered() bool {
+	return o.ConsecutivePollFailures > 0 && !o.LastPollNoDefinition && !o.LastPollRateLimited
+}
+
 // GetObservation returns a consistent snapshot of an endpoint's observation record and
 // whether any observation exists for it. The returned value is a copy, so callers
 // (the probe, ChainState) never see a half-updated record.
@@ -419,18 +431,18 @@ func (m *EndpointMonitor) SnapshotObservations() map[string]EndpointObservation 
 // would throttle every subsequent poll until the window lapses — the tracker would
 // self-throttle instead of being relay-driven. Only served traffic earns a skipped poll.
 //
-// Note (Pass 2 deferral): suppression here is unbounded — a continuously busy endpoint may
-// never run an independent poll, so its poll-health fields (LastSuccessfulPoll,
-// ConsecutivePollFailures) freeze. That is safe today because no decision-plane consumer
-// reads poll-health (GetObservation has no production reader other than this gate); the
-// relay observation's own freshness is the liveness signal. A busy-endpoint poll ceiling
-// (force a real poll every N intervals, to independently catch a cached/lying upstream)
-// is the unstated half of the ticket's idle-endpoint-minimum item and lands with the
-// probing layer (Topic D), when a live poll-health consumer first exists.
+// The tracker forces a real poll after chaintracker.DefaultMaxRelaySkipsBeforePoll skips in a row, so
+// the poll-health fields of a busy endpoint (LastSuccessfulPoll, ConsecutivePollFailures) are at most
+// that many cycles old. The probe loop reads them.
 //
 // It returns the whole tip, not only the block, so the traffic gate can tell one relay answer from
 // the next by its ObservedAt stamp when it counts relay-covered cycles (MAG-3986).
 func (m *EndpointMonitor) freshRelayTip(endpointURL string, now time.Time) (endpointtip.Tip, bool) {
+	// A relay reaches a url that is out of rotation through another provider that lists it, or as
+	// the last chance. It replaces no poll there (ReviewRotation).
+	if m.IsOutOfRotation(endpointURL) {
+		return endpointtip.Tip{}, false
+	}
 	// Read the tip straight from the single-source-of-truth store (no obsMu needed — the
 	// triple no longer lives in the observation map).
 	tip, ok := endpointtip.Default().Get(m.tipKey(endpointURL))
