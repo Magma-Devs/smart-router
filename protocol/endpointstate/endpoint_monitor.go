@@ -116,11 +116,6 @@ type EndpointMonitor struct {
 	// trackers, the probe loop and the consensus tick read it without a lock.
 	slowPolled atomic.Pointer[map[string]struct{}]
 
-	// outOfRotation holds the urls selection cannot route to, while the gate's window is wider than a
-	// block time (peer_observations.go): the traffic gate skips no poll of them. ReviewRotation
-	// replaces the whole set; the trackers read it without a lock.
-	outOfRotation atomic.Pointer[map[string]struct{}]
-
 	// Per-endpoint observation records (MAG-2158 / Topic A): the side-effect-free
 	// telemetry the probing layer (Topic D) and the per-chain ChainState (Topic C)
 	// read. Written by the poll path (RecordPollObservation) and the relay-harvest
@@ -188,6 +183,10 @@ type EndpointMonitor struct {
 	// in the last quarter. That costs polls, never correctness.
 	relayGateFreshness time.Duration
 
+	// outOfRotation holds the urls that are out of rotation until polls return them
+	// (peer_observations.go): the traffic gate skips no poll of them. ReviewRotation replaces the
+	// whole set; the poll goroutines read it.
+	outOfRotation atomic.Pointer[map[string]struct{}]
 	// peerObservations is the fleet half of the traffic gate (MAG-2981): nil disables it. podID
 	// is what this pod publishes under and refuses to borrow from. See peer_observations.go.
 	peerObservations PeerObservationStore

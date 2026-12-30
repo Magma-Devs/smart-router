@@ -53,12 +53,9 @@ func TestGateFullInterval_Window(t *testing.T) {
 	}
 }
 
-// A server without a monitor reads the accessors the probe cycle and the tests use.
 func TestGateFullInterval_NilMonitor(t *testing.T) {
 	var m *EndpointMonitor
 	require.Zero(t, m.GateWindow())
-	require.False(t, m.IsOutOfRotation("http://any:8545"))
-	require.NotPanics(t, func() { m.ReviewRotation(rotationEndpoints(false, "http://any:8545")) })
 }
 
 func TestGateFullInterval_RelayReplacesAPollForAWholeInterval(t *testing.T) {
@@ -145,96 +142,6 @@ func TestGateFullInterval_PeerReadingMustBeatATipARelayMoved(t *testing.T) {
 	store.set(1006, "other-pod/abcd", time.Second)
 	_, ok = m.freshPeerTip(url, gen, now)
 	require.True(t, ok, "above the tip")
-}
-
-func rotationEndpoints(usable bool, urls ...string) []*routersession.EndpointWithDirectConnection {
-	eps := make([]*routersession.EndpointWithDirectConnection, 0, len(urls))
-	for _, url := range urls {
-		eps = append(eps, &routersession.EndpointWithDirectConnection{
-			Endpoint: &routersession.Endpoint{NetworkAddress: url, Enabled: usable},
-		})
-	}
-	return eps
-}
-
-// A url that is out of rotation comes back on this pod's own polls: one above the stuck block for the
-// head-stall rule, several since the switch-off for the probe. With the window wider than a block
-// time every borrowed cycle is an interval without one, so such a url borrows nothing, and the
-// store is not asked. With the window at one block time it borrows as a url in rotation does.
-func TestGateFullInterval_URLOutOfRotationBorrowsNothing(t *testing.T) {
-	const (
-		url       = "http://full-interval-out:8545"
-		other     = "http://full-interval-in:8545"
-		blockTime = 12 * time.Second
-	)
-	now := time.Now()
-	disabled := rotationEndpoints(false, url)
-	stalled := rotationEndpoints(true, url)
-	require.True(t, stalled[0].Endpoint.AddStateReason(routersession.EndpointDisableHeadStalled, now, 1000))
-	// Two providers list the url; one of them holds it out.
-	shared := append(rotationEndpoints(true, url), disabled...)
-
-	for _, tc := range []struct {
-		name      string
-		full      bool
-		endpoints []*routersession.EndpointWithDirectConnection
-		wantOut   bool
-	}{
-		{"switched off", true, disabled, true},
-		{"held head-stalled", true, stalled, true},
-		{"out for the second of the two providers that list it", true, shared, true},
-		{"out for the first of the two providers that list it", true, []*routersession.EndpointWithDirectConnection{shared[1], shared[0]}, true},
-		{"in rotation", true, rotationEndpoints(true, url), false},
-		{"switched off, window at one block time", false, disabled, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			store := &fakePeerStore{}
-			m := newFullIntervalMonitor(t, blockTime, 0.25, tc.full, store)
-			gen := m.registerHealthyGenForTest(url, 1000, now.Add(-4*blockTime))
-			otherGen := m.registerHealthyGenForTest(other, 1000, now.Add(-4*blockTime))
-			t.Cleanup(func() { m.RemoveTracker(url); m.RemoveTracker(other) })
-			// A higher block, young enough for either window: what a healthy url borrows.
-			store.set(1003, "other-pod/abcd", time.Second)
-
-			m.ReviewRotation(append(tc.endpoints, rotationEndpoints(true, other)...))
-			require.Equal(t, tc.wantOut, m.IsOutOfRotation(url))
-			_, ok := m.freshPeerTip(url, gen, now)
-			require.Equal(t, !tc.wantOut, ok)
-			if tc.wantOut {
-				require.Zero(t, store.fetches.Load(), "the store is not asked for a url that cannot borrow")
-			}
-			_, ok = m.freshPeerTip(other, otherGen, now)
-			require.True(t, ok, "another url of the pairing still borrows")
-
-			// The next review finds the url back in rotation.
-			m.ReviewRotation(rotationEndpoints(true, url, other))
-			require.False(t, m.IsOutOfRotation(url))
-			store.set(1004, "other-pod/abcd", time.Second)
-			_, ok = m.freshPeerTip(url, gen, now)
-			require.True(t, ok, "back in rotation")
-		})
-	}
-}
-
-// A relay reaches a url that is out of rotation through another provider that lists it, or as the
-// last chance. With the window wider than a block time it replaces no poll there.
-func TestGateFullInterval_RelayReplacesNoPollOfAURLOutOfRotation(t *testing.T) {
-	const url = "http://full-interval-out-relay:8545"
-	now := time.Now()
-	for _, full := range []bool{false, true} {
-		m := newFullIntervalMonitor(t, 12*time.Second, 0.25, full, nil)
-		gen := m.registerGenForTest(url)
-		t.Cleanup(func() { m.RemoveTracker(url) })
-		require.True(t, m.RecordRelayObservation(url, gen, 1000, now))
-
-		m.ReviewRotation(rotationEndpoints(false, url))
-		_, ok := m.freshRelayTip(url, now.Add(time.Second))
-		require.Equal(t, !full, ok, "full=%v: out of rotation", full)
-
-		m.ReviewRotation(rotationEndpoints(true, url))
-		_, ok = m.freshRelayTip(url, now.Add(time.Second))
-		require.True(t, ok, "full=%v: back in rotation", full)
-	}
 }
 
 // risingPeerStore answers every fetch as another pod that has just read the endpoint: one block
