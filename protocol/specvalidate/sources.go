@@ -51,13 +51,33 @@ import (
 // their own words when they refuse a transaction (insufficient funds, a nonce too low or too far
 // ahead) or have no block for a lookup, so the MultiversX rows that read those cite the node
 // (MAG-6397).
+//
+// The update runs of MAG-6709 wrote rows for chains whose node software is not above either, so
+// their origins join here: reth itself, upstream's, which Plasma's nodes run (they report
+// reth/v2.10.0, upstream's release; the PlasmaLaboratories fork has no such tag); nitro,
+// Arbitrum's node, and OffchainLabs/go-ethereum, the geth it builds in as a submodule pinned by
+// commit; celo-kona, which holds celo-reth, Celo's execution client; 0g-reth, 0G's EVM node
+// (0gfoundation, formerly 0glabs); sonic, Sonic's node; XDPoSChain, XDC's; monero, Monero's
+// (monerod); juno, Juno's node; wasmd, the CosmWasm module that Juno and Fetch.ai run; ibc-go,
+// which moved from the cosmos organisation to lfdt-ibc (its Go module keeps the cosmos path);
+// cosmos-sdk-account-blacklisting, the blacklist module that Fetch.ai's node (fetchd) requires;
+// and solva-solutions/neutron, where Neutron's releases are cut since neutron-org/neutron was
+// archived, with neutron-cosmos-sdk and neutron-wasmd, the cosmos-sdk and wasmd that its go.mod
+// replaces upstream's with.
 var SourceOrigins = []string{
+	"github.com/0gfoundation/0g-reth",
 	"github.com/0xPolygon/bor",
+	"github.com/0xsoniclabs/sonic",
 	"github.com/AntelopeIO/spring",
+	"github.com/CosmWasm/wasmd",
+	"github.com/CosmosContracts/juno",
 	"github.com/IntersectMBO/cardano-ledger",
 	"github.com/LFDT-Lineth/lineth-monorepo",
 	"github.com/NethermindEth/nethermind",
+	"github.com/OffchainLabs/go-ethereum",
+	"github.com/OffchainLabs/nitro",
 	"github.com/XRPLF/rippled",
+	"github.com/XinFinOrg/XDPoSChain",
 	"github.com/aleo-labs-protocol/snarkOS",
 	"github.com/aleo-labs-protocol/snarkVM",
 	"github.com/anza-xyz/agave",
@@ -67,22 +87,30 @@ var SourceOrigins = []string{
 	"github.com/bitcoin/bitcoin",
 	"github.com/blockfrost/openapi",
 	"github.com/bnb-chain/bsc",
+	"github.com/celo-org/celo-kona",
 	"github.com/cometbft/cometbft",
 	"github.com/cosmos/cosmos-sdk",
 	"github.com/dominant-strategies/go-quai",
 	"github.com/erigontech/erigon",
 	"github.com/ethereum-optimism/op-geth",
 	"github.com/ethereum/go-ethereum",
+	"github.com/fetchai/cosmos-sdk-account-blacklisting",
 	"github.com/filecoin-project/lotus",
 	"github.com/flare-foundation/go-flare",
 	"github.com/hirosystems/stacks-blockchain-api",
+	"github.com/lfdt-ibc/ibc-go",
+	"github.com/monero-project/monero",
 	"github.com/multiversx/mx-chain-go",
 	"github.com/multiversx/mx-chain-proxy-go",
 	"github.com/near/nearcore",
 	"github.com/okx/reth",
 	"github.com/onflow/flow-evm-gateway",
+	"github.com/paradigmxyz/reth",
 	"github.com/paritytech/polkadot-sdk",
 	"github.com/paritytech/substrate-api-sidecar",
+	"github.com/solva-solutions/neutron",
+	"github.com/solva-solutions/neutron-cosmos-sdk",
+	"github.com/solva-solutions/neutron-wasmd",
 	"github.com/stacks-network/stacks-core",
 	"github.com/starkware-libs/starknet-specs",
 	"github.com/stellar/stellar-horizon",
@@ -100,10 +128,18 @@ var (
 	versionRef = regexp.MustCompile(`\d+\.\d+`)
 	// sourceRefKinds are the GitHub path kinds that name a ref: a file, a folder or a raw file at it.
 	sourceRefKinds = map[string]bool{"blob": true, "tree": true, "raw": true}
-	// commitPinnedOrigins are the origins, lower case, whose tags are not releases, so a source on one
-	// cites a commit: tezos-mirror is a test mirror whose tags include v2222.2, v1234.15 and v10999.1
-	// beside Octez's, and each of them would pass versionRef.
-	commitPinnedOrigins = map[string]bool{"github.com/tezos/tezos-mirror": true}
+	// commitPinnedOrigins are the origins, lower case, whose tags can't pin a source, so a source on
+	// one cites a commit. tezos-mirror is a test mirror whose tags include v2222.2, v1234.15 and
+	// v10999.1 beside Octez's, and each of them would pass versionRef. OffchainLabs/go-ethereum is
+	// nitro's submodule, pinned by commit: it has no tag for most nitro releases (v3.13.0), its
+	// v3.5.5-rc.3 is not the commit nitro's v3.5.5-rc.3 takes, and its release branches
+	// (v3.13.x-release) would pass versionRef. celo-kona's release tags hold a slash
+	// (celo/reth-v1.0.11), so only their first segment, celo, would be read as the ref.
+	commitPinnedOrigins = map[string]bool{
+		"github.com/celo-org/celo-kona":       true,
+		"github.com/offchainlabs/go-ethereum": true,
+		"github.com/tezos/tezos-mirror":       true,
+	}
 )
 
 // sourceProblem is why source is not a pinned definition on the allowlist, "" when it is.
@@ -129,7 +165,7 @@ func sourceProblem(source string) string {
 	}
 	ref := segments[3]
 	if commitPinnedOrigins[origin] && !commitRef.MatchString(ref) {
-		return ref + " is not a commit: " + origin + "'s tags are not releases, so a source on it cites a commit"
+		return ref + " is not a commit: a source on " + origin + " cites a commit, never a tag or branch"
 	}
 	if !commitRef.MatchString(ref) && !versionRef.MatchString(ref) {
 		return ref + " is not a tag or commit: a source is pinned, never a branch"

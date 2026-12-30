@@ -241,6 +241,10 @@ type EndpointMonitor struct {
 	// onTipObservation for the same block. See EndpointChainTrackerConfig.OnAnswer. Set once at
 	// construction; immutable.
 	onAnswer func(endpointURL string, block int64)
+	// answerCeiling, if set, gives the highest block that can be a head of the chain now. Called
+	// BEFORE obsMu is taken, for the reason onTipObservation is called after it is released. See
+	// EndpointChainTrackerConfig.AnswerCeiling. Set once at construction; immutable.
+	answerCeiling func() (int64, bool)
 	// onGateSkip, if set, is invoked once per poll cycle the traffic gate suppressed, with the
 	// source that made the poll redundant (metrics.TrackerGateSkipSource*).
 	onGateSkip func(endpointURL, source string)
@@ -329,6 +333,11 @@ type EndpointChainTrackerConfig struct {
 	// per-chain tip reads it to stay fresh past a url whose stored tip sits above the chain, and to
 	// tell a url that keeps answering a head from one that also answers the tip (MAG-5080).
 	OnAnswer func(endpointURL string, block int64)
+	// AnswerCeiling, if set, gives the highest block that can be a head of the chain now, and false
+	// when nothing says. An answer above it is not taken as the highest block of the endpoint that
+	// gave it, which is what the head-stall rule judges the endpoint by (NoteAnsweredBlock,
+	// MAG-6848). Left nil, every answer is taken.
+	AnswerCeiling func() (int64, bool)
 
 	// PeerObservations, when set, enables the fleet half of the traffic gate (MAG-2981): this
 	// pod publishes its successful polls to the store and borrows fresh observations from
@@ -426,6 +435,7 @@ func NewEndpointMonitor(ctx context.Context, config EndpointChainTrackerConfig) 
 		onTipObservation:   config.OnTipObservation,
 		onPollBlock:        config.OnPollBlock,
 		onAnswer:           config.OnAnswer,
+		answerCeiling:      config.AnswerCeiling,
 		onGateSkip:         config.OnGateSkip,
 		onGateError:        config.OnGateError,
 		onTrackerRequest:   config.OnTrackerRequest,

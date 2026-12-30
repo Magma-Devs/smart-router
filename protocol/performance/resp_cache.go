@@ -752,6 +752,17 @@ func (cache *RespCache) lifetimes() *CacheLifetimes {
 	}
 }
 
+// EntryLifetime is how long the store keeps the entry cacheSet writes, zero for one it keeps until it
+// evicts it, and for a backend that writes none.
+func (cache *RespCache) EntryLifetime(cacheSet *pairingtypes.RelayCacheSet) time.Duration {
+	if cache == nil || cache.engine == nil || cache.secondary {
+		return 0
+	}
+	return cache.engine.Policy.ForSet(cacheSet)
+}
+
+var _ EntryLifetimeBackend = (*RespCache)(nil)
+
 // GetEntry answers like the seam it replaces — the gRPC cache CLIENT: the
 // reply is always non-nil with a nil inner Reply on a miss, semantic miss
 // reasons (not-found, hash mismatch, seen-block rejection) are error-free, and

@@ -5,6 +5,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/endpointtip"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 )
@@ -65,14 +66,20 @@ type EndpointObservation struct {
 	// endpoint's height is unknown, not the endpoint down, so the probe leaves it out of its
 	// provider's availability sample (MAG-5134). Cleared by any other poll outcome.
 	LastPollNoDefinition bool
+	// LastPollRateLimited says the endpoint refused the last poll for rate (common.RefusedForRate).
+	// Cleared by any other poll outcome.
+	LastPollRateLimited bool
 
 	// Stall evidence (MAG-3986), written by the poll path, the relay path and the traffic gate,
 	// from THIS pod's own polls and relays only — never a peer pod's:
 	//   - LastAnsweredBlock is the block the endpoint answered with most recently.
-	//   - HighestBlockSeen is the highest block it has ever answered with.
+	//   - HighestBlockSeen is the highest block it has answered with that the chain could have
+	//     reached (NoteAnsweredBlock): an answer far above the chain is not one.
 	//   - SameBlockCycles counts consecutive tracker cycles in which the endpoint answered without
 	//     going above HighestBlockSeen: a successful poll, or a cycle the traffic gate skipped
-	//     because a fresh relay answer already covered it. Only a NEW highest block resets it to 0.
+	//     because a fresh relay answer already covered it. Only a NEW highest block resets it to 0:
+	//     one above HighestBlockSeen, or the answer a HighestBlockSeen above the chain gives way to
+	//     (NoteAnsweredBlock).
 	//     A lower answer counts like a repeat: a load balancer failing over to a backend frozen
 	//     below what the url already reported is not moving either. Comparing against the previous
 	//     answer instead would reset on every alternation between two frozen values — which is
@@ -84,11 +91,11 @@ type EndpointObservation struct {
 	// URL on the silence. The probe loop reads it and decides head-stalled.
 	SameBlockCycles  int
 	HighestBlockSeen int64
-	// HighestBlockSince is when HighestBlockSeen last went up: the time of the answer (poll or
-	// relay) that carried the new highest block. It is the clock of the head-stall grace
-	// (MAG-5243): a url is judged stuck only once its highest block has stood still for
-	// StallGrace, on top of the cycle count. The counter says the url kept answering; this says
-	// for how long. Zero until the first answer.
+	// HighestBlockSince is when HighestBlockSeen last changed, up or giving way (NoteAnsweredBlock):
+	// the time of the answer (poll or relay) that carried the new highest block. It is the clock of
+	// the head-stall grace (MAG-5243): a url is judged stuck only once its highest block has stood
+	// still for StallGrace, on top of the cycle count. The counter says the url kept answering; this
+	// says for how long. Zero until the first answer.
 	HighestBlockSince time.Time
 	// lastCountedRelayAt is the relay stamp the last relay-covered cycle counted, so one relay
 	// answer that spans two poll cycles is counted once.
@@ -100,15 +107,28 @@ type EndpointObservation struct {
 // it) rather than advancing or re-adopting it.
 type TipObservationFunc func(endpointURL string, block int64, repeat bool)
 
-// noteAnsweredBlockLocked folds one answered block into the stall evidence. A block above the
-// highest one seen resets the same-block counter; any other block adds one cycle only when
-// countRepeat is set (a poll is one tracker cycle; a relay is not — relay-covered cycles are
-// counted once per cycle by countRelayCoveredCycle). The first answer only records the block:
-// nothing is counted before an endpoint has answered once. at is the time of the answer: a new
-// highest block stamps it as the start of the stretch the head-stall grace measures.
-func (o *EndpointObservation) noteAnsweredBlockLocked(block int64, at time.Time, countRepeat bool) {
+// NoteAnsweredBlock folds one answered block into the stall evidence. A block above the highest one
+// seen resets the same-block counter; any other block adds one cycle only when countRepeat is set (a
+// poll is one tracker cycle; a relay is not — relay-covered cycles are counted once per cycle by
+// countRelayCoveredCycle). The first answer only records the block: nothing is counted before an
+// endpoint has answered once. at is the time of the answer: a new highest block stamps it as the
+// start of the stretch the head-stall grace measures.
+//
+// ceiling is the highest block that can be a head of the chain now, 0 when nothing says
+// (EndpointChainTrackerConfig.AnswerCeiling). HighestBlockSeen only goes up, so one answer the chain
+// could never have reached would stay above the chain tip for good, and the head-stall rule, which
+// needs the tip above it, would never judge the url again (MAG-6848). So a block above the ceiling
+// is only the last answer: it neither raises the highest block nor counts as a cycle without
+// moving. And a highest block that is itself above the ceiling, taken while there was none, gives
+// way to the first answer that is not: the evidence starts over from it.
+//
+// The monitor calls it with obsMu held.
+func (o *EndpointObservation) NoteAnsweredBlock(block, ceiling int64, at time.Time, countRepeat bool) {
 	o.LastAnsweredBlock = block
-	if block > o.HighestBlockSeen {
+	if ceiling > 0 && block > ceiling {
+		return
+	}
+	if block > o.HighestBlockSeen || (ceiling > 0 && o.HighestBlockSeen > ceiling) {
 		o.HighestBlockSeen = block
 		o.HighestBlockSince = at
 		o.SameBlockCycles = 0
@@ -117,6 +137,16 @@ func (o *EndpointObservation) noteAnsweredBlockLocked(block int64, at time.Time,
 	if countRepeat {
 		o.SameBlockCycles++
 	}
+}
+
+// answerCeilingNow is the ceiling NoteAnsweredBlock takes, 0 when nothing gives one. The callers
+// read it before they take obsMu: it takes the ChainState lock, and the two never nest.
+func (m *EndpointMonitor) answerCeilingNow() int64 {
+	if m.answerCeiling == nil {
+		return 0
+	}
+	ceiling, _ := m.answerCeiling()
+	return ceiling
 }
 
 // tipRepeats reports whether block equals the url's currently stored tip — a repeat vote rather
@@ -195,6 +225,7 @@ func (m *EndpointMonitor) recordPollObservation(endpointURL string, gen uint64, 
 		}
 	}()
 
+	ceiling := m.answerCeilingNow()
 	m.obsMu.Lock()
 	defer m.obsMu.Unlock()
 
@@ -212,6 +243,7 @@ func (m *EndpointMonitor) recordPollObservation(endpointURL string, gen uint64, 
 	o.LastPollAttempt = at
 
 	o.LastPollNoDefinition = err != nil && errors.Is(err, routersession.ErrNoMethodDescriptor)
+	o.LastPollRateLimited = common.RefusedForRate(err)
 	if err == nil && block > 0 {
 		o.LastSuccessfulPoll = at
 		o.LastPollLatency = latency
@@ -220,7 +252,7 @@ func (m *EndpointMonitor) recordPollObservation(endpointURL string, gen uint64, 
 		answeredBlock = block // the url answered; the tip store's verdict below is a separate question
 		// Stall evidence: an answer that does not go above the highest block seen is one more
 		// cycle without moving; a new highest block resets the count.
-		o.noteAnsweredBlockLocked(block, at, true)
+		o.NoteAnsweredBlock(block, ceiling, at, true)
 		repeat := m.tipRepeats(endpointURL, block)
 		// The block triple lives in the single-source-of-truth endpointtip store, not on
 		// this record. Set applies the block-monotonic guard (T4) and reports whether it
@@ -300,6 +332,7 @@ func (m *EndpointMonitor) RecordRelayObservation(endpointURL string, gen uint64,
 		}
 	}()
 
+	ceiling := m.answerCeilingNow()
 	m.obsMu.Lock()
 	defer m.obsMu.Unlock()
 
@@ -317,7 +350,7 @@ func (m *EndpointMonitor) RecordRelayObservation(endpointURL string, gen uint64,
 	// Stall evidence: a relay with a new highest block resets the counter. Any other relay is
 	// counted once per tracker cycle by the traffic gate (countRelayCoveredCycle), not per relay,
 	// so a busy endpoint's request rate never inflates it.
-	o.noteAnsweredBlockLocked(block, at, false)
+	o.NoteAnsweredBlock(block, ceiling, at, false)
 	m.observations[endpointURL] = o
 	repeat := m.tipRepeats(endpointURL, block)
 
@@ -339,6 +372,13 @@ func (m *EndpointMonitor) RecordRelayObservation(endpointURL string, gen uint64,
 		return true
 	}
 	return false
+}
+
+// PollUnanswered reports whether the last poll failed in a way that says the endpoint may be down. A
+// poll refused for rate was answered, and one that failed for want of a method definition says nothing
+// about the endpoint.
+func (o EndpointObservation) PollUnanswered() bool {
+	return o.ConsecutivePollFailures > 0 && !o.LastPollNoDefinition && !o.LastPollRateLimited
 }
 
 // GetObservation returns a consistent snapshot of an endpoint's observation record and
@@ -391,14 +431,9 @@ func (m *EndpointMonitor) SnapshotObservations() map[string]EndpointObservation 
 // would throttle every subsequent poll until the window lapses — the tracker would
 // self-throttle instead of being relay-driven. Only served traffic earns a skipped poll.
 //
-// Note (Pass 2 deferral): suppression here is unbounded — a continuously busy endpoint may
-// never run an independent poll, so its poll-health fields (LastSuccessfulPoll,
-// ConsecutivePollFailures) freeze. That is safe today because no decision-plane consumer
-// reads poll-health (GetObservation has no production reader other than this gate); the
-// relay observation's own freshness is the liveness signal. A busy-endpoint poll ceiling
-// (force a real poll every N intervals, to independently catch a cached/lying upstream)
-// is the unstated half of the ticket's idle-endpoint-minimum item and lands with the
-// probing layer (Topic D), when a live poll-health consumer first exists.
+// The tracker forces a real poll after chaintracker.DefaultMaxRelaySkipsBeforePoll skips in a row, so
+// the poll-health fields of a busy endpoint (LastSuccessfulPoll, ConsecutivePollFailures) are at most
+// that many cycles old. The probe loop reads them.
 //
 // It returns the whole tip, not only the block, so the traffic gate can tell one relay answer from
 // the next by its ObservedAt stamp when it counts relay-covered cycles (MAG-3986).
@@ -425,6 +460,7 @@ func (m *EndpointMonitor) freshRelayTip(endpointURL string, now time.Time) (endp
 // only when the relay did not go above the endpoint's highest block and is a NEWER answer than the
 // last one counted — one relay answer that spans two poll cycles is one piece of evidence, not two.
 func (m *EndpointMonitor) countRelayCoveredCycle(endpointURL string, gen uint64, tip endpointtip.Tip) {
+	ceiling := m.answerCeilingNow()
 	m.obsMu.Lock()
 	defer m.obsMu.Unlock()
 	if !m.acceptsLocked(endpointURL, gen) {
@@ -434,7 +470,7 @@ func (m *EndpointMonitor) countRelayCoveredCycle(endpointURL string, gen uint64,
 	if !exists || o.HighestBlockSeen <= 0 || !tip.ObservedAt.After(o.lastCountedRelayAt) {
 		return
 	}
-	o.noteAnsweredBlockLocked(tip.Block, tip.ObservedAt, true) // the same counting rule as a poll
+	o.NoteAnsweredBlock(tip.Block, ceiling, tip.ObservedAt, true) // the same counting rule as a poll
 	o.lastCountedRelayAt = tip.ObservedAt
 	m.observations[endpointURL] = o
 }

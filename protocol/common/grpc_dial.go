@@ -96,7 +96,7 @@ func (ac *AuthConfig) GRPCTransportCredentials(secure bool) grpc.DialOption {
 }
 
 // GRPCDialOptions assembles the options every gRPC dial to this endpoint shares: the
-// transport the caller decided on, the receive-size cap, and (MAG-2218) the endpoint's
+// transport the caller decided on, the receive-size cap, the User-Agent, and (MAG-2218) the endpoint's
 // configured auth-headers, followed by whatever the caller's channel needs on top. Every
 // dialer goes through it, so the auth attachment cannot be present on one path and
 // missing on another, which is the class of bug MAG-2218 was, and the cap cannot differ
@@ -112,12 +112,12 @@ func (ac *AuthConfig) GRPCTransportCredentials(secure bool) grpc.DialOption {
 // docs/DEDUPLICATION-FOLLOWUPS.md.
 func (nodeUrl *NodeUrl) GRPCDialOptions(transport grpc.DialOption, extra ...grpc.DialOption) []grpc.DialOption {
 	authOpts := nodeUrl.GrpcAuthDialOptions()
-	opts := make([]grpc.DialOption, 0, 2+len(authOpts)+len(extra))
+	opts := make([]grpc.DialOption, 0, 3+len(authOpts)+len(extra))
 	limit := GRPCMaxCallRecvMsgSize
 	if nodeUrl.GrpcConfig.MaxReceiveMessageSize > 0 {
 		limit = nodeUrl.GrpcConfig.MaxReceiveMessageSize
 	}
-	opts = append(opts, transport, grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(limit)))
+	opts = append(opts, transport, grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(limit)), grpc.WithUserAgent(nodeUrl.grpcUserAgent()))
 	opts = append(opts, authOpts...)
 	return append(opts, extra...)
 }

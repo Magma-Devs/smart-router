@@ -1,15 +1,18 @@
 package rpcsmartrouter
 
 import (
+	"context"
 	"testing"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/endpointstate"
 	"github.com/magma-Devs/smart-router/protocol/holdoff"
 	"github.com/magma-Devs/smart-router/protocol/probing"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
 )
 
@@ -454,4 +457,70 @@ func TestProbeCycle_HeldOffEndpointIsNotScoredUnavailable(t *testing.T) {
 		require.Len(t, calls, 1)
 		require.Equal(t, 0.0, calls[0].availability, "only the hold-off excuses a stale observation")
 	})
+}
+
+// The probe loop is what tells a sticky claim that its upstream's health poll fails: with the upstream
+// still in rotation, a session leaves it only after a cycle that saw the poll fail (MAG-6881). A poll
+// that failed for want of a method definition says nothing about the url, and one refused for rate says
+// that the node answers.
+func TestProbeCycle_AFailingPollLetsAStickySessionLeave(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	swapRelayHoldoff(t, holdoff.NewRegistryWithClock(func() time.Time { return now }))
+	registry := &stickyClaimsTestRegistry{claims: map[string]string{}, active: true}
+	csm := stickyClaimsTestCSM(t, "ETH1", registry)
+	stickyRequest(t, csm, "s1")
+	endpoints := csm.GetAllDirectRPCEndpoints()
+	require.Len(t, endpoints, 1)
+	for i := 0; i < 3; i++ {
+		endpoints[0].Endpoint.MarkUnhealthy(routersession.EndpointDisableUnreachable)
+	}
+	resolvedOffTheClaim := func(obs endpointstate.EndpointObservation) bool {
+		runProbeCycleCore(endpoints, func(string) (endpointstate.EndpointObservation, bool) { return obs, true },
+			0, false, provideroptimizer.SyncReference{}, now, probeCfg(), nil, nil)
+		_, before := csm.StickyClaimCounts()
+		sessions, err := csm.GetSessions(context.Background(), 1, 10, routersession.NewUsedProviders(nil), spectypes.LATEST_BLOCK, "", nil, common.NO_STATE, 0, "s1", "")
+		require.NoError(t, err)
+		for _, session := range sessions {
+			session.Session.Free(nil)
+		}
+		_, after := csm.StickyClaimCounts()
+		// The only primary is down, so there is none to move to and the request is served unclaimed.
+		return after["no_candidate"] > before["no_candidate"]
+	}
+
+	require.False(t, resolvedOffTheClaim(endpointstate.EndpointObservation{}))
+	require.False(t, resolvedOffTheClaim(endpointstate.EndpointObservation{ConsecutivePollFailures: 1, LastPollNoDefinition: true}))
+	require.False(t, resolvedOffTheClaim(endpointstate.EndpointObservation{ConsecutivePollFailures: 1, LastPollRateLimited: true}))
+	require.True(t, resolvedOffTheClaim(endpointstate.EndpointObservation{ConsecutivePollFailures: 1}))
+	require.False(t, resolvedOffTheClaim(endpointstate.EndpointObservation{}), "one answered poll and the session is back")
+}
+
+// The probe loop is also what tells a refusal of the consistency gate from one that says the node is
+// down: the refusals count once the url's last block is older than the probe's liveness window.
+func TestProbeCycle_AStaleBlockMakesGateRefusalsCount(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	swapRelayHoldoff(t, holdoff.NewRegistryWithClock(func() time.Time { return now }))
+	window := probeCfg().StalenessWindow
+	for name, tc := range map[string]struct {
+		age    time.Duration
+		leaves bool
+	}{
+		"within the window": {age: window, leaves: false},
+		"past the window":   {age: window + time.Millisecond, leaves: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			csm := stickyClaimsTestCSM(t, "ETH1", &stickyClaimsTestRegistry{claims: map[string]string{}, active: true})
+			stickyRequest(t, csm, "s1")
+			endpoints := csm.GetAllDirectRPCEndpoints()
+			obs := endpointstate.EndpointObservation{LatestBlock: 50, ObservedAt: now.Add(-tc.age), ConsecutivePollFailures: 1}
+			runProbeCycleCore(endpoints, func(string) (endpointstate.EndpointObservation, bool) { return obs, true },
+				0, false, provideroptimizer.SyncReference{}, now, probeCfg(), nil, nil)
+			for i := 0; i < 3; i++ {
+				endpoints[0].Endpoint.NoteStaleRefusal()
+			}
+			stickyRequest(t, csm, "s1")
+			_, counts := csm.StickyClaimCounts()
+			require.Equal(t, tc.leaves, counts["no_candidate"] == 1)
+		})
+	}
 }

@@ -19,6 +19,8 @@ package rpcclient
 import (
 	"errors"
 	"fmt"
+
+	"github.com/magma-Devs/smart-router/utils"
 )
 
 // ErrRequestNotSent is what a call's error Is when the call failed before anything was sent: its
@@ -44,11 +46,15 @@ type HTTPError struct {
 	Body       []byte
 }
 
+// maxQuotedBodyBytes is how much of a node's body an HTTPError's text quotes. The error registry
+// reads that text, so it is far above the failed answers seen in production, a few KiB at most.
+const maxQuotedBodyBytes = 64 << 10
+
 func (err HTTPError) Error() string {
 	if len(err.Body) == 0 {
 		return err.Status
 	}
-	return fmt.Sprintf("%v: %s", err.Status, err.Body)
+	return fmt.Sprintf("%v: %s", err.Status, utils.CutHeadRedacted(string(err.Body), maxQuotedBodyBytes, "...[truncated]"))
 }
 
 // Error wraps RPC errors, which contain an error code in addition to the message.
