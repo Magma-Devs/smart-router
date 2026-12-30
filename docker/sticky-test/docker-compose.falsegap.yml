@@ -29,7 +29,8 @@ x-router: &router
     context: ../..
     dockerfile: docker/Dockerfile
   volumes:
-    - ./router-lagging-pool.yml:/smart-router/config/sticky/router-lagging-pool.yml:ro
+    # run-qa.sh points this at a copy with every provider renamed, to replace the whole pool.
+    - ${STICKY_ROUTER_CONFIG:-./router-lagging-pool.yml}:/smart-router/config/sticky/router-lagging-pool.yml:ro
   command:
     - "config/sticky/router-lagging-pool.yml"
     - "--use-static-spec"

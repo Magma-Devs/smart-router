@@ -31,6 +31,10 @@ type StickySession struct {
 	// Zero means no such moment is known, and the pin is judged by its Epoch as before: a pin
 	// that is not a fleet claim at all, or a claim read from a cache server older than the field.
 	Expires time.Time
+	// CheckedAt is when this pod last asked the registry about a confirmed claim. A peer may have
+	// moved the session since (SharedStickyStore.Replace), so the copy is read again once it is
+	// stickyClaimRecheckInterval old (TakeRecheck).
+	CheckedAt time.Time
 }
 
 // ErrStickyUnavailable means the fleet-wide claim for a session could not be established: the
@@ -47,13 +51,19 @@ var ErrStickyUnavailable = errors.New("sticky session claim could not be establi
 // stickyId first-writer-wins and returns the EFFECTIVE claim, so a caller that lost the race
 // learns the winner from its own write and adopts it in the same request.
 //
-// Both also return timeLeft, how long the registry will still hold the claim they return, and
-// PublishIfAbsent returns created, true only when this call stored the claim. A registry that
+// Replace is PublishIfAbsent for a claim whose upstream, dead, cannot serve the session any more:
+// it takes the place of the claim only while that claim still names dead, in one atomic step, so
+// two pods moving one session end on one upstream. A registry that cannot do it (a cache server
+// older than MAG-6881) returns the claim it holds, which still names dead.
+//
+// All three also return timeLeft, how long the registry will still hold the claim they return, and
+// the two writes return created, true only when this call stored the claim. A registry that
 // cannot say (a cache server older than MAG-4128) returns timeLeft zero, and created then means
 // nothing: the caller falls back to the claim's epoch and to comparing upstream names.
 type SharedStickyStore interface {
 	Fetch(ctx context.Context, chainID, apiInterface, service, stickyID string) (provider string, epoch uint64, timeLeft time.Duration, found bool, err error)
 	PublishIfAbsent(ctx context.Context, chainID, apiInterface, service, stickyID, provider string, epoch uint64, ttl time.Duration) (winner string, winnerEpoch uint64, timeLeft time.Duration, created bool, err error)
+	Replace(ctx context.Context, chainID, apiInterface, service, stickyID, dead, provider string, epoch uint64, ttl time.Duration) (winner string, winnerEpoch uint64, timeLeft time.Duration, created bool, err error)
 }
 
 // StickyServiceScope names the capability class a claim belongs to: the add-on plus the sorted
@@ -108,6 +118,24 @@ func (s *StickySessionStore) Set(id string, session *StickySession) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	s.sessions[id] = session
+}
+
+// TakeRecheck reports whether id's affinity was last checked at least interval ago, and marks it
+// checked now. One caller per interval is told to read the registry, and the others keep answering
+// from memory meanwhile: a slow or unreachable registry costs a session one wait per interval, not
+// one per request. The entry is replaced and not written to, because readers hold it unlocked.
+func (s *StickySessionStore) TakeRecheck(id string, interval time.Duration) bool {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	session, exists := s.sessions[id]
+	now := time.Now()
+	if !exists || now.Sub(session.CheckedAt) < interval {
+		return false
+	}
+	checked := *session
+	checked.CheckedAt = now
+	s.sessions[id] = &checked
+	return true
 }
 
 func (s *StickySessionStore) Delete(id string) {
