@@ -95,17 +95,21 @@ func TestChainFetcher_FetchLatestBlockNum_PlainErrorIsNotRateLimit(t *testing.T)
 // The health report used to carry on past a failed head probe and verify every latest-distance
 // check against NOT_APPLICABLE (2^64-1 once cast), reporting the url green to `smartrouter health`.
 // A failed head read is now the row's latestBlockError, each check that needs the head is failed as
-// "latest block unavailable" without being run, and the rest still run (MAG-4278).
-func TestValidateReport_FailedHeadReadFailsTheURL(t *testing.T) {
+// "latest block unavailable" without being run, and the rest still run (MAG-4278). A node that is
+// down decided nothing about its chain (Q156): the url is held out of rotation, as a route's last
+// url, until its checks pass, not refused (MAG-6424).
+func TestValidateReport_FailedHeadReadHoldsTheURL(t *testing.T) {
 	cf := newEthChainFetcherWithRouterErr(t, errors.New("node down"))
 	cf.endpoint.NodeUrls = []common.NodeUrl{{Url: "http://127.0.0.1:1"}}
 	verifications, err := cf.chainParser.GetVerifications(nil, "", cf.endpoint.ApiInterface)
 	require.NoError(t, err)
 
 	results, admissionErr := cf.ValidateReport(context.Background())
-	require.Error(t, admissionErr, "the provider's only url failed, so the router would not admit it")
+	require.NoError(t, admissionErr, "every check decided nothing: the url is held, not refused")
 	require.Len(t, results, 1)
 	row := results[0]
+	require.False(t, row.Refused)
+	require.NotEmpty(t, row.Undecided, "held until its checks pass: they decided nothing")
 	require.Equal(t, spectypes.NOT_APPLICABLE, row.LatestBlock)
 	require.Contains(t, row.LatestBlockError, "node down")
 	require.Len(t, row.Verifications, len(verifications), "one row per verification")
@@ -152,7 +156,9 @@ func (r *headOnlyRefusingRouter) ExtensionsSupported(internalPath string, extens
 
 // A node that answers everything but the head probe keeps the checks it passes in the health
 // report: chain-id needs no head and is reported ok, the latest-distance check (pruning) is failed
-// as "latest block unavailable" without being sent, and the url still does not pass (MAG-4278).
+// as "latest block unavailable" without being sent, and the url still does not pass (MAG-4278). A
+// head read that got no answer decided nothing (Q156), so pruning holds the url as a route's last
+// url instead of refusing it (MAG-6424).
 func TestValidateReport_HeadFailureStillReportsHeadIndependentChecks(t *testing.T) {
 	router := &headOnlyRefusingRouter{sent: map[string]int{}}
 	cf := newEthChainFetcherWithRouterErr(t, nil)
@@ -160,12 +166,13 @@ func TestValidateReport_HeadFailureStillReportsHeadIndependentChecks(t *testing.
 	cf.endpoint.NodeUrls = []common.NodeUrl{{Url: "http://127.0.0.1:1"}}
 
 	results, admissionErr := cf.ValidateReport(context.Background())
-	require.Error(t, admissionErr, "a failed base check refuses the provider's only url")
+	require.NoError(t, admissionErr, "a base check that decided nothing holds the provider's only url")
 	require.Len(t, results, 1)
 	row := results[0]
 	require.Equal(t, spectypes.NOT_APPLICABLE, row.LatestBlock, "no head was measured")
 	require.Contains(t, row.LatestBlockError, "head probe refused")
-	require.True(t, row.Refused)
+	require.False(t, row.Refused)
+	require.Contains(t, row.Undecided, "pruning", "held until pruning passes: it decided nothing")
 
 	byName := map[string]VerificationResult{}
 	allOk := true

@@ -47,7 +47,9 @@ It ends in one of two ways (rulebook Part I R-I):
   (`verification-inconclusive`), refused by a check for another reason, or gone from the pairing
   (removed from the configuration, or its provider demoted by a re-verification). This way needs no
   quiet window. A url a check left out for the refusal itself is
-  out for the refusal, as an ejected url is, and keeps the episode open (below).
+  out for the refusal, as an ejected url is, and keeps the episode open (below). So does a held url
+  whose probe was refused: a check holds a url for a 5xx or a timeout too, and a held url is still
+  probed and lent as a route's last url.
 
 A mix of the two keeps it open: one url answered and another ejected for faults is neither. A url
 out because its block stopped moving is not out for faults. The episode escalates once, on the
@@ -63,14 +65,17 @@ end is checked once per probe cycle.
 **The boot check and re-verification.** A check's request the node refused (the same statuses) is a
 refusal under `source` `boot` or `reverify`. The url it was asked on:
 
-- **Left out of rotation by the check.** A url is never admitted unverified, so the check's refusal
-  keeps it out of the pairing, as before. It has no connection to probe: its verification retry,
+- **Left out of rotation by the check.** A refusal decides the check (only a check that decided
+  nothing, a 5xx or a timeout, admits a url held), so the check's refusal keeps the url out of the
+  pairing, as before. It has no connection to probe: its verification retry,
   30 s later and doubling, stands in for the probe. A refused retry escalates the episode, as a
   refused probe does (rulebook Part I R-I acceptance: "a new URL of a healthy provider has a wrong
   key, answers its boot check 401 and its probe is refused, Then only that URL is ejected ... and the
   refusal alert fires once"). A pass that admits the url answers its refusal, and the url is held
   by its endpoint again once the pairing has it. A pass that refuses it for another reason (a wrong
-  chain, a 5xx) removed it by a check. A pass that met only rate limits on it changes nothing.
+  chain, a method the node says it does not know) removed it by a check. A pass that met only rate
+  limits on it changes nothing, and nor does one whose checks on it decided nothing (a 5xx, a
+  timeout): such a check holds the url and leaves it as it was (rulebook Q156, MAG-6424).
 - **Kept by the pass** (the check that was refused costs an add-on, or is a Warning): it is a url in
   rotation refusing the router, and it is probed at once.
 

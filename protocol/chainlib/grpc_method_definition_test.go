@@ -204,6 +204,7 @@ func TestGrpcChainProxy_ResolveMethod_NoneAnywhereIsInconclusiveOnlyWhenTheLooku
 			}
 			require.NotErrorIs(t, err, routersession.ErrNoMethodDescriptor, "the node answered: a check it failed")
 			require.False(t, noMethodDefinition(err))
+			require.False(t, decidedNothing(VerificationContainer{}, failedFor(ReasonRequestFailed, err)), "its word that it does not know the method decides the check (Q156)")
 		})
 	}
 }
@@ -246,10 +247,10 @@ func TestValidate_CheckWithoutMethodDefinitionHoldsTheURL(t *testing.T) {
 	require.False(t, results[0].Refused)
 	require.NotEmpty(t, results[0].Held, "smart-router health names the checks that could not run")
 
-	failing := newEthChainFetcherWithRouterErr(t, errors.New("node down"))
+	failing := newEthChainFetcherWithReply(t, `{"jsonrpc":"2.0","id":1,"result":"0x89"}`)
 	failing.endpoint.NodeUrls = []common.NodeUrl{url}
 	_, err = failing.ValidateReport(context.Background())
-	require.Error(t, err, "a check the node failed still refuses it")
+	require.Error(t, err, "a check the node failed, another chain's id, still refuses it")
 }
 
 // A url held out of rotation, or let back in, moves the provider's session, since its endpoint is

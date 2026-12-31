@@ -97,6 +97,7 @@ func bootEndpointRouter(t *testing.T, chainID, apiInterface, specPath string, pr
 	metricsManager := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{
 		AdditionalCacheMetrics: options.analyticsServerAddresses.AdditionalCacheMetrics,
 	})
+	rpsr.smartRouterMetricsManager = metricsManager // as Start sets it, before any endpoint
 	logs, err := metrics.NewRPCLogs(metricsManager, nil, nil)
 	require.NoError(t, err)
 	err = rpsr.CreateSmartRouterEndpoint(ctx, endpoint, make(chan error, 1), &common.SafeSyncMap[string, *provideroptimizer.ProviderOptimizer]{},

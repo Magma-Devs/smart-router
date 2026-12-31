@@ -173,55 +173,105 @@ func bootFleetTestEndpoint(t *testing.T, primaries ...*routersession.RPCStaticPr
 }
 
 // TestCreateSmartRouterEndpoint_GroupDownAtBoot drives the real boot path of the ticket: three primaries in
-// two groups, the only member of group-b answering 503, and a min-groups 2 policy. Before MAG-3751 the
-// endpoint failed with "min-groups policy cannot be satisfied" and the process exited.
+// two groups, the only member of group-b down, and a min-groups 2 policy. Before MAG-3751 the endpoint
+// failed with "min-groups policy cannot be satisfied" and the process exited.
+//
+// In the ticket that member answered 503. A 503 decides nothing (rulebook Q156, MAG-6424): its url is held,
+// a route's last url, and the provider stays paired, but it is in no rotation, so the layout the boot logs
+// and the advisory count it out, as the request-time guard does once the pairing's probe blocks it. A node
+// that does not know the checks' methods fails them, and the provider is refused as before.
 func TestCreateSmartRouterEndpoint_GroupDownAtBoot(t *testing.T) {
 	up1, up2 := fleetTestUpstream(t), fleetTestUpstream(t)
-	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	answer503 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "Node temporarily unavailable", http.StatusServiceUnavailable)
 	}))
-	t.Cleanup(down.Close)
+	t.Cleanup(answer503.Close)
+	unknownMethods := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID json.RawMessage `json:"id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0", "id": req.ID,
+			"error": map[string]any{"code": -32601, "message": "the method does not exist/is not available"},
+		})
+	}))
+	t.Cleanup(unknownMethods.Close)
 
-	t.Run("a group whose only primary is down at boot -> the endpoint starts", func(t *testing.T) {
-		// The debug ring buffer is a second, process-global log sink that every Format* call feeds
-		// through an atomic pointer, so the boot's own goroutines can keep logging while it is read.
-		utils.EnableDebugLogBuffer(5000)
-		t.Cleanup(utils.DisableDebugLogBuffer)
-		utils.ClearDebugLogBuffer()
+	for _, tc := range []struct {
+		name string
+		down string // the url of group-b's only member
+		// refused is whether its checks refuse it; else they decide nothing and hold its url.
+		refused bool
+	}{
+		{"a group whose only primary answers 503 at boot (the ticket's) -> the endpoint starts", answer503.URL, false},
+		{"a group whose only primary does not know the checks' methods -> the endpoint starts", unknownMethods.URL, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The debug ring buffer is a second, process-global log sink that every Format* call feeds
+			// through an atomic pointer, so the boot's own goroutines can keep logging while it is read.
+			utils.EnableDebugLogBuffer(5000)
+			t.Cleanup(utils.DisableDebugLogBuffer)
+			utils.ClearDebugLogBuffer()
 
-		rpsr, err := bootFleetTestEndpoint(t,
-			fleetTestPrimary("sim-1", "group-a", up1.URL),
-			fleetTestPrimary("sim-2", "group-a", up2.URL),
-			fleetTestPrimary("sim-3", "group-b", down.URL))
-		require.NoError(t, err)
-		key := (&routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"}).Key()
-		require.Equal(t, map[string][]string{"group-a": {"sim-1", "sim-2"}}, rpsr.sessionManagers[key].ProviderGroupAssignments(),
-			"sim-3 failed verification, so only group-a is serving")
-		require.Len(t, rpsr.failedStaticProviders[key], 1, "and sim-3 is queued for the background retry")
-		require.Equal(t, "sim-3", rpsr.failedStaticProviders[key][0].Name)
+			rpsr, err := bootFleetTestEndpoint(t,
+				fleetTestPrimary("sim-1", "group-a", up1.URL),
+				fleetTestPrimary("sim-2", "group-a", up2.URL),
+				fleetTestPrimary("sim-3", "group-b", tc.down))
+			require.NoError(t, err)
+			key := (&routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"}).Key()
+			sessionManager := rpsr.sessionManagers[key]
+			require.Equal(t, map[string][]string{"group-a": {"sim-1", "sim-2"}}, sessionManager.ProviderGroupAssignmentsInRotation(),
+				"only group-a is in rotation")
+			boot := bytes.Join(utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 5000), []byte("\n"))
+			rpsr.mu.Lock()
+			_, paired := byName(rpsr.providerSessions[key])["sim-3"]
+			rpsr.mu.Unlock()
+			if tc.refused {
+				require.False(t, paired, "sim-3 failed verification, so only group-a is serving")
+				require.Len(t, rpsr.failedStaticProviders[key], 1, "and sim-3 is queued for the background retry")
+				require.Equal(t, "sim-3", rpsr.failedStaticProviders[key][0].Name)
+			} else {
+				require.Empty(t, rpsr.failedStaticProviders[key], "sim-3 is admitted, its url held")
+				require.True(t, paired, "and paired, a route's last url")
+				require.Contains(t, string(boot), "holding this node url as a route's last url until a check passes: the check decided nothing")
+			}
 
-		// The router said so: the ATTENTION line names the provider that is out and the requirement it
-		// breaks, and the layout line kept its meaning (distinctGroups counts the groups serving now).
-		boot := bytes.Join(utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 5000), []byte("\n"))
-		require.Contains(t, string(boot), "ATTENTION: the providers that passed startup verification cannot meet a cross-validation policy")
-		require.Contains(t, string(boot), `"unavailableProviders":"sim-3"`)
-		require.Contains(t, string(boot), `"requiredGroups":"2"`)
-		require.Contains(t, string(boot), `"distinctGroups":"1"`)
-		require.Contains(t, string(boot), `"configuredGroups":"2"`)
+			// The router said so: the ATTENTION line names the provider that is out of rotation and the
+			// requirement it breaks, and the layout line kept its meaning (distinctGroups counts the groups
+			// in rotation now).
+			require.Contains(t, string(boot), "ATTENTION: the providers that passed startup verification cannot meet a cross-validation policy")
+			require.Contains(t, string(boot), `"unavailableProviders":"sim-3"`)
+			require.Contains(t, string(boot), `"requiredGroups":"2"`)
+			require.Contains(t, string(boot), `"distinctGroups":"1"`)
+			require.Contains(t, string(boot), `"configuredGroups":"2"`)
 
-		// And the endpoint serves: through the policy the booted server loaded, a governed request is
-		// refused by the request-time guard with insufficient-groups while a plain request is not.
-		server := rpsr.rpcServers[key]
-		require.NotNil(t, server)
-		params, applies := server.crossValidationResolver.Resolve("ETH1", "jsonrpc", "eth_getBalance", common.CrossValidationParams{}, false)
-		require.True(t, applies, "the policy from the config applies to the booted endpoint")
-		reason, err := server.validateCrossValidationCapacity(context.Background(), relaycore.CrossValidation, &params, "", nil, "")
-		require.Error(t, err)
-		require.Equal(t, common.CrossValidationReasonInsufficientGroups, reason)
-		reason, err = server.validateCrossValidationCapacity(context.Background(), relaycore.Stateless, nil, "", nil, "")
-		require.NoError(t, err, "a request without cross-validation is served")
-		require.Empty(t, reason)
-	})
+			// And the endpoint serves: through the policy the booted server loaded, a governed request is
+			// refused by the request-time guard with insufficient-groups while a plain request is not. A
+			// held sim-3 leaves the guard's count once a relay that picks it finds no url of it in rotation
+			// and blocks it; a plain relay gives the selection that chance.
+			server := rpsr.rpcServers[key]
+			require.NotNil(t, server)
+			params, applies := server.crossValidationResolver.Resolve("ETH1", "jsonrpc", "eth_getBalance", common.CrossValidationParams{}, false)
+			require.True(t, applies, "the policy from the config applies to the booted endpoint")
+			var reason string
+			require.Eventually(t, func() bool {
+				reason, err = server.validateCrossValidationCapacity(context.Background(), relaycore.CrossValidation, &params, "", nil, "")
+				if err == nil {
+					if response, postErr := http.Post("http://"+server.GetListeningAddress()+"/", "application/json",
+						strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`)); postErr == nil {
+						_ = response.Body.Close()
+					}
+				}
+				return err != nil
+			}, 10*time.Second, 20*time.Millisecond, "a governed request is refused")
+			require.Equal(t, common.CrossValidationReasonInsufficientGroups, reason)
+			reason, err = server.validateCrossValidationCapacity(context.Background(), relaycore.Stateless, nil, "", nil, "")
+			require.NoError(t, err, "a request without cross-validation is served")
+			require.Empty(t, reason)
+		})
+	}
 	// The control: the same boot with a config that can never meet the policy still fails, which shows the
 	// policy was loaded and checked above rather than skipped.
 	t.Run("too few configured groups -> the endpoint does not start", func(t *testing.T) {
@@ -250,7 +300,7 @@ func TestCrossValidationFleet_GroupDownAtBoot(t *testing.T) {
 	// the way a request's do: resolved for the server's own chain/api-interface.
 	degraded := newCapacityTestServerFor(t, "ETH1", "jsonrpc", map[string]string{"sim-1": "group-a", "sim-2": "group-a"})
 	degraded.crossValidationResolver = resolver
-	verified := degraded.sessionManager.ProviderGroupAssignments()
+	verified := degraded.sessionManager.ProviderGroupAssignmentsInRotation()
 
 	require.Error(t, validateCrossValidationStartup(resolver, parser, "ETH1", "jsonrpc", len(verified), groupSizesOf(verified)),
 		"judged by the verified primaries, the policy looks unsatisfiable: this is the error that ended the process")
@@ -278,7 +328,7 @@ func TestCrossValidationFleet_GroupDownAtBoot(t *testing.T) {
 	reason, err = recovered.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, &params, "", nil, "")
 	require.NoError(t, err)
 	require.Empty(t, reason)
-	advisory, err = validateCrossValidationFleet(resolver, parser, "ETH1", "jsonrpc", configured, recovered.sessionManager.ProviderGroupAssignments())
+	advisory, err = validateCrossValidationFleet(resolver, parser, "ETH1", "jsonrpc", configured, recovered.sessionManager.ProviderGroupAssignmentsInRotation())
 	require.NoError(t, err)
 	require.Nil(t, advisory, "nothing to report once the fleet is whole")
 }

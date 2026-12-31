@@ -23,6 +23,6 @@ func ProviderReverifiedCatalogEvent() (telemetrycatalog.Event, error) {
 		line(utils.LOG_INFO, reverifyOutcomeRecovered, false),
 		line(utils.LOG_INFO, reverifyOutcomeRebuilt, false),
 		line(utils.LOG_WARN, reverifyOutcomeKept, true, "consecutiveFailures", "demoteAfter"),
-		line(utils.LOG_WARN, reverifyOutcomeDemoted, true, "consecutiveFailures"),
+		line(utils.LOG_WARN, reverifyOutcomeDemoted, true, "consecutiveFailures", "servedOnlyHeldURLs"),
 	)
 }

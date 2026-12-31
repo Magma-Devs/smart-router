@@ -35,6 +35,8 @@ type listedNode struct {
 	mu     sync.Mutex
 	seen   map[string]int
 	status map[string]int
+	// unknown are the methods the node answers with -32601 (forget).
+	unknown map[string]bool
 }
 
 func newListedNode(t *testing.T, p string, only ...string) *listedNode {
@@ -48,6 +50,7 @@ func newListedNode(t *testing.T, p string, only ...string) *listedNode {
 		node.mu.Lock()
 		node.seen[method]++
 		status, fails := node.status[method]
+		forgotten := node.unknown[method]
 		node.mu.Unlock()
 		if fails {
 			w.WriteHeader(status)
@@ -55,7 +58,7 @@ func newListedNode(t *testing.T, p string, only ...string) *listedNode {
 		}
 		var answer map[string]any
 		switch {
-		case len(only) > 0 && !slices.Contains(only, method):
+		case len(only) > 0 && !slices.Contains(only, method), forgotten:
 			answer = map[string]any{"jsonrpc": "2.0", "id": request["id"], "error": map[string]any{"code": -32601, "message": "the method " + method + " does not exist/is not available"}}
 		default:
 			answer = reply(p, request)
@@ -76,6 +79,17 @@ func (n *listedNode) failWith(method string, status int) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.status[method] = status
+}
+
+// forget makes the node answer method with -32601: it does not know the method.
+func (n *listedNode) forget(method string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.unknown == nil {
+		n.unknown = map[string]bool{}
+	}
+	n.unknown[method] = true
+	delete(n.status, method)
 }
 
 // answerAgain undoes failWith: the node answers method again.
@@ -228,6 +242,8 @@ func TestNodeUrlMethodsListRefusesAUrlWhoseNodeCannotTellItsChainBesideAWrongCha
 // by the rules of a check outside its list, and its own node decides: a node that answers every
 // method is admitted, in rotation, as it would be with no list. The sibling cannot be dialed, its
 // gateway answers 503, or it is on another chain and its other verdicts may be that chain's node's.
+// A sibling whose checks decided nothing is held, a route's last url (Q156, MAG-6424); one on
+// another chain is refused.
 func TestNodeUrlMethodsListAsksTheRestrictedUrlItselfWhenItsSiblingGivesNoVerdict(t *testing.T) {
 	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	closedURL := closed.URL
@@ -239,20 +255,22 @@ func TestNodeUrlMethodsListAsksTheRestrictedUrlItselfWhenItsSiblingGivesNoVerdic
 		// asked are the methods outside the restricted url's list it is asked: the checks whose
 		// verdict it could not take, and the head read for the pruning check.
 		asked []string
+		// siblingHeld: the sibling's checks decided nothing, and it is held, not refused.
+		siblingHeld bool
 	}{
-		{"the sibling is down", func(*testing.T) string { return closedURL }, every},
+		{"the sibling is down", func(*testing.T) string { return closedURL }, every, true},
 		{"the sibling's gateway answers 503", func(t *testing.T) string {
 			gateway := newListedNode(t, upArchive)
 			for _, method := range []string{"eth_chainId", "eth_blockNumber", "eth_getBlockByNumber", "eth_getCode"} {
 				gateway.failWith(method, http.StatusServiceUnavailable)
 			}
 			return gateway.url
-		}, every},
+		}, every, true},
 		// The sibling's node passed trustless-rpc, which the restricted url takes.
 		{"the sibling's node fails its head read", func(t *testing.T) string {
 			return newFakeUpstreams(t).httpURL("/s/" + upNoHead)
-		}, []string{"eth_blockNumber", "eth_getBlockByNumber"}},
-		{"the sibling is on another chain", func(t *testing.T) string { return newListedNode(t, upPrunedWrongChain).url }, every},
+		}, []string{"eth_blockNumber", "eth_getBlockByNumber"}, true},
+		{"the sibling is on another chain", func(t *testing.T) string { return newListedNode(t, upPrunedWrongChain).url }, every, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			restricted := newListedNode(t, upArchive)
@@ -263,7 +281,8 @@ func TestNodeUrlMethodsListAsksTheRestrictedUrlItselfWhenItsSiblingGivesNoVerdic
 			admission, _ := validateProviderCollections(t.Context(), provider, liveParser(t, "ETH1", true), 20*time.Second)
 			require.False(t, admission.URLRefused(0), "the restricted url's own node decides: %v", admission.URLRefusal(0))
 			require.False(t, admission.URLHeld(0), "in rotation")
-			require.True(t, admission.URLRefused(1))
+			require.Equal(t, !tc.siblingHeld, admission.URLRefused(1), "the sibling refused: %v", admission.URLRefusal(1))
+			require.Equal(t, tc.siblingHeld, admission.URLHeld(1), "the sibling held")
 			asked := restricted.others("eth_call", "eth_chainId")
 			require.Equal(t, tc.asked, slices.Sorted(maps.Keys(asked)), "asked itself the checks it could not take")
 		})
@@ -430,7 +449,8 @@ func TestNodeUrlMethodsListReverifyRefusesTheRestrictedUrlWithItsSibling(t *test
 // Re-verification takes no verdict from a sibling whose node gave none: the restricted url is asked
 // the check itself, and stays as its own node leaves it. After boot the sibling's gateway answers
 // 503, or its node's head read fails; the restricted url's node answers every method, and the url
-// stays in rotation, never refused, while the sibling is refused on its grace.
+// stays in rotation, never refused. The sibling's checks decided nothing, so it keeps its place in
+// rotation too (Q156, MAG-6424; it used to be refused on its grace).
 func TestNodeUrlMethodsListReverifyAsksTheRestrictedUrlItselfWhenItsSiblingGivesNoVerdict(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -476,7 +496,8 @@ func TestNodeUrlMethodsListReverifyAsksTheRestrictedUrlItselfWhenItsSiblingGives
 			}
 			got := registry.admissionFor(provider)
 			require.False(t, got.URLRefused(0), "the restricted url's own node answers")
-			require.True(t, got.URLRefused(1), "the sibling, on its grace")
+			require.False(t, got.URLRefused(1), "the sibling is not refused: its checks decided nothing")
+			require.False(t, got.URLHeld(1), "and keeps its place in rotation")
 			require.Equal(t, tc.asked, slices.Sorted(maps.Keys(restricted.others("eth_call", "eth_chainId"))), "asked itself the checks it could not take")
 		})
 	}

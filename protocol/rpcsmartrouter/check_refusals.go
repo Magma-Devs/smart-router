@@ -117,7 +117,9 @@ type providerURL struct{ provider, url string }
 // observeChecks reads one provider's verification pass. A url whose request the node refused is a
 // refusal: held out by the check when its admission refused the url (byCheck), else, a url the pass
 // kept (a refused add-on or a Warning check), handled as on any other path, its probe included.
-// A url the node did not refuse settles what a check held: checkSettled.
+// A url the node did not refuse settles what a check held: checkSettled. A pass that met only rate
+// limits on the url, or whose checks on it decided nothing (a 5xx, a timeout: it holds the url, which
+// keeps the state it had, Q156, MAG-6424), is no answer and changes nothing.
 func (rp *refusalPath) observeChecks(pass checkPass) {
 	if rp == nil {
 		return
@@ -125,7 +127,7 @@ func (rp *refusalPath) observeChecks(pass checkPass) {
 	var paired map[providerURL]*routersession.EndpointWithDirectConnection
 	for _, asked := range pass.urls {
 		if asked.Refusal == nil {
-			if asked.Refused || !asked.Throttled {
+			if asked.Refused || !(asked.Throttled || asked.Undecided) {
 				rp.checkSettled(pass.provider, asked.URL.Url, asked.Refused)
 			}
 			continue

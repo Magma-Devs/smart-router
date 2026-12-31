@@ -141,3 +141,22 @@ func TestCheckRefusals_TheSourceIsTheContexts_MAG6269(t *testing.T) {
 	require.Same(t, sink, checkRefusalSinkOf(withCheckRefusalSink(context.Background(), sink)))
 	require.Equal(t, context.Background(), withCheckRefusalSink(context.Background(), nil), "no sink, no tag")
 }
+
+// A url a check held out for its refusal is not back while the pairing has it only held
+// (verification-inconclusive): no pass let it into rotation. A held url a check refuses is refused at
+// once (MAG-6424), and until the refusing pass replaces the pairing, the pairing still has it held; a
+// probe cycle in between reads it as still out for its refusal, and the episode stays open.
+func TestCheckRefusals_AURLThePairingHasOnlyHeldIsNotBack_MAG6424(t *testing.T) {
+	m := newFakeRefusalMetrics()
+	endpoint, conn := refusalTestEndpoint(t, "https://a.example/key")
+	require.True(t, endpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, time.Now(), 0))
+	paired := []*routersession.EndpointWithDirectConnection{{Endpoint: endpoint, DirectConnection: conn, ProviderAddress: "A", KeyOwner: routersession.KeyOwnerCustomer}}
+	rp, clock := newTestRefusalPath(m, &fakeProber{answer: func() error { return nil }}, func() []*routersession.EndpointWithDirectConnection { return paired })
+	rp.observeChecks(checkPass{
+		source: refusalSourceReverify, provider: "A", keyOwner: routersession.KeyOwnerCustomer,
+		urls: []chainlib.URLRouterRefusal{checkRefusalOf(endpoint.NetworkAddress, true, http.StatusUnauthorized)},
+	})
+	clock.Advance(time.Hour)
+	rp.expire()
+	require.Equal(t, []string{"A/customer/open"}, m.series(), "the pairing has it only held: still out for its refusal")
+}

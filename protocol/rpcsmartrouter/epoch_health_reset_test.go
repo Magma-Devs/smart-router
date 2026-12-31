@@ -194,10 +194,12 @@ func TestFailedReverification(t *testing.T) {
 }
 
 // The same, verified for real, for a provider whose one url serves only its debug add-on
-// (review of MAG-5855). The epoch's debug check hangs, so the url is not refused as a url:
-// it loses its last service, and the provider has nothing left to serve from. That is a
-// failed re-verify like any other. The url stays disabled, the release pass that follows
-// leaves the provider blocked, and the second pass in a row demotes it.
+// (review of MAG-5855). At the epoch the node no longer knows the debug check's method, so
+// the url is not refused as a url: it loses its last service, and the provider has nothing
+// left to serve from. That is a failed re-verify like any other. The url stays disabled, the
+// release pass that follows leaves the provider blocked, and the second pass in a row demotes
+// it. A debug check that hangs instead decided nothing, and the url would keep debug (Q156,
+// MAG-6424).
 //
 // The sessions are built by hand on direct connections, as the release pass only reads a
 // direct-RPC provider's urls. A second, healthy provider is paired too: a request lends
@@ -246,7 +248,7 @@ func TestUpdateEpoch_AStandaloneUrlThatLosesItsLastAddonStaysOut(t *testing.T) {
 	}
 	require.Equal(t, []string{provider.Name}, blocked(), "a request that picked the provider found its only url disabled, and blocked it")
 
-	up.become(path, upDebugHang)
+	up.become(path, upArchive)
 	rig.rpsr.verifyAndUpdateEpochForTest(context.Background(), uint64(2))
 
 	require.False(t, endpoint.IsUsable(), "the pass that took the url's last add-on leaves it disabled")

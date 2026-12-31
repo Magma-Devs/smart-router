@@ -125,7 +125,8 @@ func TestAFailedCheckReplyIsInflatedWithinTheRelaysBound(t *testing.T) {
 }
 
 // A check that fails on a long answer quotes a bounded part of it in its error and in the lines it
-// logs.
+// logs. A node error that is not method-unknown, and a 5xx, decided nothing about the node (Q156):
+// the url is held rather than refused, and the check that says so quotes as little.
 func TestACheckQuotesABoundedPartOfTheAnswer(t *testing.T) {
 	previous := SkipWebsocketVerificationDefault
 	SkipWebsocketVerificationDefault = true // the node has no WebSocket url
@@ -136,10 +137,11 @@ func TestACheckQuotesABoundedPartOfTheAnswer(t *testing.T) {
 		answer string
 		failed string // what a failure of the case says
 		limit  int
+		held   bool // the check decided nothing: the url is held, not refused
 	}{
-		"a value that is not the expected one": {http.StatusOK, `{"jsonrpc":"2.0","id":1,"result":"` + filler + `"}`, "expected and received are different", 8 << 10},
-		"a node error":                         {http.StatusOK, `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"` + filler + `"}}`, "failed to parse result", 8 << 10},
-		"a failed answer that is not JSON":     {http.StatusInternalServerError, filler, "500 Internal Server Error", 72 << 10},
+		"a value that is not the expected one": {http.StatusOK, `{"jsonrpc":"2.0","id":1,"result":"` + filler + `"}`, "expected and received are different", 8 << 10, false},
+		"a node error":                         {http.StatusOK, `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"` + filler + `"}}`, "failed to parse result", 8 << 10, true},
+		"a failed answer that is not JSON":     {http.StatusInternalServerError, filler, "500 Internal Server Error", 72 << 10, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var logged bytes.Buffer
@@ -152,12 +154,21 @@ func TestACheckQuotesABoundedPartOfTheAnswer(t *testing.T) {
 			cf.chainRouter, cf.endpoint = router, &endpoint
 
 			results, err := cf.ValidateReport(context.Background())
-			require.ErrorContains(t, err, tc.failed)
 			require.Len(t, results, 1)
-			texts := []string{err.Error(), results[0].LatestBlockError, results[0].Error, results[0].Refusal}
+			texts := []string{results[0].LatestBlockError, results[0].Error, results[0].Refusal, results[0].Undecided}
+			if tc.held {
+				require.NoError(t, err, "the url is held, not refused")
+				require.NotEmpty(t, results[0].Undecided)
+			} else {
+				require.ErrorContains(t, err, tc.failed)
+				texts = append(texts, err.Error())
+			}
+			said := false
 			for _, check := range results[0].Verifications {
 				texts = append(texts, check.Error)
+				said = said || strings.Contains(check.Error, tc.failed)
 			}
+			require.True(t, said, "a check says %q", tc.failed)
 			for _, text := range texts {
 				require.Less(t, len(text), tc.limit, "%.200s", text)
 			}
