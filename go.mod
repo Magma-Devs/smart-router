@@ -32,7 +32,7 @@ require (
 	github.com/spf13/viper v1.21.0
 	github.com/stretchr/testify v1.12.1
 	github.com/tidwall/gjson v1.21.3
-	github.com/tidwall/sjson v1.2.12
+	github.com/tidwall/sjson v1.2.13
 	github.com/valyala/fasthttp v1.84.0
 	github.com/vektah/gqlparser/v2 v2.5.67
 	go.opentelemetry.io/contrib/exporters/autoexport v0.73.0
