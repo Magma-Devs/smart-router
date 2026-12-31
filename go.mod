@@ -6,7 +6,7 @@ require (
 	github.com/alicebob/miniredis/v2 v2.41.0
 	github.com/caio/go-tdigest/v5 v5.0.0
 	github.com/dgraph-io/ristretto/v2 v2.4.2
-	github.com/ethereum/go-ethereum v1.17.11
+	github.com/ethereum/go-ethereum v1.17.12
 	github.com/fasthttp/websocket v1.5.12
 	github.com/fullstorydev/grpcurl v1.9.4
 	github.com/go-viper/mapstructure/v2 v2.6.0
